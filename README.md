@@ -75,7 +75,10 @@ Runnable examples covering all three transports live in
 - [`examples/trading`](examples/trading) — order entry over TWIME
   (`MOEX_TWIME_ADDR` / `MOEX_TWIME_LOGIN` / `MOEX_TWIME_ACCOUNT` /
   `MOEX_TWIME_SECURITY_ID`) or FIX Gate (`MOEX_FIX_SENDER_COMP_ID` /
-  `MOEX_FIX_ACCOUNT`); same code path either way.
+  `MOEX_FIX_ACCOUNT`); both use the same order-entry flow. Set `MOEX_FORTS_PRICE`,
+  `MOEX_FORTS_PRICE_STEP`, `MOEX_FORTS_LOW_LIMIT` and `MOEX_FORTS_HIGH_LIMIT`
+  using the selected instrument's current test-session parameters. The example
+  reports separate client-observed times to the placement and cancellation replies.
 - [`examples/orderbook`](examples/orderbook) — live order book via SIMBA
   SPECTRA. Requires exchange colocation and
   `MOEX_SIMBA_INSTRUMENTS_GROUP_A` / `MOEX_SIMBA_INCREMENTAL_GROUP_A`.
