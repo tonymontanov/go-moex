@@ -81,8 +81,9 @@ func TestTWIMECreateFillCancel(t *testing.T) {
 		info.Account != twAccount || !info.Price.Equal(decimal.RequireFromString("33191.5")) || info.Side != types.SideBuy {
 		t.Fatalf("OrderInfo %+v", info)
 	}
-	if u := nextUpdate(t, updates); u.OrderID != info.OrderID || u.Status != types.OrdStatusNew {
-		t.Fatalf("update %+v", u)
+	accepted := nextUpdate(t, updates)
+	if accepted.OrderID != info.OrderID || accepted.Status != types.OrdStatusNew {
+		t.Fatalf("update %+v", accepted)
 	}
 	if got := c.Trading().GetOpenOrders(twSymbol); len(got) != 1 || got[0].OrderID != info.OrderID {
 		t.Fatalf("open orders %+v", got)
@@ -111,6 +112,11 @@ func TestTWIMECreateFillCancel(t *testing.T) {
 	}
 	if canceled.Status != types.OrdStatusCanceled || canceled.LeavesQty != 0 || canceled.CumQty != 2 {
 		t.Fatalf("canceled %+v", canceled)
+	}
+	for _, prior := range []*types.OrderInfo{info, accepted} {
+		if prior.Status != types.OrdStatusNew || prior.LeavesQty != 5 || prior.CumQty != 0 {
+			t.Fatalf("acceptance changed after cancellation: %+v", prior)
+		}
 	}
 	nextUpdate(t, updates)
 	if got := c.Trading().GetOpenOrders(""); len(got) != 0 {

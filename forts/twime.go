@@ -622,9 +622,10 @@ func (l *twimeLeg) onNewOrder(r twime.NewOrderSingleResponse) {
 	}
 	l.c.openOrders[r.OrderID] = info
 	l.c.clOrdToOrder[key] = r.OrderID
+	snapshot := *info
 	l.c.openOrdersMu.Unlock()
-	l.c.orderCorrelator.Resolve(key, info, nil)
-	l.c.fanOutOrder(info)
+	l.c.orderCorrelator.Resolve(key, &snapshot, nil)
+	l.c.fanOutOrder(&snapshot)
 }
 
 func (l *twimeLeg) onFill(clOrdID uint64, orderID int64, securityID int32, side twime.Side, lastPx int64, lastQty, left uint32, ts uint64) {
