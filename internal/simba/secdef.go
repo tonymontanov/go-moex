@@ -22,6 +22,9 @@ XML is 9.0. The two differ in SecurityDefinition only:
 	318                    TradePeriodAccess uint64     TradePeriodAccess @310
 	318/326..              —                            HighLimitPxWeekend, LowLimitPxWeekend, ClearingSettlPrice
 
+In v10 (346 bytes), ContractMultiplier at offset 77 is Decimal8 instead
+of Int32NULL. All subsequent root fields move four bytes from the v9 layout.
+
 SecurityStatus v8 (70 bytes) is a prefix of v9 (86: two weekend limits
 appended). TradingSessionStatus (48) and SecurityDefinitionUpdateReport
 (28) are identical. The v8 layout comes from the exchange's own
@@ -114,20 +117,24 @@ const (
 
 // Layout of SecurityDefinition by schema version (see file header).
 type secDefLayout struct {
-	flags     int // offset of Flags
-	tailShift int // added to every v9 offset after Flags
-	settlF64  bool
+	flags           int // offset of Flags
+	tailShift       int // added to every v9 offset after Flags
+	version         uint16
+	multiplierShift int // bytes added after ContractMultiplier relative to v9
 }
 
 func secDefLayoutFor(version uint16) secDefLayout {
 	if version <= SchemaVersion8 {
-		return secDefLayout{flags: 190, tailShift: 8, settlF64: true}
+		return secDefLayout{flags: 190, tailShift: 8, version: version}
 	}
-	return secDefLayout{flags: 182}
+	if version == SchemaVersion10 {
+		return secDefLayout{version: version, multiplierShift: 4, flags: 186, tailShift: 4}
+	}
+	return secDefLayout{version: version, flags: 182}
 }
 
 // SecurityDefinitionView — SecurityDefinition (template 21 on v8, 27 on
-// v9). Aliases the packet buffer; valid until the next packet.
+// v9, 29 on v10). Aliases the packet buffer; valid until the next packet.
 type SecurityDefinitionView struct {
 	body   []byte
 	root   int
@@ -148,7 +155,7 @@ func (m Message) SecurityDefinitionView() (SecurityDefinitionView, bool) {
 	v.body = m.body
 	v.root = int(m.Header.BlockLength)
 	v.lay = secDefLayoutFor(m.Header.Version)
-	if v.root > len(m.body) || v.root < 182 {
+	if v.root > len(m.body) || v.root < 182+v.lay.multiplierShift {
 		return v, false
 	}
 	var off int = v.root
@@ -251,38 +258,71 @@ func (v SecurityDefinitionView) SecurityAltIDSource() byte { return v.u8(58) }
 func (v SecurityDefinitionView) SecurityType() []byte      { return v.chars(59, 4) }
 func (v SecurityDefinitionView) CFICode() []byte           { return v.chars(63, 6) }
 func (v SecurityDefinitionView) StrikePrice() int64        { return v.i64(69) }
-func (v SecurityDefinitionView) ContractMultiplier() int32 { return v.i32(77) }
-func (v SecurityDefinitionView) TradingStatus() SecurityTradingStatus {
-	return SecurityTradingStatus(v.u8(81))
+
+// ContractMultiplierDecimal8 returns the exact multiplier in units of 1e-8.
+func (v SecurityDefinitionView) ContractMultiplierDecimal8() (int64, bool) {
+	if v.lay.version == SchemaVersion10 {
+		return v.i64(77), v.has(77, 8)
+	}
+	n := v.i32(77)
+	return int64(n) * 100_000_000, n != NullInt32
 }
-func (v SecurityDefinitionView) Currency() []byte                { return v.chars(82, 3) }
-func (v SecurityDefinitionView) MarketSegmentID() byte           { return v.u8(85) }
-func (v SecurityDefinitionView) TradingSessionID() uint8         { return v.u8(86) }
-func (v SecurityDefinitionView) ExchangeTradingSessionID() int32 { return v.i32(87) }
-func (v SecurityDefinitionView) Volatility() int64               { return v.i64(91) }
-func (v SecurityDefinitionView) HighLimitPx() int64              { return v.i64(99) }
-func (v SecurityDefinitionView) LowLimitPx() int64               { return v.i64(107) }
-func (v SecurityDefinitionView) MinPriceIncrement() int64        { return v.i64(115) }
-func (v SecurityDefinitionView) MinPriceIncrementAmount() int64  { return v.i64(123) }
-func (v SecurityDefinitionView) InitialMarginOnBuy() int64       { return v.i64(131) } // Decimal2 mantissa
-func (v SecurityDefinitionView) InitialMarginOnSell() int64      { return v.i64(139) } // Decimal2 mantissa
-func (v SecurityDefinitionView) InitialMarginSyntetic() int64    { return v.i64(147) } // Decimal2 mantissa
-func (v SecurityDefinitionView) TheorPrice() int64               { return v.i64(155) }
-func (v SecurityDefinitionView) TheorPriceLimit() int64          { return v.i64(163) }
-func (v SecurityDefinitionView) UnderlyingQty() int64            { return v.i64(171) }
-func (v SecurityDefinitionView) UnderlyingCurrency() []byte      { return v.chars(179, 3) }
+
+// ContractMultiplier preserves the legacy int32 view when representable.
+func (v SecurityDefinitionView) ContractMultiplier() int32 {
+	if v.lay.version != SchemaVersion10 {
+		return v.i32(77)
+	}
+	m, ok := v.ContractMultiplierDecimal8()
+	n := m / 100_000_000
+	if !ok || m%100_000_000 != 0 || n <= math.MinInt32 || n > math.MaxInt32 {
+		return NullInt32
+	}
+	return int32(n)
+}
+func (v SecurityDefinitionView) TradingStatus() SecurityTradingStatus {
+	return SecurityTradingStatus(v.u8(81 + v.lay.multiplierShift))
+}
+func (v SecurityDefinitionView) Currency() []byte        { return v.chars(82+v.lay.multiplierShift, 3) }
+func (v SecurityDefinitionView) MarketSegmentID() byte   { return v.u8(85 + v.lay.multiplierShift) }
+func (v SecurityDefinitionView) TradingSessionID() uint8 { return v.u8(86 + v.lay.multiplierShift) }
+func (v SecurityDefinitionView) ExchangeTradingSessionID() int32 {
+	return v.i32(87 + v.lay.multiplierShift)
+}
+func (v SecurityDefinitionView) Volatility() int64        { return v.i64(91 + v.lay.multiplierShift) }
+func (v SecurityDefinitionView) HighLimitPx() int64       { return v.i64(99 + v.lay.multiplierShift) }
+func (v SecurityDefinitionView) LowLimitPx() int64        { return v.i64(107 + v.lay.multiplierShift) }
+func (v SecurityDefinitionView) MinPriceIncrement() int64 { return v.i64(115 + v.lay.multiplierShift) }
+func (v SecurityDefinitionView) MinPriceIncrementAmount() int64 {
+	return v.i64(123 + v.lay.multiplierShift)
+}
+
+// The three initial margins are Decimal2 mantissas.
+func (v SecurityDefinitionView) InitialMarginOnBuy() int64 { return v.i64(131 + v.lay.multiplierShift) }
+func (v SecurityDefinitionView) InitialMarginOnSell() int64 {
+	return v.i64(139 + v.lay.multiplierShift)
+}
+func (v SecurityDefinitionView) InitialMarginSyntetic() int64 {
+	return v.i64(147 + v.lay.multiplierShift)
+}
+func (v SecurityDefinitionView) TheorPrice() int64      { return v.i64(155 + v.lay.multiplierShift) }
+func (v SecurityDefinitionView) TheorPriceLimit() int64 { return v.i64(163 + v.lay.multiplierShift) }
+func (v SecurityDefinitionView) UnderlyingQty() int64   { return v.i64(171 + v.lay.multiplierShift) }
+func (v SecurityDefinitionView) UnderlyingCurrency() []byte {
+	return v.chars(179+v.lay.multiplierShift, 3)
+}
 
 // MaturityDate / MaturityTime — schema 8 only (YYYYMMDD, HHMMSSsss);
-// NullUint32 on schema 9, where expiry comes from the Events group.
+// NullUint32 from schema 9 onward, where expiry comes from the Events group.
 func (v SecurityDefinitionView) MaturityDate() uint32 {
-	if v.lay.tailShift == 0 {
+	if v.lay.version != SchemaVersion8 {
 		return NullUint32
 	}
 	return v.u32(182)
 }
 
 func (v SecurityDefinitionView) MaturityTime() uint32 {
-	if v.lay.tailShift == 0 {
+	if v.lay.version != SchemaVersion8 {
 		return NullUint32
 	}
 	return v.u32(186)
@@ -314,7 +354,7 @@ func (v SecurityDefinitionView) SettlPrice() int64 {
 	if !v.has(off, 8) {
 		return NullDecimalMantissa
 	}
-	if !v.lay.settlF64 {
+	if v.lay.version != SchemaVersion8 {
 		return v.i64(off)
 	}
 	var f float64 = math.Float64frombits(binary.LittleEndian.Uint64(v.body[off:]))
@@ -324,16 +364,16 @@ func (v SecurityDefinitionView) SettlPrice() int64 {
 	return int64(math.Round(f * 100_000))
 }
 
-// Weekend limits and ClearingSettlPrice — schema 9 only (null on v8).
+// Weekend limits and ClearingSettlPrice — schema 9 onward (null on v8).
 func (v SecurityDefinitionView) HighLimitPxWeekend() int64 { return v.tailOnly9(318) }
 func (v SecurityDefinitionView) LowLimitPxWeekend() int64  { return v.tailOnly9(326) }
 func (v SecurityDefinitionView) ClearingSettlPrice() int64 { return v.tailOnly9(334) }
 
 func (v SecurityDefinitionView) tailOnly9(off int) int64 {
-	if v.lay.tailShift != 0 {
+	if v.lay.version == SchemaVersion8 {
 		return NullDecimalMantissa
 	}
-	return v.i64(off)
+	return v.i64(off + v.lay.tailShift)
 }
 
 // Var-data fields.
@@ -434,7 +474,7 @@ func (v SecurityDefinitionView) InstrAttrib(i int) InstrAttribEntry {
 	if len(b) < 35 {
 		return e
 	}
-	if v.lay.tailShift != 0 {
+	if v.lay.version == SchemaVersion8 {
 		e.InstrAttribValue = trimChars(b[0:31])
 		e.InstrAttribType = int32(binary.LittleEndian.Uint32(b[31:35]))
 		return e
@@ -564,4 +604,61 @@ func (m Message) SecurityDefinitionUpdateReport() (SecurityDefinitionUpdateRepor
 		TheorPrice:      int64(binary.LittleEndian.Uint64(b[12:20])),
 		TheorPriceLimit: int64(binary.LittleEndian.Uint64(b[20:28])),
 	}, true
+}
+
+// walkAuctionUnderlyings walks the NoUnderlyings group following a DiscreteAuction root.
+// Each entry consists of its fixed block (currently empty) followed by a VarString.
+func walkAuctionUnderlyings(body []byte, root int, visit func([]byte)) (int, error) {
+	if root < 52 {
+		return 0, ErrBodyTooShort
+	}
+	if root+3 > len(body) {
+		return 0, ErrTruncatedGroup
+	}
+	block := int(binary.LittleEndian.Uint16(body[root:]))
+	count := int(body[root+2])
+	off := root + 3
+	for i := 0; i < count; i++ {
+		symbol, next, ok := varDataAt(body, off+block)
+		if !ok {
+			return 0, ErrTruncatedGroup
+		}
+		if visit != nil {
+			visit(symbol)
+		}
+		off = next
+	}
+	return off, nil
+}
+
+// DiscreteAuction describes a scheduled discrete auction on SPECTRA.
+type DiscreteAuction struct {
+	TradSesOpenTime, TradSesCloseTimeFrom, TradSesCloseTimeTill uint64
+	AuctionID                                                   int64
+	ExchangeTradingSessionID, EventIDOpen, EventIDClose         int32
+	TradePeriodID                                               int64
+	UnderlyingSymbols                                           []string
+}
+
+func (m Message) DiscreteAuction() (DiscreteAuction, bool) {
+	if m.Kind != KindDiscreteAuction {
+		return DiscreteAuction{}, false
+	}
+	var a DiscreteAuction
+	_, err := walkAuctionUnderlyings(m.body, int(m.Header.BlockLength), func(s []byte) {
+		a.UnderlyingSymbols = append(a.UnderlyingSymbols, string(s))
+	})
+	if err != nil {
+		return DiscreteAuction{}, false
+	}
+	le := binary.LittleEndian
+	a.TradSesOpenTime = le.Uint64(m.body)
+	a.TradSesCloseTimeFrom = le.Uint64(m.body[8:])
+	a.TradSesCloseTimeTill = le.Uint64(m.body[16:])
+	a.AuctionID = int64(le.Uint64(m.body[24:]))
+	a.ExchangeTradingSessionID = int32(le.Uint32(m.body[32:]))
+	a.EventIDOpen = int32(le.Uint32(m.body[36:]))
+	a.EventIDClose = int32(le.Uint32(m.body[40:]))
+	a.TradePeriodID = int64(le.Uint64(m.body[44:]))
+	return a, true
 }

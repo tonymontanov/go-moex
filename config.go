@@ -222,6 +222,8 @@ type SIMBAConfig struct {
 	// ReplayHost — TCP Replay service address (recovery of missed packets
 	// within the current trading session), e.g. "91.203.255.244:7029".
 	ReplayHost string
+	// ReplaySchemaVersion stamps outgoing SIMBA TCP Replay requests. Zero defaults to v9.
+	ReplaySchemaVersion uint16
 	// SourceIPA / SourceIPB — unicast source of every A (resp. B) group as
 	// listed in configuration.xml (production: 91.203.253.244 /
 	// 91.203.255.244). When set, joins are source-specific (SSM), which is

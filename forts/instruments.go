@@ -48,7 +48,8 @@ type Instrument struct {
 	SecurityType             string
 	CFICode                  string
 	StrikePrice              decimal.Decimal
-	ContractMultiplier       int32
+	ContractMultiplier       int32           // NullInt32 when absent or not exactly representable.
+	ContractMultiplierExact  decimal.Decimal // Zero when absent in v8/v9.
 	TradingStatus            simba.SecurityTradingStatus
 	Currency                 string
 	MarketSegmentID          byte
@@ -105,6 +106,9 @@ type InstrumentEvent struct {
 	Time uint64
 }
 
+// DiscreteAuction describes the session times and underlyings of a scheduled auction.
+type DiscreteAuction = simba.DiscreteAuction
+
 // InstrumentSessionConfig — construction parameters.
 type InstrumentSessionConfig struct {
 	// SIMBA — InstrumentsGroupA (+B) required; InstrumentsIncrementalGroupA
@@ -117,19 +121,20 @@ type InstrumentSessionConfig struct {
 	// trading status or limits/margins; prev is the status before.
 	OnStatus func(inst *Instrument, prev simba.SecurityTradingStatus)
 	// OnSessionStatus — TradingSessionStatus messages.
-	OnSessionStatus func(simba.TradingSessionStatus)
-	Metrics         moex.CounterFactory
-	Logger          moex.Logger
+	OnSessionStatus   func(simba.TradingSessionStatus)
+	OnDiscreteAuction func(DiscreteAuction)
+	Metrics           moex.CounterFactory
+	Logger            moex.Logger
 }
 
 // InstrumentSessionStats — counters (read with Stats()).
 type InstrumentSessionStats struct {
-	Packets, ParseErrors, UnknownMessages   uint64
-	Definitions, StatusUpdates, TheorUpdate uint64
-	SessionStatuses, GroupStatuses          uint64
-	Cycles                                  uint64
-	TotNumReports                           uint32
-	Instruments                             int
+	Packets, ParseErrors, UnknownMessages            uint64
+	Definitions, StatusUpdates, TheorUpdate          uint64
+	SessionStatuses, GroupStatuses, DiscreteAuctions uint64
+	Cycles                                           uint64
+	TotNumReports                                    uint32
+	Instruments                                      int
 }
 
 // InstrumentSession — see file header.
@@ -353,6 +358,15 @@ func (s *InstrumentSession) HandlePacket(buf []byte) {
 					s.cfg.OnSessionStatus(t)
 				}
 			}
+		case simba.KindDiscreteAuction:
+			s.mu.Lock()
+			s.stats.DiscreteAuctions++
+			s.mu.Unlock()
+			if s.cfg.OnDiscreteAuction != nil {
+				if auction, ok := m.DiscreteAuction(); ok {
+					s.cfg.OnDiscreteAuction(auction)
+				}
+			}
 		case simba.KindSecurityGroupStatus:
 			s.mu.Lock()
 			s.stats.GroupStatuses++
@@ -421,6 +435,10 @@ func decimal5(m int64) decimal.Decimal {
 }
 
 func (s *InstrumentSession) onDefinition(v simba.SecurityDefinitionView, version uint16, sendingTime uint64) {
+	var multiplier decimal.Decimal
+	if m, ok := v.ContractMultiplierDecimal8(); ok {
+		multiplier = decimal.New(m, -8)
+	}
 	var in Instrument = Instrument{
 		SecurityID:               v.SecurityID(),
 		Symbol:                   string(v.Symbol()),
@@ -430,6 +448,7 @@ func (s *InstrumentSession) onDefinition(v simba.SecurityDefinitionView, version
 		CFICode:                  string(v.CFICode()),
 		StrikePrice:              decimal5(v.StrikePrice()),
 		ContractMultiplier:       v.ContractMultiplier(),
+		ContractMultiplierExact:  multiplier,
 		TradingStatus:            v.TradingStatus(),
 		Currency:                 string(v.Currency()),
 		MarketSegmentID:          v.MarketSegmentID(),

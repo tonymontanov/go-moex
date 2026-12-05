@@ -177,7 +177,7 @@ func NewBookSession(cfg BookSessionConfig) *BookSession {
 		logger = moex.NoopLogger()
 	}
 	if cfg.Feed.Replayer == nil && cfg.SIMBA.ReplayHost != "" {
-		cfg.Feed.Replayer = &simba.ReplayClient{Addr: cfg.SIMBA.ReplayHost}
+		cfg.Feed.Replayer = &simba.ReplayClient{Addr: cfg.SIMBA.ReplayHost, Version: cfg.SIMBA.ReplaySchemaVersion}
 	}
 	var s *BookSession = &BookSession{cfg: cfg, logger: logger, books: make(map[int32]*instrumentBook), changed: make([]*instrumentBook, 0, 64)}
 	s.feedInit()

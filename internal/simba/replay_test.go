@@ -12,7 +12,7 @@ import (
 // fakeReplayServer speaks the §4.2.6 session: expects Logon, answers
 // Logon, expects MarketDataRequest, streams `packets`, sends Logout and
 // waits for the client's Logout.
-func fakeReplayServer(t *testing.T, packets [][]byte, logoutText string, rejectLogon bool) (addr string, done chan error) {
+func fakeReplayServer(t *testing.T, packets [][]byte, logoutText string, rejectLogon bool, version uint16) (addr string, done chan error) {
 	t.Helper()
 	var ln net.Listener
 	var err error
@@ -36,20 +36,20 @@ func fakeReplayServer(t *testing.T, packets [][]byte, logoutText string, rejectL
 		var hdr PacketHeader
 		var body []byte
 		hdr, body, aerr = readPacket(conn, buf)
-		if aerr != nil || sessionKind(body, hdr) != KindLogon {
+		if aerr != nil || sessionKind(body, hdr) != KindLogon || binary.LittleEndian.Uint16(body[6:8]) != version {
 			done <- errors.New("expected Logon")
 			return
 		}
 		if rejectLogon {
 			var text []byte = make([]byte, 256)
 			copy(text, logoutText)
-			_, _ = conn.Write(sessionPacket(1, SchemaVersion9, TemplateLogout, 256, text))
+			_, _ = conn.Write(sessionPacket(1, version, TemplateLogout, 256, text))
 			done <- nil
 			return
 		}
-		_, _ = conn.Write(sessionPacket(1, SchemaVersion9, TemplateLogon, 0, nil))
+		_, _ = conn.Write(sessionPacket(1, version, TemplateLogon, 0, nil))
 		hdr, body, aerr = readPacket(conn, buf)
-		if aerr != nil || sessionKind(body, hdr) != KindMarketDataRequest {
+		if aerr != nil || sessionKind(body, hdr) != KindMarketDataRequest || binary.LittleEndian.Uint16(body[6:8]) != version {
 			done <- errors.New("expected MarketDataRequest")
 			return
 		}
@@ -63,9 +63,9 @@ func fakeReplayServer(t *testing.T, packets [][]byte, logoutText string, rejectL
 		}
 		var text []byte = make([]byte, 256)
 		copy(text, logoutText)
-		_, _ = conn.Write(sessionPacket(2, SchemaVersion9, TemplateLogout, 256, text))
+		_, _ = conn.Write(sessionPacket(2, version, TemplateLogout, 256, text))
 		hdr, body, aerr = readPacket(conn, buf)
-		if aerr != nil || sessionKind(body, hdr) != KindLogout {
+		if aerr != nil || sessionKind(body, hdr) != KindLogout || binary.LittleEndian.Uint16(body[6:8]) != version {
 			done <- errors.New("expected client Logout")
 			return
 		}
@@ -81,7 +81,7 @@ func TestReplayClientHappyPath(t *testing.T) {
 	}
 	var addr string
 	var done chan error
-	addr, done = fakeReplayServer(t, packets, "range served", false)
+	addr, done = fakeReplayServer(t, packets, "range served", false, SchemaVersion9)
 
 	var c ReplayClient = ReplayClient{Addr: addr}
 	var got []uint32
@@ -104,7 +104,7 @@ func TestReplayClientHappyPath(t *testing.T) {
 
 func TestReplayClientRejectedLogon(t *testing.T) {
 	var addr string
-	addr, _ = fakeReplayServer(t, nil, "too many connections", true)
+	addr, _ = fakeReplayServer(t, nil, "too many connections", true, SchemaVersion9)
 	var c ReplayClient = ReplayClient{Addr: addr}
 	var _, err = c.Replay(context.Background(), 1, 2, func([]byte) {})
 	if !errors.Is(err, ErrReplayLogout) {
@@ -136,5 +136,23 @@ func TestListenSourceSpecificLoopback(t *testing.T) {
 	defer l.Close()
 	if !l.SourceSpecific() {
 		t.Fatal("join reported as any-source although SourceIP was set")
+	}
+}
+
+func TestReplaySessionVersion10(t *testing.T) {
+	msg := sbeMessage(TemplateHeartbeat, 0, nil)
+	binary.LittleEndian.PutUint16(msg[6:8], SchemaVersion10)
+	pkt := incrementalPacket(1, FlagLastFragment, msg)
+	addr, done := fakeReplayServer(t, [][]byte{pkt}, "range served", false, SchemaVersion10)
+	c := ReplayClient{Addr: addr, Version: SchemaVersion10}
+	result, err := c.Replay(context.Background(), 1, 1, func([]byte) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Packets != 1 || result.FirstSeq != 1 {
+		t.Fatalf("replayed %+v", result)
+	}
+	if err = <-done; err != nil {
+		t.Fatal(err)
 	}
 }

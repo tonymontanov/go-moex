@@ -150,9 +150,9 @@ func templateName(id uint16) string {
 		return "OrderExec"
 	case simba.TemplateOrderBookSnapshot:
 		return "Snapshot"
-	case simba.TemplateSecurityDefinition:
+	case 21, simba.TemplateSecurityDefinition, 29:
 		return "SecDef"
-	case simba.TemplateSecurityStatus:
+	case 9, simba.TemplateSecurityStatus:
 		return "SecStatus"
 	case simba.TemplateSecurityDefinitionUpdate:
 		return "SecDefUpd"

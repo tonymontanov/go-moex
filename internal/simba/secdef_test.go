@@ -74,6 +74,15 @@ func buildSecDefPacket(version uint16) []byte {
 		put64(326, 9010000000)
 		put64(334, 9412350000)
 	}
+	// Build the v10 wire layout from the v9 fields. Only the multiplier widened.
+	if version == SchemaVersion10 {
+		template, root = 29, 346
+		wide := make([]byte, root)
+		copy(wide[:77], body[:77])
+		binary.LittleEndian.PutUint64(wide[77:85], 100_000_000)
+		copy(wide[85:], body[81:])
+		body = wide
+	}
 	// Groups: MDFeedTypes(0), Underlyings(1), Legs(0), InstrAttrib(1), Events(2).
 	var g []byte
 	dim := func(blockLen, n int) { g = append(g, byte(blockLen), byte(blockLen>>8), byte(n)) }
@@ -150,8 +159,8 @@ func decodeSecDef(t *testing.T, version uint16) SecurityDefinitionView {
 	return v
 }
 
-func TestSecurityDefinitionViewBothVersions(t *testing.T) {
-	for _, version := range []uint16{SchemaVersion8, SchemaVersion9} {
+func TestSecurityDefinitionViewSupportedVersions(t *testing.T) {
+	for _, version := range []uint16{SchemaVersion8, SchemaVersion9, SchemaVersion10} {
 		var v SecurityDefinitionView = decodeSecDef(t, version)
 		if v.TotNumReports() != 745 || string(v.Symbol()) != "Si-12.26" || v.SecurityID() != 305203 ||
 			string(v.SecurityAltID()) != "SiZ6" || v.SecurityAltIDSource() != '8' || string(v.SecurityType()) != "FUT" ||
@@ -264,5 +273,28 @@ func TestTradingSessionStatusDecode(t *testing.T) {
 	if !ok || ts.TradingSessionID != 3 || ts.ExchangeTradingSessionID != 7562 || ts.TradSesStatus != TradSesStatusOpen ||
 		ts.MarketSegmentID != 'F' || ts.TradSesEvent != 3 || ts.TradePeriodID != 743 {
 		t.Fatalf("%+v %v", ts, ok)
+	}
+}
+
+func TestDecimal8ContractMultiplier(t *testing.T) {
+	for _, m := range []int64{12_345_678, -123_456_789, 2147483648 * 100_000_000, math.MaxInt64} {
+		pkt := buildSecDefPacket(SchemaVersion10)
+		binary.LittleEndian.PutUint64(pkt[16+8+77:], uint64(m))
+		p, err := ParsePacket(pkt, SchemaVersion10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg, ok, err := p.Next()
+		if !ok || err != nil {
+			t.Fatalf("Next: %t, %v", ok, err)
+		}
+		v, ok := msg.SecurityDefinitionView()
+		if !ok {
+			t.Fatal("missing definition")
+		}
+		exact, valid := v.ContractMultiplierDecimal8()
+		if !valid || exact != m || v.ContractMultiplier() != NullInt32 {
+			t.Fatalf("multiplier %d: %d, %t, %d", m, exact, valid, v.ContractMultiplier())
+		}
 	}
 }
