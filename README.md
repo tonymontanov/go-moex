@@ -126,6 +126,8 @@ go-moex/
     └── TS-SINGLE-EXCHANGE-SDK*.md  # original technical specification (EN/RU)
 ```
 
+[Приватные снимки Plaza II и воспроизведение записей SPECTRA Т1](docs/plaza-private.md)
+
 ## Testing
 
 ```bash

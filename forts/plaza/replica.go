@@ -1,0 +1,290 @@
+// Package plaza восстанавливает состояние одного клиентского кода по приватным
+// таблицам CGate. Реплика относится к простым фьючерсам и опционам SPECTRA.
+package plaza
+
+import (
+	"cmp"
+	"fmt"
+	"maps"
+	"math"
+	"slices"
+)
+
+type Stream string
+
+const (
+	Book      Stream = "FORTS_USERORDERBOOK_REPL"
+	Trades    Stream = "FORTS_TRADE_REPL"
+	Positions Stream = "FORTS_POS_REPL"
+)
+
+var streams = []Stream{Book, Trades, Positions}
+
+// Row содержит выбранные поля таблиц, без логинов, комментариев и чужих клиентских кодов.
+// Price — точное десятичное значение. В user_deal сохраняются только стороны своего раздела.
+type Row struct {
+	ID          int64  `json:"id"`
+	Rev         int64  `json:"rev"`
+	Removed     bool   `json:"removed,omitempty"`
+	Session     int32  `json:"session,omitempty"`
+	Instrument  int32  `json:"instrument,omitempty"`
+	Order       int64  `json:"order,omitempty"`
+	ExtID       int32  `json:"ext_id,omitempty"`
+	Side        int8   `json:"side,omitempty"`
+	Price       string `json:"price,omitempty"`
+	Remaining   int64  `json:"remaining,omitempty"`
+	Action      int8   `json:"action,omitempty"`
+	Deal        int64  `json:"deal,omitempty"`
+	BuyOrder    int64  `json:"buy_order,omitempty"`
+	SellOrder   int64  `json:"sell_order,omitempty"`
+	Quantity    int64  `json:"quantity,omitempty"`
+	Publication int8   `json:"publication,omitempty"`
+	TradesRev   int64  `json:"trades_rev,omitempty"`
+	TradesLife  int64  `json:"trades_life,omitempty"`
+}
+
+// Event — одно уведомление подписки. Потеря транспорта завершает поколение.
+type Event struct {
+	Stream Stream `json:"stream"`
+	Kind   string `json:"kind"`
+	Table  string `json:"table,omitempty"`
+	Value  int64  `json:"value,omitempty"`
+	Row    *Row   `json:"row,omitempty"`
+}
+
+type table struct {
+	rows  map[int64]Row
+	rev   int64
+	floor int64
+}
+
+type streamState struct {
+	life    int64
+	online  bool
+	tx      bool
+	pending []Event
+	tables  map[string]*table
+}
+
+type Replica struct {
+	account string
+	states  map[Stream]*streamState
+}
+
+func NewReplica(account string) *Replica {
+	r := &Replica{account: account, states: make(map[Stream]*streamState)}
+	for _, s := range streams {
+		r.reset(s, 0)
+	}
+	return r
+}
+
+func (r *Replica) reset(s Stream, life int64) {
+	r.states[s] = &streamState{life: life, tables: make(map[string]*table)}
+}
+
+func validTable(s Stream, name string) bool {
+	switch s {
+	case Book:
+		return name == "orders" || name == "info"
+	case Trades:
+		return name == "orders_log" || name == "user_deal" || name == "sys_events"
+	case Positions:
+		return name == "position"
+	}
+	return false
+}
+
+// Apply принимает события последовательно. После ошибки вызывающий прекращает чтение
+// и открывает подписки с полным снимком. Пока транзакция открыта, срез недоступен.
+func (r *Replica) Apply(e Event) error {
+	s, ok := r.states[e.Stream]
+	if !ok {
+		return fmt.Errorf("unknown stream %q", e.Stream)
+	}
+	switch e.Kind {
+	case "life":
+		if e.Value <= 0 {
+			return fmt.Errorf("invalid life %d", e.Value)
+		}
+		r.reset(e.Stream, e.Value)
+	case "close":
+		r.reset(e.Stream, 0)
+	case "online":
+		if s.tx || s.life == 0 {
+			return fmt.Errorf("%s: premature ONLINE", e.Stream)
+		}
+		s.online = true
+	case "begin":
+		if s.tx {
+			return fmt.Errorf("%s: nested transaction", e.Stream)
+		}
+		s.tx = true
+	case "commit", "rollback":
+		if !s.tx {
+			return fmt.Errorf("%s: %s outside transaction", e.Stream, e.Kind)
+		}
+		if e.Kind == "commit" {
+			for _, change := range s.pending {
+				s.apply(change)
+			}
+		}
+		s.pending = nil
+		s.tx = false
+	case "row", "clear":
+		if !validTable(e.Stream, e.Table) {
+			return fmt.Errorf("%s: unknown table %q", e.Stream, e.Table)
+		}
+		if e.Kind == "row" {
+			if !s.tx || e.Row == nil || e.Row.Rev <= 0 {
+				return fmt.Errorf("%s: invalid data or transaction", e.Table)
+			}
+			row := *e.Row
+			e.Row = &row
+		} else if e.Table == "orders_log" && e.Value == math.MaxInt64 && s.online {
+			return fmt.Errorf("order log revision reset; reopen all snapshots")
+		} else if e.Value < 0 {
+			return fmt.Errorf("%s: negative clear revision", e.Table)
+		}
+		if s.tx {
+			s.pending = append(s.pending, e)
+		} else {
+			s.apply(e)
+		}
+	default:
+		return fmt.Errorf("unknown event %q", e.Kind)
+	}
+	return nil
+}
+
+func (s *streamState) apply(e Event) {
+	t := s.tables[e.Table]
+	if t == nil {
+		t = &table{rows: make(map[int64]Row)}
+		s.tables[e.Table] = t
+	}
+	if e.Kind == "clear" {
+		if e.Value == math.MaxInt64 {
+			clear(t.rows)
+			t.rev = 0
+			t.floor = 0
+			return
+		}
+		t.floor = max(t.floor, e.Value)
+		maps.DeleteFunc(t.rows, func(_ int64, row Row) bool { return row.Rev < e.Value })
+		return
+	}
+	row := *e.Row
+	if row.Rev <= t.rev || row.Rev < t.floor {
+		return
+	}
+	t.rev = row.Rev
+	if row.Removed {
+		delete(t.rows, row.ID)
+	} else {
+		t.rows[row.ID] = row
+	}
+}
+
+type Cursor struct {
+	Life      int64
+	Online    bool
+	Revisions map[string]int64
+}
+
+type Snapshot struct {
+	Account            string
+	Cursors            map[Stream]Cursor
+	TradesRev          int64
+	LatestEventSession int32
+	OrderLog           []Row
+	Orders             []Row
+	Deals              []Row
+	Positions          []Row
+}
+
+func (s *streamState) rows(name string) []Row {
+	t := s.tables[name]
+	if t == nil {
+		return nil
+	}
+	return ordered(t.rows)
+}
+func ordered(rows map[int64]Row) []Row {
+	result := slices.Collect(maps.Values(rows))
+	slices.SortFunc(result, func(a, b Row) int {
+		if byRevision := cmp.Compare(a.Rev, b.Rev); byRevision != 0 {
+			return byRevision
+		}
+		return cmp.Compare(a.Order, b.Order)
+	})
+	return result
+}
+
+// Snapshot совмещает опубликованный снимок orders с более поздними orders_log
+// только в том же номере жизни. Причина ожидания возвращается отдельно.
+func (r *Replica) Snapshot() (Snapshot, string) {
+	out := Snapshot{Account: r.account, Cursors: make(map[Stream]Cursor)}
+	for _, name := range streams {
+		s := r.states[name]
+		c := Cursor{Life: s.life, Online: s.online, Revisions: make(map[string]int64)}
+		for name, t := range s.tables {
+			c.Revisions[name] = t.rev
+		}
+		out.Cursors[name] = c
+	}
+	for _, name := range streams {
+		s := r.states[name]
+		if !s.online || s.tx {
+			return out, fmt.Sprintf("waiting for %s ONLINE / commit", name)
+		}
+	}
+	book, trade := r.states[Book], r.states[Trades]
+	info := book.rows("info")
+	if len(info) != 1 || info[0].Publication != 1 {
+		return out, "waiting for completed order publication"
+	}
+	boundary := info[0]
+	if boundary.TradesLife != trade.life || boundary.TradesRev < 0 {
+		return out, "order publication and trade stream cursors disagree"
+	}
+	if t := trade.tables["orders_log"]; t != nil && t.floor > 0 && boundary.TradesRev < t.floor-1 {
+		return out, "order log was cleared past snapshot cursor"
+	}
+	journal := trade.rows("orders_log")
+	deals := trade.rows("user_deal")
+	positions := r.states[Positions].rows("position")
+	orders := book.rows("orders")
+	if len(journal)+len(deals)+len(positions)+len(orders) == 0 {
+		return out, "no private rows corroborate the selected account"
+	}
+	active := make(map[int64]Row)
+	for _, row := range orders {
+		if row.Order <= 0 || row.Remaining <= 0 {
+			return out, "invalid active order in snapshot"
+		}
+		active[row.Order] = row
+	}
+	for _, row := range journal {
+		if row.Rev <= boundary.TradesRev {
+			continue
+		}
+		if row.Order <= 0 || row.Action < 0 || row.Action > 3 || row.Remaining < 0 {
+			return out, "invalid order log entry"
+		}
+		if row.Action == 0 || row.Remaining == 0 {
+			delete(active, row.Order)
+		} else {
+			active[row.Order] = row
+		}
+	}
+	out.TradesRev = boundary.TradesRev
+	out.Orders = ordered(active)
+	out.OrderLog = journal
+	out.Deals = deals
+	out.Positions = positions
+	if events := trade.rows("sys_events"); len(events) > 0 {
+		out.LatestEventSession = events[len(events)-1].Session
+	}
+	return out, ""
+}
