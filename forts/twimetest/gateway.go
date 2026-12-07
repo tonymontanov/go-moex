@@ -35,8 +35,12 @@ type Script func(g *Gateway, f twime.Frame) (handled bool)
 
 // Gateway — one listening fake gateway.
 type Gateway struct {
-	t  testing.TB
-	ln net.Listener
+	t        testing.TB
+	ln       net.Listener
+	stopOnce sync.Once
+	stopErr  error
+	stopping bool
+	done     chan struct{}
 
 	mu         sync.Mutex
 	conn       net.Conn
@@ -77,17 +81,40 @@ func (g *Gateway) OnAccepted(fn func(AcceptedOrder) bool) {
 // New starts a gateway on 127.0.0.1:0 (closed on test cleanup).
 func New(t testing.TB) *Gateway {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	g, err := newGateway(t)
 	if err != nil {
 		t.Fatal(err)
 	}
-	g := &Gateway{
-		t: t, ln: ln, nextSeq: 1, log: map[uint64][]byte{}, keepalive: 1000,
-		inbound: make(chan twime.Frame, 4096), established: make(chan struct{}, 1), closed: make(chan struct{}, 16),
-	}
 	go g.acceptLoop()
-	t.Cleanup(func() { _ = ln.Close(); g.Drop() })
+	t.Cleanup(func() { _ = g.Close() })
 	return g
+}
+
+func newGateway(t testing.TB) (*Gateway, error) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		return nil, err
+	}
+	return &Gateway{
+		t: t, ln: ln, nextSeq: 1, log: map[uint64][]byte{}, keepalive: 1000, done: make(chan struct{}),
+		inbound: make(chan twime.Frame, 4096), established: make(chan struct{}, 1), closed: make(chan struct{}, 16),
+	}, nil
+}
+
+// Close останавливает приём и дожидается закрытия активной сессии.
+func (g *Gateway) Close() error {
+	g.stopOnce.Do(func() {
+		g.mu.Lock()
+		g.stopping = true
+		c := g.conn
+		g.mu.Unlock()
+		g.stopErr = g.ln.Close()
+		if c != nil {
+			_ = c.Close()
+		}
+		<-g.done
+	})
+	return g.stopErr
 }
 
 // Addr — host:port to dial.
@@ -127,12 +154,18 @@ func (g *Gateway) Inbound() <-chan twime.Frame { return g.inbound }
 func (g *Gateway) Closed() <-chan struct{} { return g.closed }
 
 func (g *Gateway) acceptLoop() {
+	defer close(g.done)
 	for {
 		c, err := g.ln.Accept()
 		if err != nil {
 			return
 		}
 		g.mu.Lock()
+		if g.stopping {
+			g.mu.Unlock()
+			_ = c.Close()
+			return
+		}
 		g.conn = c
 		g.mu.Unlock()
 		g.serve(c)
@@ -146,9 +179,10 @@ func (g *Gateway) acceptLoop() {
 // Write sends raw bytes to the connected client.
 func (g *Gateway) Write(b []byte) {
 	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.conn != nil {
-		_, _ = g.conn.Write(b)
+	c := g.conn
+	g.mu.Unlock()
+	if c != nil {
+		_, _ = c.Write(b)
 	}
 }
 
@@ -222,6 +256,32 @@ func (g *Gateway) serve(c net.Conn) {
 		f, err := rd.ReadFrame()
 		if err != nil {
 			return
+		}
+		switch f.Template() {
+		case twime.TemplateEstablish:
+			if len(f.Body) < twime.BlockLengthEstablish {
+				return
+			}
+		case twime.TemplateRetransmitRequest:
+			if len(f.Body) < twime.BlockLengthRetransmitRequest {
+				return
+			}
+		case twime.TemplateNewOrderSingle:
+			if len(f.Body) < twime.BlockLengthNewOrderSingle {
+				return
+			}
+		case twime.TemplateOrderCancelRequest, twime.TemplateOrderIcebergCancelRequest:
+			if len(f.Body) < twime.BlockLengthOrderCancelRequest {
+				return
+			}
+		case twime.TemplateOrderReplaceRequest:
+			if len(f.Body) < twime.BlockLengthOrderReplaceRequest {
+				return
+			}
+		default:
+			if twime.IsTradingTemplate(f.Template()) && len(f.Body) < 8 {
+				return
+			}
 		}
 		cp := f
 		cp.Body = append([]byte(nil), f.Body...)

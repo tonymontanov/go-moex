@@ -4,6 +4,7 @@ package twimetest
 import (
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"sync"
 	"testing"
@@ -33,12 +34,44 @@ const AccountLife int64 = 20
 
 func NewAccountGateway(t testing.TB, account string, instrument int32) *AccountGateway {
 	t.Helper()
-	if len(account) != 7 || instrument <= 0 {
-		t.Fatal("invalid simulator account or instrument")
+	a, err := listenAccount(t, account, instrument)
+	if err != nil {
+		t.Fatal(err)
 	}
-	a := &AccountGateway{Gateway: New(t), account: account, instrument: instrument, active: make(map[int64]plaza.Row), used: make(map[uint64]bool)}
-	a.SetScript(a.handle)
+	t.Cleanup(func() { _ = a.Close() })
 	return a
+}
+
+// AccountSimulator — управление локальным счётом из процесса стенда.
+// Команды клиента проходят через обычное TCP-соединение.
+type AccountSimulator interface {
+	Addr() string
+	WriteCapture(io.Writer) error
+	LoseNextCreateAck()
+	Close() error
+}
+
+// ListenAccountGateway открывает только loopback. Состояние живёт до Close.
+func ListenAccountGateway(account string, instrument int32) (AccountSimulator, error) {
+	a, err := listenAccount(nil, account, instrument)
+	if err != nil {
+		return nil, err
+	}
+	return a, nil
+}
+
+func listenAccount(t testing.TB, account string, instrument int32) (*AccountGateway, error) {
+	if len(account) != 7 || instrument <= 0 {
+		return nil, errors.New("invalid simulator account or instrument")
+	}
+	g, err := newGateway(t)
+	if err != nil {
+		return nil, err
+	}
+	a := &AccountGateway{Gateway: g, account: account, instrument: instrument, active: make(map[int64]plaza.Row), used: make(map[uint64]bool)}
+	a.SetScript(a.handle)
+	go g.acceptLoop()
+	return a, nil
 }
 
 // LoseNextCreateAck сохраняет следующую принятую постановку в журнале,
