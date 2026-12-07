@@ -22,6 +22,7 @@ type AccountGateway struct {
 	*Gateway
 	account    string
 	instrument int32
+	life       int64
 	mu         sync.Mutex
 	active     map[int64]plaza.Row
 	used       map[uint64]bool
@@ -34,7 +35,7 @@ const AccountLife int64 = 20
 
 func NewAccountGateway(t testing.TB, account string, instrument int32) *AccountGateway {
 	t.Helper()
-	a, err := listenAccount(t, account, instrument)
+	a, err := listenAccount(t, account, instrument, AccountLife)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,22 +54,27 @@ type AccountSimulator interface {
 
 // ListenAccountGateway открывает только loopback. Состояние живёт до Close.
 func ListenAccountGateway(account string, instrument int32) (AccountSimulator, error) {
-	a, err := listenAccount(nil, account, instrument)
+	return ListenAccountGeneration(account, instrument, AccountLife)
+}
+
+// ListenAccountGeneration задаёт номер жизни репликации для одного запуска модели.
+func ListenAccountGeneration(account string, instrument int32, life int64) (AccountSimulator, error) {
+	a, err := listenAccount(nil, account, instrument, life)
 	if err != nil {
 		return nil, err
 	}
 	return a, nil
 }
 
-func listenAccount(t testing.TB, account string, instrument int32) (*AccountGateway, error) {
-	if len(account) != 7 || instrument <= 0 {
+func listenAccount(t testing.TB, account string, instrument int32, life int64) (*AccountGateway, error) {
+	if len(account) != 7 || instrument <= 0 || life <= 0 {
 		return nil, errors.New("invalid simulator account or instrument")
 	}
 	g, err := newGateway(t)
 	if err != nil {
 		return nil, err
 	}
-	a := &AccountGateway{Gateway: g, account: account, instrument: instrument, active: make(map[int64]plaza.Row), used: make(map[uint64]bool)}
+	a := &AccountGateway{Gateway: g, account: account, instrument: instrument, life: life, active: make(map[int64]plaza.Row), used: make(map[uint64]bool)}
 	a.SetScript(a.handle)
 	go g.acceptLoop()
 	return a, nil
@@ -155,13 +161,13 @@ func (a *AccountGateway) WriteCapture(w io.Writer) error {
 		return err
 	}
 	for _, s := range []plaza.Stream{plaza.Book, plaza.Trades, plaza.Positions} {
-		events := []plaza.Event{{Stream: s, Kind: "life", Value: AccountLife}, {Stream: s, Kind: "begin"}}
+		events := []plaza.Event{{Stream: s, Kind: "life", Value: a.life}, {Stream: s, Kind: "begin"}}
 		row := func(table string, r plaza.Row) {
 			events = append(events, plaza.Event{Stream: s, Kind: "row", Table: table, Row: &r})
 		}
 		switch s {
 		case plaza.Book:
-			row("info", plaza.Row{ID: 1, Rev: 1, Publication: 1, TradesLife: AccountLife, TradesRev: 0})
+			row("info", plaza.Row{ID: 1, Rev: 1, Publication: 1, TradesLife: a.life, TradesRev: 0})
 		case plaza.Trades:
 			row("sys_events", plaza.Row{ID: 1, Rev: 1, Session: AccountSession})
 			for _, r := range rows {

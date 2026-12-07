@@ -59,3 +59,7 @@ go run ./cmd/plaza-snapshot -account TEST001 -replay forts/plaza/testdata/t1-pri
 ```bash
 GOWORK=off GOPROXY=off go test -race -count=1 -run '^TestSimulatorSurvivesClientRestart$' ./cmd/spectra-sim
 ```
+
+Для отдельных процессов ядра используйте `spectra-sim -run-dir DIR` в существующем каталоге `0700` или выделенном групповом каталоге `02770`. Флаг `-lose-next-ack` один раз разрывает соединение после принятия первой допустимой заявки. Имитатор остаётся до SIGTERM или SIGINT. Ядро обращается к `DIR/sim.sock`, а обработчик имитатора передаёт команды на собственный TWIME-шлюз через loopback.
+
+`GET /session` возвращает `life`, `account` и `instrument`. Номер `life` выбирается заново при старте и попадает в приватные потоки Plaza II. Для этого запуска доступны `GET /runs/{life}/snapshot` (запись NDJSON), `POST /runs/{life}/submit` и `POST /runs/{life}/cancel` (запросы SDK `types.CreateOrderRequest` и `types.CancelOrderRequest`, ответ `types.OrderInfo`). Путь прежнего запуска возвращает HTTP 404. При потере подтверждения клиент сверяет собственный журнал со снимком модели.

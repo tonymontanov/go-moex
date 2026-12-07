@@ -4,10 +4,14 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/tonymontanov/go-moex/forts/twimetest"
 )
@@ -59,7 +63,22 @@ func run(in io.Reader, out io.Writer) error {
 }
 
 func main() {
-	if err := run(os.Stdin, os.Stdout); err != nil {
+	dir := flag.String("run-dir", "", "каталог 0700 или 02770 для локального Unix-сокета ED-6.27")
+	lose := flag.Bool("lose-next-ack", false, "потерять первое подтверждение в режиме -run-dir")
+	flag.Parse()
+	var err error
+	switch {
+	case flag.NArg() != 0 || (*lose && *dir == ""):
+		flag.Usage()
+		os.Exit(2)
+	case *dir != "":
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		err = serveVenue(ctx, *dir, *lose)
+	default:
+		err = run(os.Stdin, os.Stdout)
+	}
+	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
