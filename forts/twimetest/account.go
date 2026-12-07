@@ -1,0 +1,148 @@
+// Package twimetest содержит локальный TCP-имитатор шлюза SPECTRA.
+package twimetest
+
+import (
+	"encoding/binary"
+	"encoding/json"
+	"io"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/shopspring/decimal"
+	"github.com/tonymontanov/go-moex/forts/plaza"
+	"github.com/tonymontanov/go-moex/internal/twime"
+)
+
+// AccountGateway хранит независимый журнал постановок и адресных отмен. Шлюз
+// остаётся в процессе стенда, пока управляемое ядро перезапускается. Модель
+// одного раздела принимает только дневные лимитные заявки, исполнения отсутствуют.
+type AccountGateway struct {
+	*Gateway
+	account    string
+	instrument int32
+	mu         sync.Mutex
+	active     map[int64]plaza.Row
+	used       map[uint64]bool
+	rows       []plaza.Row
+	loseAck    bool
+}
+
+const AccountSession int32 = 6543
+const AccountLife int64 = 20
+
+func NewAccountGateway(t testing.TB, account string, instrument int32) *AccountGateway {
+	t.Helper()
+	if len(account) != 7 || instrument <= 0 {
+		t.Fatal("invalid simulator account or instrument")
+	}
+	a := &AccountGateway{Gateway: New(t), account: account, instrument: instrument, active: make(map[int64]plaza.Row), used: make(map[uint64]bool)}
+	a.SetScript(a.handle)
+	return a
+}
+
+// LoseNextCreateAck сохраняет следующую принятую постановку в журнале,
+// удерживает подтверждение и разрывает соединение.
+func (a *AccountGateway) LoseNextCreateAck() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.loseAck = true
+}
+
+func (a *AccountGateway) handle(g *Gateway, f twime.Frame) bool {
+	if !twime.IsTradingTemplate(f.Template()) {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	id := ClOrdID(f)
+	reject := func() bool { g.Push(twime.BusinessMessageReject{ClOrdID: id, OrdRejReason: 1}); return true }
+	if a.used[id] || id == 0 {
+		return reject()
+	}
+	a.used[id] = true
+	b := f.Body
+	switch f.Template() {
+	case twime.TemplateNewOrderSingle:
+		if len(b) < twime.BlockLengthNewOrderSingle || string(b[40:47]) != a.account || int32(binary.LittleEndian.Uint32(b[24:28])) != a.instrument || twime.TimeInForce(b[37]) != twime.TimeInForceDay {
+			return reject()
+		}
+		price := int64(binary.LittleEndian.Uint64(b[16:24]))
+		qty := binary.LittleEndian.Uint32(b[32:36])
+		side := twime.Side(b[38])
+		if price <= 0 || qty == 0 || side != twime.SideBuy && side != twime.SideSell {
+			return reject()
+		}
+		link := int32(binary.LittleEndian.Uint32(b[28:32]))
+		orderID := int64(len(a.rows) + 1)
+		r := plaza.Row{Session: AccountSession, Instrument: a.instrument, Order: orderID, ExtID: link, Price: decimal.New(price, -5).String(), Side: int8(side), Remaining: int64(qty), Action: 1}
+		a.active[orderID] = r
+		a.appendRow(r)
+		ack := twime.NewOrderSingleResponse{ClOrdID: id, Timestamp: twime.TimestampOf(time.Now()), ExpireDate: binary.LittleEndian.Uint64(b[8:16]), OrderID: orderID, Flags: twime.FlagDay, Price: price, SecurityID: a.instrument, OrderQty: qty, TradingSessionID: AccountSession, ClOrdLinkID: link, Side: side, ComplianceID: twime.ComplianceID(b[36])}
+		if a.loseAck {
+			a.loseAck = false
+			g.Record(ack)
+			g.Drop()
+		} else {
+			g.Push(ack)
+		}
+	case twime.TemplateOrderCancelRequest:
+		if len(b) < twime.BlockLengthOrderCancelRequest || string(b[21:28]) != a.account || int32(binary.LittleEndian.Uint32(b[16:20])) != a.instrument {
+			return reject()
+		}
+		orderID := int64(binary.LittleEndian.Uint64(b[8:16]))
+		r, ok := a.active[orderID]
+		if !ok {
+			return reject()
+		}
+		qty := uint32(r.Remaining)
+		r.Action, r.Remaining = 0, 0
+		a.appendRow(r)
+		delete(a.active, orderID)
+		g.Push(twime.OrderCancelResponse{ClOrdID: id, Timestamp: twime.TimestampOf(time.Now()), OrderID: orderID, Flags: twime.FlagCancel, OrderQty: qty, ClOrdLinkID: r.ExtID, TradingSessionID: AccountSession})
+	default:
+		return reject()
+	}
+	return true
+}
+func (a *AccountGateway) appendRow(r plaza.Row) {
+	r.ID = int64(len(a.rows) + 1)
+	r.Rev = r.ID
+	a.rows = append(a.rows, r)
+}
+
+// WriteCapture сериализует три потока в формате plaza.Replay из состояния
+// шлюза. Снимок согласован на одной ревизии с журналом. Позиция модели нулевая.
+func (a *AccountGateway) WriteCapture(w io.Writer) error {
+	a.mu.Lock()
+	rows := append([]plaza.Row(nil), a.rows...)
+	a.mu.Unlock()
+	enc := json.NewEncoder(w)
+	if err := enc.Encode(plaza.RecordHeader{Version: 1, Account: a.account}); err != nil {
+		return err
+	}
+	for _, s := range []plaza.Stream{plaza.Book, plaza.Trades, plaza.Positions} {
+		events := []plaza.Event{{Stream: s, Kind: "life", Value: AccountLife}, {Stream: s, Kind: "begin"}}
+		row := func(table string, r plaza.Row) {
+			events = append(events, plaza.Event{Stream: s, Kind: "row", Table: table, Row: &r})
+		}
+		switch s {
+		case plaza.Book:
+			row("info", plaza.Row{ID: 1, Rev: 1, Publication: 1, TradesLife: AccountLife, TradesRev: 0})
+		case plaza.Trades:
+			row("sys_events", plaza.Row{ID: 1, Rev: 1, Session: AccountSession})
+			for _, r := range rows {
+				row("orders_log", r)
+			}
+		case plaza.Positions:
+			row("position", plaza.Row{ID: 1, Rev: 1, Instrument: a.instrument, Quantity: 0})
+		}
+		events = append(events, plaza.Event{Stream: s, Kind: "commit"}, plaza.Event{Stream: s, Kind: "online"})
+		for _, e := range events {
+			if err := enc.Encode(e); err != nil {
+				return err
+			}
+		}
+	}
+	return enc.Encode(plaza.Event{Kind: "end"})
+}
