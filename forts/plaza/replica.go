@@ -13,9 +13,11 @@ import (
 type Stream string
 
 const (
-	Book      Stream = "FORTS_USERORDERBOOK_REPL"
-	Trades    Stream = "FORTS_TRADE_REPL"
-	Positions Stream = "FORTS_POS_REPL"
+	Participant Stream = "FORTS_PART_REPL"
+	Profile     Stream = "FORTS_REFDATA_REPL"
+	Book        Stream = "FORTS_USERORDERBOOK_REPL"
+	Trades      Stream = "FORTS_TRADE_REPL"
+	Positions   Stream = "FORTS_POS_REPL"
 )
 
 var streams = []Stream{Book, Trades, Positions}
@@ -29,6 +31,7 @@ type Row struct {
 	Session     int32  `json:"session,omitempty"`
 	Instrument  int32  `json:"instrument,omitempty"`
 	Order       int64  `json:"order,omitempty"`
+	XStatus     uint64 `json:"xstatus,omitempty"`
 	ExtID       int32  `json:"ext_id,omitempty"`
 	Side        int8   `json:"side,omitempty"`
 	Price       string `json:"price,omitempty"`
@@ -79,12 +82,38 @@ func NewReplica(account string) *Replica {
 	return r
 }
 
+// NewParticipantReplica наблюдает видимость раздела через отдельную подписку.
+func NewParticipantReplica(account string) *Replica {
+	r := NewReplica(account)
+	r.reset(Participant, 0)
+	r.reset(Profile, 0)
+	return r
+}
+
+// ParticipantVisible требует подтверждённую строку в завершённой транзакции после ONLINE.
+func (r *Replica) ParticipantVisible() bool {
+	for _, source := range []struct {
+		stream Stream
+		table  string
+	}{{Participant, "part"}, {Profile, "user"}} {
+		s := r.states[source.stream]
+		if s != nil && s.online && s.life > 0 && !s.tx && len(s.rows(source.table)) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *Replica) reset(s Stream, life int64) {
 	r.states[s] = &streamState{life: life, tables: make(map[string]*table)}
 }
 
 func validTable(s Stream, name string) bool {
 	switch s {
+	case Profile:
+		return name == "user"
+	case Participant:
+		return name == "part"
 	case Book:
 		return name == "orders" || name == "info"
 	case Trades:
@@ -226,6 +255,9 @@ func ordered(rows map[int64]Row) []Row {
 	return result
 }
 
+// EmptyVisibility означает, что потоки синхронизированы, но собственных строк нет.
+const EmptyVisibility = "no private rows corroborate the selected account"
+
 // Snapshot совмещает опубликованный снимок orders с более поздними orders_log
 // только в том же номере жизни. Причина ожидания возвращается отдельно.
 func (r *Replica) Snapshot() (Snapshot, string) {
@@ -260,9 +292,6 @@ func (r *Replica) Snapshot() (Snapshot, string) {
 	deals := trade.rows("user_deal")
 	positions := r.states[Positions].rows("position")
 	orders := book.rows("orders")
-	if len(journal)+len(deals)+len(positions)+len(orders) == 0 {
-		return out, "no private rows corroborate the selected account"
-	}
 	active := make(map[int64]Row)
 	for _, row := range orders {
 		if row.Order <= 0 || row.Remaining <= 0 {
@@ -290,6 +319,9 @@ func (r *Replica) Snapshot() (Snapshot, string) {
 	out.Positions = positions
 	if events := trade.rows("sys_events"); len(events) > 0 {
 		out.LatestEventSession = events[len(events)-1].Session
+	}
+	if len(journal)+len(deals)+len(positions)+len(orders) == 0 {
+		return out, EmptyVisibility
 	}
 	out.complete = true
 	return out, ""

@@ -55,6 +55,7 @@ type field struct {
 type listener struct {
 	name    Stream
 	account string
+	login   string
 	emit    func(Event) error
 	err     error
 	native  *C.cg_listener_t
@@ -63,11 +64,13 @@ type listener struct {
 }
 
 var nativeEnv sync.Mutex
-var schemas = map[Stream]string{Book: "userorderbook.ini", Trades: "trades.ini", Positions: "pos.ini"}
+var schemas = map[Stream]string{Book: "userorderbook.ini", Trades: "trades.ini", Positions: "pos.ini", Participant: "part.ini", Profile: "refdata.ini"}
 var fields = map[string]string{
+	"user":       "client_code:c7 login:c20",
+	"part":       "client_code:c7",
 	"sys_events": "sess_id:i4",
 	"orders":     "client_code:c7 sess_id:i4 isin_id:i4 private_order_id:i8 private_amount_rest:i8 private_action:i1 ext_id:i4 dir:i1 price:d16.5",
-	"orders_log": "client_code:c7 sess_id:i4 isin_id:i4 private_order_id:i8 private_amount_rest:i8 private_action:i1 ext_id:i4 dir:i1 price:d16.5",
+	"orders_log": "xstatus:i8 client_code:c7 sess_id:i4 isin_id:i4 private_order_id:i8 private_amount_rest:i8 private_action:i1 ext_id:i4 dir:i1 price:d16.5",
 	"user_deal":  "code_buy:c7 code_sell:c7 sess_id:i4 isin_id:i4 id_deal:i8 private_order_id_buy:i8 private_order_id_sell:i8 xamount:i8 price:d16.5",
 	"position":   "client_code:c7 isin_id:i4 xpos:i8",
 	"info":       "publication_state:i1 trades_rev:i8 trades_lifenum:i8",
@@ -91,6 +94,24 @@ func cstring(s string, fn func(*C.char) C.CG_RESULT) C.CG_RESULT {
 // dir содержит официальные схемы, ini — конфигурация клиента CGate. Ключ тестового
 // приложения из примера MOEX применим только на полигоне.
 func Read(ctx context.Context, account, dir, ini string, port int, emit func(Event) error) error {
+	return readStreams(ctx, account, dir, ini, port, emit, streams, "")
+}
+
+// ReadParticipant читает только признак присутствия выбранного раздела в таблице part.
+// Балансы, лимиты и другие клиентские коды не передаются вызывающему.
+func ReadParticipant(ctx context.Context, account, dir, ini string, port int, emit func(Event) error) error {
+	return readStreams(ctx, account, dir, ini, port, emit, []Stream{Participant}, "")
+}
+
+// ReadProfile связывает выбранный логин роутера с разделом по таблице user.
+// Вызывающему возвращается только признак совпадения.
+func ReadProfile(ctx context.Context, account, login, dir, ini string, port int, emit func(Event) error) error {
+	if login == "" {
+		return fmt.Errorf("missing selected profile")
+	}
+	return readStreams(ctx, account, dir, ini, port, emit, []Stream{Profile}, login)
+}
+func readStreams(ctx context.Context, account, dir, ini string, port int, emit func(Event) error, subscriptions []Stream, login string) error {
 	if len(account) != 7 || emit == nil || port < 1 || port > 65535 || dir == "" || ini == "" || strings.ContainsAny(dir+ini, ";|\x00") {
 		return fmt.Errorf("invalid CGate reader configuration")
 	}
@@ -105,7 +126,11 @@ func Read(ctx context.Context, account, dir, ini string, port int, emit func(Eve
 	}
 	defer C.cg_env_close()
 	var conn *C.cg_conn_t
-	rc := cstring("p2tcp://127.0.0.1:"+strconv.Itoa(port)+";app_name=private_snapshot", func(p *C.char) C.CG_RESULT { return C.cg_conn_new(p, &conn) })
+	app := "private_snapshot"
+	if len(subscriptions) == 1 {
+		app = "participant_visibility"
+	}
+	rc := cstring("p2tcp://127.0.0.1:"+strconv.Itoa(port)+";app_name="+app, func(p *C.char) C.CG_RESULT { return C.cg_conn_new(p, &conn) })
 	if err := checked("conn_new", rc); err != nil {
 		return err
 	}
@@ -114,9 +139,9 @@ func Read(ctx context.Context, account, dir, ini string, port int, emit func(Eve
 		return err
 	}
 	defer C.cg_conn_close(conn)
-	listeners := make([]*listener, 0, len(streams))
-	for _, name := range streams {
-		l := &listener{name: name, account: account, emit: emit}
+	listeners := make([]*listener, 0, len(subscriptions))
+	for _, name := range subscriptions {
+		l := &listener{name: name, account: account, login: login, emit: emit}
 		h := cgo.NewHandle(l)
 		defer h.Delete()
 		url := "p2repl://" + string(name) + ";scheme=|FILE|" + filepath.Join(dir, schemas[name]) + "|CustReplScheme"
@@ -297,6 +322,14 @@ func (l *listener) decode(name string, data []byte) (Row, error) {
 	if r.Removed {
 		return r, nil
 	}
+	if name == "user" {
+		r.Removed = !match("client_code") || string(bytes.TrimRight(value("login"), "\x00 ")) != l.login
+		return r, nil
+	}
+	if name == "part" {
+		r.Removed = !match("client_code")
+		return r, nil
+	}
 	if name == "sys_events" {
 		r.Session = i32("sess_id")
 		return r, nil
@@ -340,6 +373,9 @@ func (l *listener) decode(name string, data []byte) (Row, error) {
 	if name != "user_deal" {
 		r.Order = i64("private_order_id")
 		r.ExtID = i32("ext_id")
+		if name == "orders_log" {
+			r.XStatus = uint64(i64("xstatus"))
+		}
 		r.Action = int8(value("private_action")[0])
 		r.Side = int8(value("dir")[0])
 		r.Remaining = i64("private_amount_rest")

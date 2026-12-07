@@ -247,3 +247,7 @@ See `docs/roadmap-2026-09-03.md`. In short: finish the SIMBA leftovers
 TWIME leg offline against the schema and certification samples, and write
 the integration ADR for the consuming application; live checks follow the
 test-circuit credentials and colocation.
+
+### 7 декабря 2026 — исполнитель однократной пробы Т1
+
+В `cmd/t1-disconnect` реализованы адресные операции контролируемого испытания и получение конкретного подтверждения через Recovery. На loopback проверены сетевые постановка Book-or-Cancel, обрыв, восстановление ответа и адресная отмена. Наблюдение через CGate и ограничение предварительно пустого среза описаны в [приватном чтении](plaza-private.md). Фактический результат испытания на Т1 находится в журнале запланированной кампании на qod-server.
