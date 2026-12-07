@@ -53,6 +53,9 @@ func (tc *TradingClient) CreateOrder(ctx context.Context, req types.CreateOrderR
 	if leg := tc.c.twime(); leg != nil {
 		return leg.createOrder(ctx, req)
 	}
+	if req.ClOrdLinkID != 0 || req.ExpectedSecurityID != 0 {
+		return nil, moex.NewError(moex.TransportFIX, moex.ErrorKindInvalidRequest, "", "forts: order link or security ID requires TWIME", nil)
+	}
 
 	var session *fix.Session
 	var err error
@@ -140,6 +143,10 @@ func (tc *TradingClient) ModifyOrder(ctx context.Context, req types.ModifyOrderR
 	if leg := tc.c.twime(); leg != nil {
 		return leg.modifyOrder(ctx, req)
 	}
+	if req.ClOrdLinkID != 0 {
+		return nil, moex.NewError(moex.TransportFIX, moex.ErrorKindInvalidRequest, "", "forts: ClOrdLinkID requires TWIME", nil)
+	}
+
 	var session *fix.Session
 	var err error
 	session, err = tc.c.session()

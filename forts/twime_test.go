@@ -2,15 +2,16 @@ package forts
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"testing"
 	"time"
 
 	"github.com/shopspring/decimal"
 	moex "github.com/tonymontanov/go-moex"
+	"github.com/tonymontanov/go-moex/forts/twimetest"
 	"github.com/tonymontanov/go-moex/forts/types"
 	"github.com/tonymontanov/go-moex/internal/twime"
-	"github.com/tonymontanov/go-moex/internal/twime/twimetest"
 )
 
 const (
@@ -151,6 +152,32 @@ func TestTWIMECancelByOrigClientOrderID(t *testing.T) {
 	}
 }
 
+func TestTWIMEBindingBeforeSend(t *testing.T) {
+	g := twimetest.New(t)
+	c := newTWIMEClient(t, g, nil)
+	req := types.CreateOrderRequest{Symbol: twSymbol, Side: types.SideBuy, Price: decimal.NewFromInt(100), Quantity: 1, ExpectedSecurityID: twSecurityID + 1}
+	if _, err := c.Trading().CreateOrder(context.Background(), req); !moex.IsInvalidRequest(err) {
+		t.Fatalf("unexpected instrument: %v", err)
+	}
+	req.ExpectedSecurityID = twSecurityID
+	req.ClOrdLinkID = twime.NullInt32
+	if _, err := c.Trading().CreateOrder(context.Background(), req); !moex.IsInvalidRequest(err) {
+		t.Fatalf("reserved link: %v", err)
+	}
+	req.ClOrdLinkID = 73
+	info, err := c.Trading().CreateOrder(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame := g.Expect(twime.TemplateNewOrderSingle, time.Second)
+	if int32(binary.LittleEndian.Uint32(frame.Body[28:32])) != 73 || info.SecurityID != twSecurityID || info.TradingSessionID != 6543 {
+		t.Fatal(info)
+	}
+	if _, err := c.Trading().ModifyOrder(context.Background(), types.ModifyOrderRequest{OrderID: info.OrderID, NewPrice: req.Price, NewQuantity: 1, ClOrdLinkID: twime.NullInt32}); !moex.IsInvalidRequest(err) {
+		t.Fatalf("reserved replace link: %v", err)
+	}
+}
+
 func TestTWIMEModify(t *testing.T) {
 	g := twimetest.New(t)
 	c := newTWIMEClient(t, g, nil)
@@ -159,20 +186,26 @@ func TestTWIMEModify(t *testing.T) {
 	defer cancelWatch()
 	updates := c.Trading().WatchOpenOrders(watchCtx)
 	info, err := c.Trading().CreateOrder(ctx, types.CreateOrderRequest{
-		Symbol: twSymbol, Side: types.SideBuy, Price: decimal.NewFromInt(100), Quantity: 7,
+		Symbol: twSymbol, Side: types.SideBuy, Price: decimal.NewFromInt(100), Quantity: 7, ClOrdLinkID: -14,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	g.Expect(twime.TemplateNewOrderSingle, time.Second)
+	frame := g.Expect(twime.TemplateNewOrderSingle, time.Second)
+	if int32(binary.LittleEndian.Uint32(frame.Body[28:32])) != -14 || info.ClOrdLinkID != -14 {
+		t.Fatalf("new link: %d", info.ClOrdLinkID)
+	}
 	nextUpdate(t, updates)
 	replaced, err := c.Trading().ModifyOrder(ctx, types.ModifyOrderRequest{
-		OrderID: info.OrderID, NewPrice: decimal.NewFromInt(101), NewQuantity: 9,
+		OrderID: info.OrderID, NewPrice: decimal.NewFromInt(101), NewQuantity: 9, ClOrdLinkID: 2147483646,
 	})
 	if err != nil {
 		t.Fatalf("ModifyOrder: %v", err)
 	}
 	rr := g.Expect(twime.TemplateOrderReplaceRequest, time.Second)
+	if binary.LittleEndian.Uint32(rr.Body[28:32]) != 2147483646 || replaced.ClOrdLinkID != 2147483646 {
+		t.Fatalf("replace link: %d", replaced.ClOrdLinkID)
+	}
 	if rr.Body[37] != uint8(twime.ReplaceModeChangeOrderQty) {
 		t.Fatalf("replace Mode on the wire %d", rr.Body[37])
 	}

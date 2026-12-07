@@ -285,12 +285,19 @@ func (l *twimeLeg) takePending(id uint64) (twimePending, bool) {
 }
 
 func (l *twimeLeg) createOrder(ctx context.Context, req types.CreateOrderRequest) (*types.OrderInfo, error) {
+	if req.ClOrdLinkID == twime.NullInt32 {
+		return nil, moex.NewError(moex.TransportTWIME, moex.ErrorKindInvalidRequest, "", "forts: reserved TWIME ClOrdLinkID", nil)
+	}
+
 	if l.sess == nil {
 		return nil, l.notConnected()
 	}
 	sid, err := l.securityID(ctx, req.Symbol)
 	if err != nil {
 		return nil, err
+	}
+	if req.ExpectedSecurityID != 0 && req.ExpectedSecurityID != sid {
+		return nil, moex.NewError(moex.TransportTWIME, moex.ErrorKindInvalidRequest, "", "forts: TWIME SecurityID differs from binding", nil)
 	}
 	side, err := twimeSide(req.Side)
 	if err != nil {
@@ -322,7 +329,7 @@ func (l *twimeLeg) createOrder(ctx context.Context, req types.CreateOrderRequest
 		ExpireDate:   expire,
 		Price:        mantissaFromDecimal(req.Price),
 		SecurityID:   sid,
-		ClOrdLinkID:  0,
+		ClOrdLinkID:  req.ClOrdLinkID,
 		OrderQty:     uint32(req.Quantity),
 		ComplianceID: twime.ComplianceID(l.c.cfg.TWIME.ComplianceID),
 		TimeInForce:  tif,
@@ -397,6 +404,10 @@ func (l *twimeLeg) cancelOrder(ctx context.Context, req types.CancelOrderRequest
 }
 
 func (l *twimeLeg) modifyOrder(ctx context.Context, req types.ModifyOrderRequest) (*types.OrderInfo, error) {
+	if req.ClOrdLinkID == twime.NullInt32 {
+		return nil, moex.NewError(moex.TransportTWIME, moex.ErrorKindInvalidRequest, "", "forts: reserved TWIME ClOrdLinkID", nil)
+	}
+
 	if l.sess == nil {
 		return nil, l.notConnected()
 	}
@@ -440,7 +451,7 @@ func (l *twimeLeg) modifyOrder(ctx context.Context, req types.ModifyOrderRequest
 		OrderID:      orderID,
 		Price:        mantissaFromDecimal(req.NewPrice),
 		OrderQty:     qty,
-		ClOrdLinkID:  0,
+		ClOrdLinkID:  req.ClOrdLinkID,
 		SecurityID:   sid,
 		ComplianceID: twime.ComplianceID(l.c.cfg.TWIME.ComplianceID),
 		Mode:         mode,
@@ -524,11 +535,11 @@ func (l *twimeLeg) handleFrame(f twime.Frame) {
 		}
 	case twime.TemplateExecutionSingleReport:
 		if r, err := f.ExecutionSingleReport(); err == nil {
-			l.onFill(r.ClOrdID, r.OrderID, r.SecurityID, r.Side, r.LastPx, r.LastQty, r.OrderQty, r.Timestamp)
+			l.onFill(r.ClOrdID, r.OrderID, r.SecurityID, r.Side, r.LastPx, r.LastQty, r.OrderQty, r.Timestamp, r.ClOrdLinkID, r.TradingSessionID)
 		}
 	case twime.TemplateExecutionMultilegReport:
 		if r, err := f.ExecutionMultilegReport(); err == nil {
-			l.onFill(r.ClOrdID, r.OrderID, r.SecurityID, r.Side, r.LastPx, r.LastQty, r.OrderQty, r.Timestamp)
+			l.onFill(r.ClOrdID, r.OrderID, r.SecurityID, r.Side, r.LastPx, r.LastQty, r.OrderQty, r.Timestamp, r.ClOrdLinkID, r.TradingSessionID)
 		}
 	case twime.TemplateOrderCancelResponse:
 		if r, err := f.OrderCancelResponse(); err == nil {
@@ -601,6 +612,11 @@ func (l *twimeLeg) onNewOrder(r twime.NewOrderSingleResponse) {
 		Account:        p.account,
 		TransactTimeMs: twimeMs(r.Timestamp),
 	}
+	info.SecurityID = r.SecurityID
+	info.TradingSessionID = r.TradingSessionID
+	if r.ClOrdLinkID != twime.NullInt32 {
+		info.ClOrdLinkID = r.ClOrdLinkID
+	}
 	if info.Quantity < info.LeavesQty {
 		info.Quantity = info.LeavesQty
 	}
@@ -628,7 +644,7 @@ func (l *twimeLeg) onNewOrder(r twime.NewOrderSingleResponse) {
 	l.c.fanOutOrder(&snapshot)
 }
 
-func (l *twimeLeg) onFill(clOrdID uint64, orderID int64, securityID int32, side twime.Side, lastPx int64, lastQty, left uint32, ts uint64) {
+func (l *twimeLeg) onFill(clOrdID uint64, orderID int64, securityID int32, side twime.Side, lastPx int64, lastQty, left uint32, ts uint64, linkID, sessionID int32) {
 	px := decimalFromSIMBAMantissa(lastPx)
 	qty := int64(lastQty)
 	l.c.openOrdersMu.Lock()
@@ -640,6 +656,11 @@ func (l *twimeLeg) onFill(clOrdID uint64, orderID int64, securityID int32, side 
 			l.c.clOrdToOrder[info.ClientOrderID] = orderID
 		}
 		l.c.openOrders[orderID] = info
+	}
+	info.SecurityID = securityID
+	info.TradingSessionID = sessionID
+	if linkID != twime.NullInt32 {
+		info.ClOrdLinkID = linkID
 	}
 	newCum := info.CumQty + qty
 	if newCum > 0 {
@@ -680,6 +701,10 @@ func (l *twimeLeg) onCancel(r twime.OrderCancelResponse) {
 	if !ok {
 		info = &types.OrderInfo{OrderID: r.OrderID, Symbol: p.symbol, Side: p.side, Account: p.account}
 		l.c.openOrders[r.OrderID] = info
+	}
+	info.TradingSessionID = r.TradingSessionID
+	if r.ClOrdLinkID != twime.NullInt32 {
+		info.ClOrdLinkID = r.ClOrdLinkID
 	}
 	info.LeavesQty = 0
 	if info.Quantity < info.CumQty+int64(r.OrderQty) {
@@ -722,7 +747,12 @@ func (l *twimeLeg) onReplace(r twime.OrderReplaceResponse) {
 		TransactTimeMs: twimeMs(r.Timestamp),
 		Status:         types.OrdStatusNew,
 	}
+	newInfo.TradingSessionID = r.TradingSessionID
+	if r.ClOrdLinkID != twime.NullInt32 {
+		newInfo.ClOrdLinkID = r.ClOrdLinkID
+	}
 	if old != nil {
+		newInfo.SecurityID = old.SecurityID
 		if newInfo.Symbol == "" {
 			newInfo.Symbol = old.Symbol
 		}

@@ -1,5 +1,5 @@
 /*
-FILE: internal/twime/twimetest/gateway.go
+FILE: forts/twimetest/gateway.go
 
 DESCRIPTION:
 A scriptable in-process TWIME gateway for tests (internal/twime and
@@ -38,20 +38,40 @@ type Gateway struct {
 	t  testing.TB
 	ln net.Listener
 
-	mu        sync.Mutex
-	conn      net.Conn
-	nextSeq   uint64
-	log       map[uint64][]byte
-	keepalive uint32
-	reject    *twime.EstablishmentRejectCode
-	silent    bool
-	floodEach int
-	tradingN  int
-	script    Script
+	mu         sync.Mutex
+	conn       net.Conn
+	nextSeq    uint64
+	log        map[uint64][]byte
+	keepalive  uint32
+	reject     *twime.EstablishmentRejectCode
+	silent     bool
+	floodEach  int
+	tradingN   int
+	script     Script
+	observeNew func(AcceptedOrder) bool
 
 	inbound     chan twime.Frame
 	established chan struct{}
 	closed      chan struct{}
+}
+
+// AcceptedOrder содержит значения полученного по TCP сообщения после приёма имитатором.
+type AcceptedOrder struct {
+	Account            string
+	ClientID           uint64
+	OrderID            int64
+	LinkID, SecurityID int32
+	Side               uint8
+	PriceMantissa      int64
+	Quantity           uint32
+}
+
+// OnAccepted наблюдает постановки в порядке приёма. Возврат false оставляет
+// подтверждение в журнале TWIME Recovery без доставки в текущую сессию.
+func (g *Gateway) OnAccepted(fn func(AcceptedOrder) bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.observeNew = fn
 }
 
 // New starts a gateway on 127.0.0.1:0 (closed on test cleanup).
@@ -281,7 +301,7 @@ func (g *Gateway) defaultResponse(f twime.Frame, clOrdID uint64) {
 	switch f.Template() {
 	case twime.TemplateNewOrderSingle:
 		b := f.Body
-		g.Push(twime.NewOrderSingleResponse{
+		ack := twime.NewOrderSingleResponse{
 			ClOrdID:          clOrdID,
 			Timestamp:        now,
 			ExpireDate:       binary.LittleEndian.Uint64(b[8:16]),
@@ -294,7 +314,15 @@ func (g *Gateway) defaultResponse(f twime.Frame, clOrdID uint64) {
 			ClOrdLinkID:      int32(binary.LittleEndian.Uint32(b[28:32])),
 			Side:             twime.Side(b[38]),
 			ComplianceID:     twime.ComplianceID(b[36]),
-		})
+		}
+		g.mu.Lock()
+		observe := g.observeNew
+		g.mu.Unlock()
+		if observe != nil && !observe(AcceptedOrder{Account: string(b[40:47]), ClientID: ack.ClOrdID, OrderID: ack.OrderID, LinkID: ack.ClOrdLinkID, SecurityID: ack.SecurityID, Side: uint8(ack.Side), PriceMantissa: ack.Price, Quantity: ack.OrderQty}) {
+			g.Record(ack)
+		} else {
+			g.Push(ack)
+		}
 	case twime.TemplateOrderCancelRequest, twime.TemplateOrderIcebergCancelRequest:
 		g.Push(twime.OrderCancelResponse{ClOrdID: clOrdID, Timestamp: now,
 			OrderID: int64(binary.LittleEndian.Uint64(f.Body[8:16])), Flags: twime.FlagCancel, OrderQty: 1,
@@ -305,6 +333,7 @@ func (g *Gateway) defaultResponse(f twime.Frame, clOrdID uint64) {
 		g.Push(twime.OrderReplaceResponse{ClOrdID: clOrdID, Timestamp: now, OrderID: prev + 1, PrevOrderID: prev,
 			Flags: twime.FlagReplace, Price: int64(binary.LittleEndian.Uint64(b[16:24])),
 			OrderQty: binary.LittleEndian.Uint32(b[24:28]), TradingSessionID: 6543,
+			ClOrdLinkID:  int32(binary.LittleEndian.Uint32(b[28:32])),
 			ComplianceID: twime.ComplianceID(b[36])})
 	case twime.TemplateOrderMassCancelRequest:
 		g.Push(twime.OrderMassCancelResponse{ClOrdID: clOrdID, Timestamp: now, TotalAffectedOrders: 0})

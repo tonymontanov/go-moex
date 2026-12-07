@@ -193,6 +193,7 @@ type Cursor struct {
 }
 
 type Snapshot struct {
+	complete           bool
 	Account            string
 	Cursors            map[Stream]Cursor
 	TradesRev          int64
@@ -202,6 +203,10 @@ type Snapshot struct {
 	Deals              []Row
 	Positions          []Row
 }
+
+// Complete сообщает, что Replica приняла границу публикации и транзакции всех
+// подписок. Десериализованный JSON сам по себе такого подтверждения не несёт.
+func (s Snapshot) Complete() bool { return s.complete }
 
 func (s *streamState) rows(name string) []Row {
 	t := s.tables[name]
@@ -286,5 +291,6 @@ func (r *Replica) Snapshot() (Snapshot, string) {
 	if events := trade.rows("sys_events"); len(events) > 0 {
 		out.LatestEventSession = events[len(events)-1].Session
 	}
+	out.complete = true
 	return out, ""
 }

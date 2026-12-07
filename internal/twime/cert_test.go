@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tonymontanov/go-moex/forts/twimetest"
 	"github.com/tonymontanov/go-moex/internal/twime"
-	"github.com/tonymontanov/go-moex/internal/twime/twimetest"
 )
 
 // Certification steps of the exchange's sample scripts

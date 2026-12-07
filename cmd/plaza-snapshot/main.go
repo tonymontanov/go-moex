@@ -7,7 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
+
 	"os"
 	"os/signal"
 	"time"
@@ -41,10 +41,10 @@ func run() error {
 			return err
 		}
 		defer f.Close()
-		if err := readRecord(f, *account, r); err != nil {
+		latest, err = plaza.Replay(f, *account)
+		if err != nil {
 			return err
 		}
-		latest, reason = r.Snapshot()
 	} else {
 		var encoder *json.Encoder
 		var file *os.File
@@ -56,7 +56,7 @@ func run() error {
 			file = f
 			defer file.Close()
 			encoder = json.NewEncoder(f)
-			if err := encoder.Encode(recordHeader{1, *account}); err != nil {
+			if err := encoder.Encode(plaza.RecordHeader{Version: 1, Account: *account}); err != nil {
 				return err
 			}
 		}
@@ -111,39 +111,6 @@ func run() error {
 		return errors.New(reason)
 	}
 	return json.NewEncoder(os.Stdout).Encode(latest)
-}
-
-func readRecord(input io.Reader, account string, r *plaza.Replica) error {
-	d := json.NewDecoder(input)
-	d.DisallowUnknownFields()
-	var header recordHeader
-	if err := d.Decode(&header); err != nil {
-		return err
-	}
-	if header != (recordHeader{1, account}) {
-		return errors.New("record version or account mismatch")
-	}
-	for {
-		var e plaza.Event
-		if err := d.Decode(&e); err != nil {
-			return fmt.Errorf("incomplete record: %w", err)
-		}
-		if e.Kind == "end" {
-			if err := d.Decode(&e); !errors.Is(err, io.EOF) {
-				return errors.New("data after record end")
-			}
-			break
-		}
-		if err := r.Apply(e); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-type recordHeader struct {
-	Version int    `json:"version"`
-	Account string `json:"account"`
 }
 
 func main() {

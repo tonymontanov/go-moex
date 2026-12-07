@@ -6,6 +6,10 @@ module addition, refactor) per project convention — see repository root
 "why is this weird" questions are answered here rather than re-litigated
 in code comments.
 
+## 7 декабря 2026 — приватное восстановление SPECTRA
+
+Ядро может читать сохранённую реплику через `plaza.Replay` и сопоставлять команды с сетевыми подтверждениями TWIME по числовым идентификаторам инструмента, сессии и заявки. Локальный шлюз `forts/twimetest` воспроизводит потерю первого подтверждения. Условия полноты реплики и ограничения Т1 приведены в [описании приватного среза](plaza-private.md).
+
 ## 1. Project scope and staging
 
 - **v1.0 (current)** — FORTS (Derivatives market: futures + options,

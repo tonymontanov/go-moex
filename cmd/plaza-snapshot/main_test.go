@@ -24,7 +24,7 @@ func TestRecordBoundary(t *testing.T) {
 		{"trailing data", "TEST001", valid + "{}\n", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := readRecord(strings.NewReader(tc.body), tc.account, plaza.NewReplica(tc.account))
+			_, err := plaza.Replay(strings.NewReader(tc.body), tc.account)
 			if (err == nil) != tc.ok {
 				t.Fatal(err)
 			}
@@ -38,13 +38,12 @@ func TestT1PrivateRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	r := plaza.NewReplica("TEST001")
-	if err := readRecord(f, "TEST001", r); err != nil {
+	s, err := plaza.Replay(f, "TEST001")
+	if err != nil {
 		t.Fatal(err)
 	}
-	s, reason := r.Snapshot()
-	if reason != "" || s.LatestEventSession != 100 || len(s.Orders)+len(s.Positions)+len(s.Deals) != 0 || len(s.OrderLog) != 2 {
-		t.Fatal(s, reason)
+	if s.LatestEventSession != 100 || len(s.Orders)+len(s.Positions)+len(s.Deals) != 0 || len(s.OrderLog) != 2 {
+		t.Fatal(s)
 	}
 	add, cancel := s.OrderLog[0], s.OrderLog[1]
 	if add.Order != 901 || cancel.Order != add.Order || add.Action != 1 || add.Remaining != 1 || cancel.Action != 0 || cancel.Remaining != 0 || s.TradesRev < cancel.Rev {
