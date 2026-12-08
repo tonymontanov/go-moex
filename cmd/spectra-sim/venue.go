@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	moex "github.com/tonymontanov/go-moex"
@@ -71,6 +72,34 @@ func serveVenue(ctx context.Context, dir string, lose bool) error {
 			Instrument int32  `json:"instrument"`
 		}{life, account, instrument})
 	})
+	// Модель раз в секунду публикует полный срез своего постоянного рынка.
+	// Чтение по HTTP само не обновляет время публикации.
+	var published atomic.Int64
+	published.Store(time.Now().UnixNano())
+	marketCtx, stopMarket := context.WithCancel(ctx)
+	defer stopMarket()
+	go func() {
+		tick := time.NewTicker(time.Second)
+		defer tick.Stop()
+		for {
+			select {
+			case <-marketCtx.Done():
+				return
+			case at := <-tick.C:
+				published.Store(at.UnixNano())
+			}
+		}
+	}()
+	mux.HandleFunc("GET "+prefix+"/market", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"source": "spectra-sim", "account": account, "life": life,
+			"instrument": instrument, "session": twimetest.AccountSession,
+			"published_at": time.Unix(0, published.Load()).UTC(),
+			"phase":        "continuous", "bid": 1.4373, "ask": 1.4375,
+			"bid_lots": 2, "ask_lots": 2, "min_price": 1.40, "max_price": 1.48,
+			"max_long_lots": 2,
+		})
+	})
 	mux.HandleFunc("GET "+prefix+"/snapshot", func(w http.ResponseWriter, r *http.Request) { _ = sim.WriteCapture(w) })
 	// Один TWIME-клиент на запрос: потерянная сессия закрывается до следующей команды.
 	var mu sync.Mutex
@@ -91,9 +120,17 @@ func serveVenue(ctx context.Context, dir string, lose bool) error {
 		defer client.Close()
 		var create types.CreateOrderRequest
 		var cancelOrder types.CancelOrderRequest
-		submitting := r.URL.Path == prefix+"/submit"
+		checked := r.URL.Path == prefix+"/submit-checked"
+		submitting := checked || r.URL.Path == prefix+"/submit"
+		var submission struct {
+			Order     types.CreateOrderRequest `json:"order"`
+			Revision  *int64                   `json:"order_log_revision"`
+			ExpiresAt time.Time                `json:"expires_at"`
+		}
 		var request any = &cancelOrder
-		if submitting {
+		if checked {
+			request = &submission
+		} else if submitting {
 			request = &create
 		}
 		d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192))
@@ -101,6 +138,13 @@ func serveVenue(ctx context.Context, dir string, lose bool) error {
 		if d.Decode(request) != nil || d.Decode(new(any)) != io.EOF {
 			http.Error(w, "invalid order", 400)
 			return
+		}
+		if checked {
+			create = submission.Order
+			if submission.Revision == nil || *submission.Revision < 0 || submission.ExpiresAt.IsZero() {
+				http.Error(w, "invalid admission", 400)
+				return
+			}
 		}
 		if submitting && (create.Symbol != symbol || create.ExpectedSecurityID != instrument || create.Account != account || create.TimeInForce != types.TimeInForceDay) || !submitting && (cancelOrder.Symbol != symbol || cancelOrder.OrderID <= 0) {
 			http.Error(w, "invalid ED order binding", 400)
@@ -110,11 +154,27 @@ func serveVenue(ctx context.Context, dir string, lose bool) error {
 			http.Error(w, err.Error(), 503)
 			return
 		}
+		if checked {
+			id, err := strconv.ParseUint(create.ClientOrderID, 10, 64)
+			if err != nil || !sim.RequireOrderPermit(id, *submission.Revision, submission.ExpiresAt) {
+				http.Error(w, "invalid or reused permit", http.StatusConflict)
+				return
+			}
+		}
 		var result *types.OrderInfo
 		if submitting {
 			result, err = client.Trading().CreateOrder(actionCtx, create)
 		} else {
 			result, err = client.Trading().CancelOrder(actionCtx, cancelOrder)
+		}
+		var rejection *moex.Error
+		if checked && errors.As(err, &rejection) && rejection.Transport == moex.TransportTWIME && rejection.Kind == moex.ErrorKindExchange && rejection.Code == strconv.Itoa(int(twimetest.AdmissionReject)) {
+			_ = json.NewEncoder(w).Encode(types.OrderInfo{
+				Status: types.OrdStatusRejected, RejectReasonText: "simulator_admission_changed",
+				Account: account, Symbol: symbol, SecurityID: instrument, TradingSessionID: twimetest.AccountSession,
+				ClientOrderID: create.ClientOrderID, ClOrdLinkID: create.ClOrdLinkID, Side: create.Side, Quantity: create.Quantity, Price: create.Price,
+			})
+			return
 		}
 		if err != nil {
 			http.Error(w, "TWIME: "+err.Error(), 502)
@@ -123,6 +183,7 @@ func serveVenue(ctx context.Context, dir string, lose bool) error {
 		_ = json.NewEncoder(w).Encode(result)
 	}
 	mux.HandleFunc("POST "+prefix+"/submit", trade)
+	mux.HandleFunc("POST "+prefix+"/submit-checked", trade)
 	mux.HandleFunc("POST "+prefix+"/cancel", trade)
 	server := &http.Server{Handler: mux, ReadTimeout: 10 * time.Second, WriteTimeout: 12 * time.Second, BaseContext: func(net.Listener) context.Context { return ctx }}
 	done := make(chan error, 1)

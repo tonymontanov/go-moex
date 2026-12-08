@@ -26,6 +26,7 @@ type AccountGateway struct {
 	mu         sync.Mutex
 	active     map[int64]plaza.Row
 	used       map[uint64]bool
+	permits    map[uint64]orderPermit
 	rows       []plaza.Row
 	loseAck    bool
 }
@@ -48,6 +49,7 @@ func NewAccountGateway(t testing.TB, account string, instrument int32) *AccountG
 type AccountSimulator interface {
 	Addr() string
 	WriteCapture(io.Writer) error
+	RequireOrderPermit(uint64, int64, time.Time) bool
 	LoseNextCreateAck()
 	Close() error
 }
@@ -74,7 +76,7 @@ func listenAccount(t testing.TB, account string, instrument int32, life int64) (
 	if err != nil {
 		return nil, err
 	}
-	a := &AccountGateway{Gateway: g, account: account, instrument: instrument, life: life, active: make(map[int64]plaza.Row), used: make(map[uint64]bool)}
+	a := &AccountGateway{Gateway: g, account: account, instrument: instrument, life: life, active: make(map[int64]plaza.Row), used: make(map[uint64]bool), permits: make(map[uint64]orderPermit)}
 	a.SetScript(a.handle)
 	go g.acceptLoop()
 	return a, nil
@@ -112,6 +114,13 @@ func (a *AccountGateway) handle(g *Gateway, f twime.Frame) bool {
 		if price <= 0 || qty == 0 || side != twime.SideBuy && side != twime.SideSell {
 			return reject()
 		}
+		if p, ok := a.permits[id]; ok {
+			delete(a.permits, id)
+			if p.revision != int64(len(a.rows)) || !time.Now().Before(p.expires) {
+				g.Push(twime.BusinessMessageReject{ClOrdID: id, OrdRejReason: AdmissionReject})
+				return true
+			}
+		}
 		link := int32(binary.LittleEndian.Uint32(b[28:32]))
 		orderID := int64(len(a.rows) + 1)
 		r := plaza.Row{Session: AccountSession, Instrument: a.instrument, Order: orderID, ExtID: link, Price: decimal.New(price, -5).String(), Side: int8(side), Remaining: int64(qty), Action: 1}
@@ -148,6 +157,26 @@ func (a *AccountGateway) appendRow(r plaza.Row) {
 	r.ID = int64(len(a.rows) + 1)
 	r.Rev = r.ID
 	a.rows = append(a.rows, r)
+}
+
+// AdmissionReject — локальный код отказа модели до изменения счёта.
+const AdmissionReject int32 = -65001
+
+type orderPermit struct {
+	revision int64
+	expires  time.Time
+}
+
+// RequireOrderPermit связывает одно условие с известным ClOrdID до запроса TWIME.
+// Запоздавший кадр сохраняет то же условие и после тайм-аута HTTP-клиента.
+func (a *AccountGateway) RequireOrderPermit(id uint64, revision int64, expires time.Time) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if _, exists := a.permits[id]; exists || a.used[id] || id == 0 || revision < 0 || expires.IsZero() {
+		return false
+	}
+	a.permits[id] = orderPermit{revision, expires}
+	return true
 }
 
 // WriteCapture сериализует три потока в формате plaza.Replay из состояния

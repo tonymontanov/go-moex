@@ -66,12 +66,31 @@ func TestLocalRunBindsSnapshotAndOrdersToGeneration(t *testing.T) {
 	if err != nil || info.Mode().Perm() != 0660 {
 		t.Fatal(info, err)
 	}
+	market, err := client.Get(fmt.Sprintf("http://venue/runs/%d/market", life))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var quote struct {
+		Source      string
+		Session     int32
+		Life        int64
+		Bid         float64
+		Ask         float64
+		PublishedAt time.Time `json:"published_at"`
+	}
+	if err = json.NewDecoder(market.Body).Decode(&quote); err != nil {
+		t.Fatal(err)
+	}
+	market.Body.Close()
+	if quote.Life != life || quote.Source != "spectra-sim" || quote.Bid >= quote.Ask || quote.Session <= 0 || quote.PublishedAt.IsZero() {
+		t.Fatal(quote)
+	}
 	stop()
 	fresh, _ := start()
 	if fresh == life {
 		t.Fatal("reused simulator life")
 	}
-	for _, action := range []string{"submit", "cancel"} {
+	for _, action := range []string{"submit", "submit-checked", "cancel"} {
 		resp, err := client.Post(fmt.Sprintf("http://venue/runs/%d/%s", life, action), "application/json", nil)
 		if err != nil {
 			t.Fatal(err)
