@@ -66,6 +66,7 @@ func run(in io.Reader, out io.Writer) error {
 func main() {
 	dir := flag.String("run-dir", "", "каталог 0700 или 02770 для локального Unix-сокета ED-6.27")
 	lose := flag.Bool("lose-next-ack", false, "потерять первое подтверждение в режиме -run-dir")
+	fillOne := flag.Bool("fill-one", false, "исполнить один лот первой принятой заявки объёмом от двух лотов в режиме -run-dir")
 	var marketSession int32
 	flag.Func("simba-session", "номер торговой сессии публичной записи SIMBA Т1 для режима -run-dir", func(value string) error {
 		n, err := strconv.ParseInt(value, 10, 32)
@@ -78,13 +79,13 @@ func main() {
 	flag.Parse()
 	var err error
 	switch {
-	case flag.NArg() != 0 || ((*lose || marketSession != 0) && *dir == ""):
+	case flag.NArg() != 0 || ((*lose || *fillOne || marketSession != 0) && *dir == ""):
 		flag.Usage()
 		os.Exit(2)
 	case *dir != "":
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
-		err = serveVenue(ctx, *dir, *lose, marketSession)
+		err = serveVenue(ctx, *dir, *lose, *fillOne, marketSession)
 	default:
 		err = run(os.Stdin, os.Stdout)
 	}

@@ -27,7 +27,7 @@ const symbol = "ED-6.27"
 
 // У всех операций одного процесса общий локальный счёт и номер жизни репликации.
 // Клиент выбирает этот номер в пути запроса до обращения к TWIME.
-func serveVenue(ctx context.Context, dir string, lose bool, marketSession int32) error {
+func serveVenue(ctx context.Context, dir string, lose, fillOne bool, marketSession int32) error {
 	info, err := os.Lstat(dir)
 	if err != nil {
 		return err
@@ -42,7 +42,11 @@ func serveVenue(ctx context.Context, dir string, lose bool, marketSession int32)
 		return err
 	}
 	life := n.Int64() + 1
-	sim, err := twimetest.ListenMarketAccountGeneration(account, instrument, life)
+	listen := twimetest.ListenMarketAccountGeneration
+	if fillOne {
+		listen = twimetest.ListenPartialFillAccountGeneration
+	}
+	sim, err := listen(account, instrument, life)
 	if err != nil {
 		return err
 	}

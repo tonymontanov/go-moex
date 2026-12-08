@@ -17,7 +17,7 @@ import (
 
 // AccountGateway хранит независимый журнал постановок и адресных отмен. Шлюз
 // остаётся в процессе стенда, пока управляемое ядро перезапускается. Модель
-// одного раздела принимает только дневные лимитные заявки, исполнения отсутствуют.
+// одного раздела принимает дневные лимитные заявки.
 type AccountGateway struct {
 	*Gateway
 	account    string
@@ -29,6 +29,9 @@ type AccountGateway struct {
 	permits    map[uint64]orderPermit
 	rows       []plaza.Row
 	loseAck    bool
+	fillOne    bool
+	deal       *plaza.Row
+	position   plaza.Row
 }
 
 const AccountSession int32 = 6543
@@ -36,7 +39,7 @@ const AccountLife int64 = 20
 
 func NewAccountGateway(t testing.TB, account string, instrument int32) *AccountGateway {
 	t.Helper()
-	a, err := listenAccount(t, account, instrument, AccountLife)
+	a, err := listenAccount(t, account, instrument, AccountLife, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,14 +76,24 @@ func ListenAccountGeneration(account string, instrument int32, life int64) (Acco
 // ListenMarketAccountGeneration открывает тот же шлюз для сценариев с проверкой
 // публичного рынка в момент принятия приказа.
 func ListenMarketAccountGeneration(account string, instrument int32, life int64) (MarketAccountSimulator, error) {
-	a, err := listenAccount(nil, account, instrument, life)
+	return listenMarketAccount(account, instrument, life, false)
+}
+
+// ListenPartialFillAccountGeneration исполняет один лот первой принятой заявки
+// объёмом от двух лотов. Сделка и позиция сохраняются до остановки модели.
+func ListenPartialFillAccountGeneration(account string, instrument int32, life int64) (MarketAccountSimulator, error) {
+	return listenMarketAccount(account, instrument, life, true)
+}
+
+func listenMarketAccount(account string, instrument int32, life int64, fillOne bool) (MarketAccountSimulator, error) {
+	a, err := listenAccount(nil, account, instrument, life, fillOne)
 	if err != nil {
 		return nil, err
 	}
 	return a, nil
 }
 
-func listenAccount(t testing.TB, account string, instrument int32, life int64) (*AccountGateway, error) {
+func listenAccount(t testing.TB, account string, instrument int32, life int64, fillOne bool) (*AccountGateway, error) {
 	if len(account) != 7 || instrument <= 0 || life <= 0 {
 		return nil, errors.New("invalid simulator account or instrument")
 	}
@@ -89,6 +102,8 @@ func listenAccount(t testing.TB, account string, instrument int32, life int64) (
 		return nil, err
 	}
 	a := &AccountGateway{Gateway: g, account: account, instrument: instrument, life: life, active: make(map[int64]plaza.Row), used: make(map[uint64]bool), permits: make(map[uint64]orderPermit)}
+	a.fillOne = fillOne
+	a.position = plaza.Row{ID: 1, Rev: 1, Instrument: instrument}
 	a.SetScript(a.handle)
 	go g.acceptLoop()
 	return a, nil
@@ -139,12 +154,18 @@ func (a *AccountGateway) handle(g *Gateway, f twime.Frame) bool {
 		a.active[orderID] = r
 		a.appendRow(r)
 		ack := twime.NewOrderSingleResponse{ClOrdID: id, Timestamp: twime.TimestampOf(time.Now()), ExpireDate: binary.LittleEndian.Uint64(b[8:16]), OrderID: orderID, Flags: twime.FlagDay, Price: price, SecurityID: a.instrument, OrderQty: qty, TradingSessionID: AccountSession, ClOrdLinkID: link, Side: side, ComplianceID: twime.ComplianceID(b[36])}
+		publish := g.Push
+		if a.loseAck {
+			publish = g.Record
+		}
+		publish(ack)
+		if a.fillOne && qty >= 2 {
+			a.fillOne = false
+			publish(a.executeOne(r, ack))
+		}
 		if a.loseAck {
 			a.loseAck = false
-			g.Record(ack)
 			g.Drop()
-		} else {
-			g.Push(ack)
 		}
 	case twime.TemplateOrderCancelRequest:
 		if len(b) < twime.BlockLengthOrderCancelRequest || string(b[21:28]) != a.account || int32(binary.LittleEndian.Uint32(b[16:20])) != a.instrument {
@@ -165,6 +186,30 @@ func (a *AccountGateway) handle(g *Gateway, f twime.Frame) bool {
 	}
 	return true
 }
+
+// Вызывается под блокировкой счёта. Номера ревизий независимы для каждой таблицы.
+func (a *AccountGateway) executeOne(order plaza.Row, ack twime.NewOrderSingleResponse) twime.ExecutionSingleReport {
+	order.Action = 2
+	order.Remaining--
+	a.active[order.Order] = order
+	a.appendRow(order)
+	deal := plaza.Row{ID: 1, Rev: 1, Deal: 1, Session: order.Session, Instrument: order.Instrument, Price: order.Price, Quantity: 1}
+	if ack.Side == twime.SideBuy {
+		deal.BuyOrder = order.Order
+		a.position.Quantity++
+	} else {
+		deal.SellOrder = order.Order
+		a.position.Quantity--
+	}
+	a.deal = &deal
+	a.position.Rev++
+	return twime.ExecutionSingleReport{
+		ClOrdID: ack.ClOrdID, Timestamp: twime.TimestampOf(time.Now()), OrderID: order.Order, TrdMatchID: deal.Deal,
+		Flags: ack.Flags, LastPx: ack.Price, LastQty: 1, OrderQty: uint32(order.Remaining),
+		TradingSessionID: order.Session, ClOrdLinkID: order.ExtID, SecurityID: order.Instrument, Side: ack.Side,
+	}
+}
+
 func (a *AccountGateway) appendRow(r plaza.Row) {
 	r.ID = int64(len(a.rows) + 1)
 	r.Rev = r.ID
@@ -200,10 +245,11 @@ func (a *AccountGateway) RequireOrderPermitWithMarket(id uint64, revision int64,
 }
 
 // WriteCapture сериализует три потока в формате plaza.Replay из состояния
-// шлюза. Снимок согласован на одной ревизии с журналом. Позиция модели нулевая.
+// шлюза. Снимок согласован на одной ревизии с журналом.
 func (a *AccountGateway) WriteCapture(w io.Writer) error {
 	a.mu.Lock()
 	rows := append([]plaza.Row(nil), a.rows...)
+	deal, position := a.deal, a.position
 	a.mu.Unlock()
 	enc := json.NewEncoder(w)
 	if err := enc.Encode(plaza.RecordHeader{Version: 1, Account: a.account}); err != nil {
@@ -222,8 +268,11 @@ func (a *AccountGateway) WriteCapture(w io.Writer) error {
 			for _, r := range rows {
 				row("orders_log", r)
 			}
+			if deal != nil {
+				row("user_deal", *deal)
+			}
 		case plaza.Positions:
-			row("position", plaza.Row{ID: 1, Rev: 1, Instrument: a.instrument, Quantity: 0})
+			row("position", position)
 		}
 		events = append(events, plaza.Event{Stream: s, Kind: "commit"}, plaza.Event{Stream: s, Kind: "online"})
 		for _, e := range events {
