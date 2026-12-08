@@ -40,3 +40,23 @@ func TestPositionLayoutAndAccount(t *testing.T) {
 		t.Fatal("truncated message accepted")
 	}
 }
+
+func TestFundsDecodeOnlySelectedAccount(t *testing.T) {
+	l := listener{withFunds: true, account: "TEST001", layout: map[string]map[string]field{"part": {
+		"replID": {0, 8, "i8"}, "replRev": {8, 8, "i8"}, "replAct": {16, 8, "i8"}, "client_code": {24, 8, "c7"},
+	}}}
+	data := make([]byte, 32)
+	binary.LittleEndian.PutUint64(data, 1)
+	binary.LittleEndian.PutUint64(data[8:], 1)
+	copy(data[24:], "TEST002")
+	r, err := l.decode("part", data)
+	if err != nil || !r.Removed || r.funds != nil {
+		t.Fatal(err, r.Removed)
+	}
+	copy(data[24:], "TEST001")
+	l.withFunds = false
+	r, err = l.decode("part", data)
+	if err != nil || r.Removed || r.funds != nil {
+		t.Fatal("ordinary participant visibility exposed money")
+	}
+}

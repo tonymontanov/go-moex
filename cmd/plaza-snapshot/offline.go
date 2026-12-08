@@ -15,3 +15,5 @@ func readLive(context.Context, string, string, string, int, func(plaza.Event) er
 var readParticipant = readLive
 
 var readProfile = readLive
+
+var readWithFunds = readLive

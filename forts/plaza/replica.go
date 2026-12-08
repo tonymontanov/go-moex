@@ -25,6 +25,7 @@ var streams = []Stream{Book, Trades, Positions}
 // Row содержит выбранные поля таблиц, без логинов, комментариев и чужих клиентских кодов.
 // Price — точное десятичное значение. В user_deal сохраняются только стороны своего раздела.
 type Row struct {
+	funds       *ParticipantMoney
 	ID          int64  `json:"id"`
 	Rev         int64  `json:"rev"`
 	Removed     bool   `json:"removed,omitempty"`

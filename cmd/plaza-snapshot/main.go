@@ -27,6 +27,7 @@ func run() error {
 	replay := flag.String("replay", "", "воспроизвести файл событий до конца")
 	baseline := flag.Bool("baseline-only", false, "разрешить предварительное наблюдение без собственных строк; видимость раздела ещё не доказана")
 	watch := flag.Bool("watch", false, "выводить промежуточные согласованные снимки в stdout до конца наблюдения")
+	funds := flag.Bool("funds", false, "денежная строка выбранного раздела из FORTS_PART_REPL")
 	member := flag.Bool("participant", false, "подтвердить видимость выбранного раздела в FORTS_PART_REPL")
 	profile := flag.Bool("profile-binding", false, "подтвердить привязку текущего логина к разделу в REFDATA.user")
 	flag.Parse()
@@ -43,6 +44,12 @@ func run() error {
 	defer stop()
 	ctx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
+	if *funds {
+		if *replay != "" || *record != "" || *baseline || *watch || *observe != 0 || *member || *profile {
+			return errors.New("invalid funds mode")
+		}
+		return readFundsSnapshot(ctx, *account, *scheme, *ini, *port)
+	}
 	if *member || *profile {
 		if *replay != "" || *record != "" || *baseline || *watch || *observe != 0 {
 			return errors.New("invalid participant mode")

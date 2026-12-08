@@ -7,6 +7,7 @@ import "os"
 import "github.com/tonymontanov/go-moex/forts/plaza"
 
 var readLive = plaza.Read
+var readWithFunds = plaza.ReadParticipantFunds
 
 var readParticipant = plaza.ReadParticipant
 

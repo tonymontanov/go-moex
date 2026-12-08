@@ -27,6 +27,7 @@ static CG_RESULT process_events(cg_conn_t *c) {
     if (pthread_sigmask(SIG_SETMASK, &previous, NULL) != 0) return CG_ERR_INTERNAL;
     return rc;
 }
+static CG_RESULT funds_decimal(const void *src, char *out) {size_t size = 64; return cg_getstr("d26.2", src, out, &size);}
 static int64_t clear_rev(void *data) {return ((struct cg_data_cleardeleted_t*)data)->table_rev;}
 */
 import "C"
@@ -53,14 +54,15 @@ type field struct {
 	kind         string
 }
 type listener struct {
-	name    Stream
-	account string
-	login   string
-	emit    func(Event) error
-	err     error
-	native  *C.cg_listener_t
-	tables  []string
-	layout  map[string]map[string]field
+	withFunds bool
+	name      Stream
+	account   string
+	login     string
+	emit      func(Event) error
+	err       error
+	native    *C.cg_listener_t
+	tables    []string
+	layout    map[string]map[string]field
 }
 
 var nativeEnv sync.Mutex
@@ -94,13 +96,13 @@ func cstring(s string, fn func(*C.char) C.CG_RESULT) C.CG_RESULT {
 // dir содержит официальные схемы, ini — конфигурация клиента CGate. Ключ тестового
 // приложения из примера MOEX применим только на полигоне.
 func Read(ctx context.Context, account, dir, ini string, port int, emit func(Event) error) error {
-	return readStreams(ctx, account, dir, ini, port, emit, streams, "")
+	return readStreams(ctx, account, dir, ini, port, emit, streams, "", false)
 }
 
 // ReadParticipant читает только признак присутствия выбранного раздела в таблице part.
 // Балансы, лимиты и другие клиентские коды не передаются вызывающему.
 func ReadParticipant(ctx context.Context, account, dir, ini string, port int, emit func(Event) error) error {
-	return readStreams(ctx, account, dir, ini, port, emit, []Stream{Participant}, "")
+	return readStreams(ctx, account, dir, ini, port, emit, []Stream{Participant}, "", false)
 }
 
 // ReadProfile связывает выбранный логин роутера с разделом по таблице user.
@@ -109,9 +111,23 @@ func ReadProfile(ctx context.Context, account, login, dir, ini string, port int,
 	if login == "" {
 		return fmt.Errorf("missing selected profile")
 	}
-	return readStreams(ctx, account, dir, ini, port, emit, []Stream{Profile}, login)
+	return readStreams(ctx, account, dir, ini, port, emit, []Stream{Profile}, login, false)
 }
-func readStreams(ctx context.Context, account, dir, ini string, port int, emit func(Event) error, subscriptions []Stream, login string) error {
+
+// ReadParticipantFunds читает отдельный поток FORTS_PART_REPL. В событиях
+// денежные поля доступны только для совпавшего раздела через ParticipantFunds.
+func ReadParticipantFunds(ctx context.Context, account, dir, ini string, port int, emit func(Event) error) error {
+	return readStreams(ctx, account, dir, ini, port, emit, []Stream{Participant}, "", true)
+}
+
+// ReadAccountWithFunds ведёт четыре подписки через одно соединение CGate.
+// Получатель проверяет Snapshot и ParticipantFunds по отдельности. Номер
+// сессии из TRADE_REPL не доказывает обновление денежной строки после клиринга.
+func ReadAccountWithFunds(ctx context.Context, account, dir, ini string, port int, emit func(Event) error) error {
+	return readStreams(ctx, account, dir, ini, port, emit, []Stream{Book, Trades, Positions, Participant}, "", true)
+}
+
+func readStreams(ctx context.Context, account, dir, ini string, port int, emit func(Event) error, subscriptions []Stream, login string, withFunds bool) error {
 	if len(account) != 7 || emit == nil || port < 1 || port > 65535 || dir == "" || ini == "" || strings.ContainsAny(dir+ini, ";|\x00") {
 		return fmt.Errorf("invalid CGate reader configuration")
 	}
@@ -141,7 +157,7 @@ func readStreams(ctx context.Context, account, dir, ini string, port int, emit f
 	defer C.cg_conn_close(conn)
 	listeners := make([]*listener, 0, len(subscriptions))
 	for _, name := range subscriptions {
-		l := &listener{name: name, account: account, login: login, emit: emit}
+		l := &listener{withFunds: withFunds && name == Participant, name: name, account: account, login: login, emit: emit}
 		h := cgo.NewHandle(l)
 		defer h.Delete()
 		url := "p2repl://" + string(name) + ";scheme=|FILE|" + filepath.Join(dir, schemas[name]) + "|CustReplScheme"
@@ -228,7 +244,11 @@ func (l *listener) scheme(native *C.cg_listener_t) error {
 		for f := m.fields; f != nil; f = f.next {
 			desc[C.GoString(f.name)] = field{int(f.offset), int(f.size), C.GoString(f._type)}
 		}
-		for _, spec := range strings.Fields("replID:i8 replRev:i8 replAct:i8 " + fields[name]) {
+		required := fields[name]
+		if l.withFunds && name == "part" {
+			required += " money_free:d26.2 money_blocked:d26.2 vm_reserve:d26.2 limits_set:i1 moment:t"
+		}
+		for _, spec := range strings.Fields("replID:i8 replRev:i8 replAct:i8 " + required) {
 			key, kind, _ := strings.Cut(spec, ":")
 			if desc[key].kind != kind {
 				return fmt.Errorf("%s.%s: expected %s", name, key, kind)
@@ -328,6 +348,39 @@ func (l *listener) decode(name string, data []byte) (Row, error) {
 	}
 	if name == "part" {
 		r.Removed = !match("client_code")
+		if r.Removed || !l.withFunds {
+			return r, nil
+		}
+		f := ParticipantMoney{}
+		for _, dst := range []struct {
+			name  string
+			value *string
+		}{{"money_free", &f.Free}, {"money_blocked", &f.Blocked}, {"vm_reserve", &f.VMReserve}} {
+			var text [64]C.char
+			if err := checked("part "+dst.name, C.funds_decimal(unsafe.Pointer(&value(dst.name)[0]), &text[0])); err != nil {
+				return Row{}, err
+			}
+			num, err := decimal.NewFromString(strings.TrimSpace(C.GoString(&text[0])))
+			if err != nil || num.Exponent() < -2 {
+				return Row{}, fmt.Errorf("invalid decimal in part.%s", dst.name)
+			}
+			*dst.value = num.StringFixed(2)
+		}
+		flag := value("limits_set")[0]
+		if flag > 1 {
+			return Row{}, fmt.Errorf("unknown part.limits_set")
+		}
+		f.LimitsSet = flag == 1
+		tm := value("moment")
+		if len(tm) < int(C.sizeof_struct_cg_time_t) {
+			return Row{}, fmt.Errorf("short part.moment")
+		}
+		t := (*C.struct_cg_time_t)(unsafe.Pointer(&tm[0]))
+		f.Moment = fmt.Sprintf("%04d-%02d-%02dT%02d:%02d:%02d.%03d", int(t.year), int(t.month), int(t.day), int(t.hour), int(t.minute), int(t.second), int(t.msec))
+		if _, err := time.Parse("2006-01-02T15:04:05.000", f.Moment); err != nil {
+			return Row{}, fmt.Errorf("invalid part.moment")
+		}
+		r.funds = &f
 		return r, nil
 	}
 	if name == "sys_events" {
