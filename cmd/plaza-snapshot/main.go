@@ -30,6 +30,9 @@ func run() error {
 	funds := flag.Bool("funds", false, "денежная строка выбранного раздела из FORTS_PART_REPL")
 	member := flag.Bool("participant", false, "подтвердить видимость выбранного раздела в FORTS_PART_REPL")
 	profile := flag.Bool("profile-binding", false, "подтвердить привязку текущего логина к разделу в REFDATA.user")
+	clearingDate := flag.String("clearing-date", "", "сегодняшняя дата формирования остатков по Москве, YYYY-MM-DD")
+	closing := flag.Int64("clearing-session", 0, "sess_id закрываемого торгового дня (PART type=5, CLR type=3)")
+	opening := flag.Int64("part-session", 0, "sess_id загрузки следующего торгового дня; 0 — взять из первого PART type=1 после целевого type=5")
 	flag.Parse()
 	usable := func(s plaza.Snapshot, reason string) bool {
 		return reason == "" || *baseline && reason == plaza.EmptyVisibility && s.LatestEventSession > 0
@@ -44,6 +47,12 @@ func run() error {
 	defer stop()
 	ctx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
+	if *clearingDate != "" || *closing != 0 || *opening != 0 {
+		if *replay != "" || *record != "" || *baseline || *watch || *observe != 0 || *member || *profile || *funds {
+			return errors.New("invalid clearing mode")
+		}
+		return readClearingSnapshot(ctx, *account, *scheme, *ini, *port, *clearingDate, *closing, *opening)
+	}
 	if *funds {
 		if *replay != "" || *record != "" || *baseline || *watch || *observe != 0 || *member || *profile {
 			return errors.New("invalid funds mode")

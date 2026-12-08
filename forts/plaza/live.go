@@ -27,7 +27,7 @@ static CG_RESULT process_events(cg_conn_t *c) {
     if (pthread_sigmask(SIG_SETMASK, &previous, NULL) != 0) return CG_ERR_INTERNAL;
     return rc;
 }
-static CG_RESULT funds_decimal(const void *src, char *out) {size_t size = 64; return cg_getstr("d26.2", src, out, &size);}
+static CG_RESULT read_decimal(const char *kind, const void *src, char *out) {size_t size = 64; return cg_getstr(kind, src, out, &size);}
 static int64_t clear_rev(void *data) {return ((struct cg_data_cleardeleted_t*)data)->table_rev;}
 */
 import "C"
@@ -40,6 +40,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/cgo"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -54,28 +55,30 @@ type field struct {
 	kind         string
 }
 type listener struct {
-	withFunds bool
-	name      Stream
-	account   string
-	login     string
-	emit      func(Event) error
-	err       error
-	native    *C.cg_listener_t
-	tables    []string
-	layout    map[string]map[string]field
+	withClearing bool
+	withFunds    bool
+	name         Stream
+	account      string
+	login        string
+	emit         func(Event) error
+	err          error
+	native       *C.cg_listener_t
+	tables       []string
+	layout       map[string]map[string]field
 }
 
 var nativeEnv sync.Mutex
-var schemas = map[Stream]string{Book: "userorderbook.ini", Trades: "trades.ini", Positions: "pos.ini", Participant: "part.ini", Profile: "refdata.ini"}
+var schemas = map[Stream]string{Book: "userorderbook.ini", Trades: "trades.ini", Positions: "pos.ini", Participant: "part.ini", Profile: "refdata.ini", Clearing: "clr.ini"}
 var fields = map[string]string{
-	"user":       "client_code:c7 login:c20",
-	"part":       "client_code:c7",
-	"sys_events": "sess_id:i4",
-	"orders":     "client_code:c7 sess_id:i4 isin_id:i4 private_order_id:i8 private_amount_rest:i8 private_action:i1 ext_id:i4 dir:i1 price:d16.5",
-	"orders_log": "xstatus:i8 client_code:c7 sess_id:i4 isin_id:i4 private_order_id:i8 private_amount_rest:i8 private_action:i1 ext_id:i4 dir:i1 price:d16.5",
-	"user_deal":  "code_buy:c7 code_sell:c7 sess_id:i4 isin_id:i4 id_deal:i8 private_order_id_buy:i8 private_order_id_sell:i8 xamount:i8 price:d16.5",
-	"position":   "client_code:c7 isin_id:i4 xpos:i8",
-	"info":       "publication_state:i1 trades_rev:i8 trades_lifenum:i8",
+	"money_clearing": "client_code:c7 date_money_clearing:t go:d16.2 amount_end:d21.2 free:d22.2",
+	"user":           "client_code:c7 login:c20",
+	"part":           "client_code:c7",
+	"sys_events":     "sess_id:i4",
+	"orders":         "client_code:c7 sess_id:i4 isin_id:i4 private_order_id:i8 private_amount_rest:i8 private_action:i1 ext_id:i4 dir:i1 price:d16.5",
+	"orders_log":     "xstatus:i8 client_code:c7 sess_id:i4 isin_id:i4 private_order_id:i8 private_amount_rest:i8 private_action:i1 ext_id:i4 dir:i1 price:d16.5",
+	"user_deal":      "code_buy:c7 code_sell:c7 sess_id:i4 isin_id:i4 id_deal:i8 private_order_id_buy:i8 private_order_id_sell:i8 xamount:i8 price:d16.5",
+	"position":       "client_code:c7 isin_id:i4 xpos:i8",
+	"info":           "publication_state:i1 trades_rev:i8 trades_lifenum:i8",
 }
 
 func checked(op string, rc C.CG_RESULT) error {
@@ -127,6 +130,11 @@ func ReadAccountWithFunds(ctx context.Context, account, dir, ini string, port in
 	return readStreams(ctx, account, dir, ini, port, emit, []Stream{Book, Trades, Positions, Participant}, "", true)
 }
 
+// ReadClearing ведёт FORTS_CLR_REPL и FORTS_PART_REPL через одно соединение.
+func ReadClearing(ctx context.Context, account, dir, ini string, port int, emit func(Event) error) error {
+	return readStreams(ctx, account, dir, ini, port, emit, []Stream{Clearing, Participant}, "", true)
+}
+
 func readStreams(ctx context.Context, account, dir, ini string, port int, emit func(Event) error, subscriptions []Stream, login string, withFunds bool) error {
 	if len(account) != 7 || emit == nil || port < 1 || port > 65535 || dir == "" || ini == "" || strings.ContainsAny(dir+ini, ";|\x00") {
 		return fmt.Errorf("invalid CGate reader configuration")
@@ -157,7 +165,7 @@ func readStreams(ctx context.Context, account, dir, ini string, port int, emit f
 	defer C.cg_conn_close(conn)
 	listeners := make([]*listener, 0, len(subscriptions))
 	for _, name := range subscriptions {
-		l := &listener{withFunds: withFunds && name == Participant, name: name, account: account, login: login, emit: emit}
+		l := &listener{withClearing: slices.Contains(subscriptions, Clearing), withFunds: withFunds && name == Participant, name: name, account: account, login: login, emit: emit}
 		h := cgo.NewHandle(l)
 		defer h.Delete()
 		url := "p2repl://" + string(name) + ";scheme=|FILE|" + filepath.Join(dir, schemas[name]) + "|CustReplScheme"
@@ -237,7 +245,7 @@ func (l *listener) scheme(native *C.cg_listener_t) error {
 	for m := sd.messages; m != nil; m = m.next {
 		name := C.GoString(m.name)
 		l.tables = append(l.tables, name)
-		if !validTable(l.name, name) {
+		if !observedTable(l.name, name, l.withClearing) {
 			continue
 		}
 		desc := make(map[string]field)
@@ -245,6 +253,9 @@ func (l *listener) scheme(native *C.cg_listener_t) error {
 			desc[C.GoString(f.name)] = field{int(f.offset), int(f.size), C.GoString(f._type)}
 		}
 		required := fields[name]
+		if l.withClearing && name == "sys_events" {
+			required += " event_type:i4 event_id:i8 message:c64 server_time:t"
+		}
 		if l.withFunds && name == "part" {
 			required += " money_free:d26.2 money_blocked:d26.2 vm_reserve:d26.2 limits_set:i1 moment:t"
 		}
@@ -257,7 +268,7 @@ func (l *listener) scheme(native *C.cg_listener_t) error {
 		l.layout[name] = desc
 	}
 	for name := range fields {
-		if validTable(l.name, name) && l.layout[name] == nil {
+		if observedTable(l.name, name, l.withClearing) && l.layout[name] == nil {
 			return fmt.Errorf("%s: missing table %s", l.name, name)
 		}
 	}
@@ -294,7 +305,7 @@ func (l *listener) receive(native *C.cg_listener_t, m *C.struct_cg_msg_t) error 
 			return fmt.Errorf("invalid CLEARDELETED table %d", idx)
 		}
 		e.Table = l.tables[idx]
-		if !validTable(l.name, e.Table) {
+		if !observedTable(l.name, e.Table, l.withClearing) {
 			return nil
 		}
 		e.Kind = "clear"
@@ -302,7 +313,7 @@ func (l *listener) receive(native *C.cg_listener_t, m *C.struct_cg_msg_t) error 
 	case C.CG_MSG_STREAM_DATA:
 		msg := (*C.struct_cg_msg_streamdata_t)(unsafe.Pointer(m))
 		e.Table = C.GoString(msg.msg_name)
-		if !validTable(l.name, e.Table) {
+		if !observedTable(l.name, e.Table, l.withClearing) {
 			return nil
 		}
 		if m.data == nil || m.data_size > 1<<20 {
@@ -321,6 +332,31 @@ func (l *listener) receive(native *C.cg_listener_t, m *C.struct_cg_msg_t) error 
 		return nil
 	}
 	return l.emit(e)
+}
+
+func exchangeTime(tm []byte) (string, error) {
+	if len(tm) < int(C.sizeof_struct_cg_time_t) {
+		return "", fmt.Errorf("short CGate timestamp")
+	}
+	t := (*C.struct_cg_time_t)(unsafe.Pointer(&tm[0]))
+	stamp := fmt.Sprintf("%04d-%02d-%02dT%02d:%02d:%02d.%03d", int(t.year), int(t.month), int(t.day), int(t.hour), int(t.minute), int(t.second), int(t.msec))
+	if _, err := time.Parse("2006-01-02T15:04:05.000", stamp); err != nil {
+		return "", fmt.Errorf("invalid CGate timestamp")
+	}
+	return stamp, nil
+}
+
+func readMoney(kind string, data []byte) (string, error) {
+	var text [64]C.char
+	rc := cstring(kind, func(p *C.char) C.CG_RESULT { return C.read_decimal(p, unsafe.Pointer(&data[0]), &text[0]) })
+	if err := checked("CGate decimal", rc); err != nil {
+		return "", err
+	}
+	num, err := decimal.NewFromString(strings.TrimSpace(C.GoString(&text[0])))
+	if err != nil || num.Exponent() < -2 {
+		return "", fmt.Errorf("invalid CGate money decimal")
+	}
+	return num.StringFixed(2), nil
 }
 
 func (l *listener) decode(name string, data []byte) (Row, error) {
@@ -346,6 +382,20 @@ func (l *listener) decode(name string, data []byte) (Row, error) {
 		r.Removed = !match("client_code") || string(bytes.TrimRight(value("login"), "\x00 ")) != l.login
 		return r, nil
 	}
+	if name == "money_clearing" {
+		if !match("client_code") {
+			r.Removed = true
+			return r, nil
+		}
+		for _, key := range []string{"go", "amount_end", "free"} {
+			if _, err := readMoney(layout[key].kind, value(key)); err != nil {
+				return Row{}, fmt.Errorf("money_clearing.%s: %w", key, err)
+			}
+		}
+		var err error
+		r.exchangeMoment, err = exchangeTime(value("date_money_clearing"))
+		return r, err
+	}
 	if name == "part" {
 		r.Removed = !match("client_code")
 		if r.Removed || !l.withFunds {
@@ -356,35 +406,37 @@ func (l *listener) decode(name string, data []byte) (Row, error) {
 			name  string
 			value *string
 		}{{"money_free", &f.Free}, {"money_blocked", &f.Blocked}, {"vm_reserve", &f.VMReserve}} {
-			var text [64]C.char
-			if err := checked("part "+dst.name, C.funds_decimal(unsafe.Pointer(&value(dst.name)[0]), &text[0])); err != nil {
-				return Row{}, err
+			var err error
+			*dst.value, err = readMoney(layout[dst.name].kind, value(dst.name))
+			if err != nil {
+				return Row{}, fmt.Errorf("part.%s: %w", dst.name, err)
 			}
-			num, err := decimal.NewFromString(strings.TrimSpace(C.GoString(&text[0])))
-			if err != nil || num.Exponent() < -2 {
-				return Row{}, fmt.Errorf("invalid decimal in part.%s", dst.name)
-			}
-			*dst.value = num.StringFixed(2)
 		}
 		flag := value("limits_set")[0]
 		if flag > 1 {
 			return Row{}, fmt.Errorf("unknown part.limits_set")
 		}
 		f.LimitsSet = flag == 1
-		tm := value("moment")
-		if len(tm) < int(C.sizeof_struct_cg_time_t) {
-			return Row{}, fmt.Errorf("short part.moment")
-		}
-		t := (*C.struct_cg_time_t)(unsafe.Pointer(&tm[0]))
-		f.Moment = fmt.Sprintf("%04d-%02d-%02dT%02d:%02d:%02d.%03d", int(t.year), int(t.month), int(t.day), int(t.hour), int(t.minute), int(t.second), int(t.msec))
-		if _, err := time.Parse("2006-01-02T15:04:05.000", f.Moment); err != nil {
-			return Row{}, fmt.Errorf("invalid part.moment")
+		var err error
+		f.Moment, err = exchangeTime(value("moment"))
+		if err != nil {
+			return Row{}, fmt.Errorf("part.moment: %w", err)
 		}
 		r.funds = &f
 		return r, nil
 	}
 	if name == "sys_events" {
 		r.Session = i32("sess_id")
+		if l.withClearing {
+			r.eventType = i32("event_type")
+			r.eventID = i64("event_id")
+			r.eventName = string(bytes.TrimRight(value("message"), "\x00 "))
+			var err error
+			r.exchangeMoment, err = exchangeTime(value("server_time"))
+			if err != nil {
+				return Row{}, fmt.Errorf("sys_events.server_time: %w", err)
+			}
+		}
 		return r, nil
 	}
 	if name == "info" {

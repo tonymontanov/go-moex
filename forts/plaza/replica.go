@@ -13,6 +13,7 @@ import (
 type Stream string
 
 const (
+	Clearing    Stream = "FORTS_CLR_REPL"
 	Participant Stream = "FORTS_PART_REPL"
 	Profile     Stream = "FORTS_REFDATA_REPL"
 	Book        Stream = "FORTS_USERORDERBOOK_REPL"
@@ -25,6 +26,13 @@ var streams = []Stream{Book, Trades, Positions}
 // Row содержит выбранные поля таблиц, без логинов, комментариев и чужих клиентских кодов.
 // Price — точное десятичное значение. В user_deal сохраняются только стороны своего раздела.
 type Row struct {
+	// Только для наблюдателя клиринга. Не входят в обычный JSON-журнал.
+	seq            uint64
+	exchangeMoment string
+	eventType      int32
+	eventName      string
+	eventID        int64
+
 	funds       *ParticipantMoney
 	ID          int64  `json:"id"`
 	Rev         int64  `json:"rev"`
@@ -71,8 +79,9 @@ type streamState struct {
 }
 
 type Replica struct {
-	account string
-	states  map[Stream]*streamState
+	clearing bool
+	account  string
+	states   map[Stream]*streamState
 }
 
 func NewReplica(account string) *Replica {
@@ -107,6 +116,16 @@ func (r *Replica) ParticipantVisible() bool {
 
 func (r *Replica) reset(s Stream, life int64) {
 	r.states[s] = &streamState{life: life, tables: make(map[string]*table)}
+}
+
+func observedTable(s Stream, name string, clearing bool) bool {
+	if clearing && s == Clearing {
+		return name == "money_clearing" || name == "sys_events"
+	}
+	if clearing && s == Participant && name == "sys_events" {
+		return true
+	}
+	return validTable(s, name)
 }
 
 func validTable(s Stream, name string) bool {
@@ -162,7 +181,7 @@ func (r *Replica) Apply(e Event) error {
 		s.pending = nil
 		s.tx = false
 	case "row", "clear":
-		if !validTable(e.Stream, e.Table) {
+		if !observedTable(e.Stream, e.Table, r.clearing) {
 			return fmt.Errorf("%s: unknown table %q", e.Stream, e.Table)
 		}
 		if e.Kind == "row" {
