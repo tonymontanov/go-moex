@@ -76,7 +76,7 @@ func TestLocalRunBindsSnapshotAndOrdersToGeneration(t *testing.T) {
 		return 0, nil
 	}
 	order := types.CreateOrderRequest{ClientOrderID: "65537", ClOrdLinkID: 65537, ExpectedSecurityID: instrument, Account: account, Symbol: symbol, Side: types.SideBuy, Price: decimal.New(14372, -4), Quantity: 2, TimeInForce: types.TimeInForceDay}
-	send := func(life int64, action string, order any, want int) {
+	send := func(life int64, action string, order any, want int) types.OrderInfo {
 		t.Helper()
 		b, err := json.Marshal(order)
 		if err != nil {
@@ -90,12 +90,22 @@ func TestLocalRunBindsSnapshotAndOrdersToGeneration(t *testing.T) {
 		if resp.StatusCode != want {
 			t.Fatalf("%s: got %d, want %d", action, resp.StatusCode, want)
 		}
+		var result types.OrderInfo
+		if want == http.StatusOK {
+			if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return result
 	}
 	checked := map[string]any{"order": order, "order_log_revision": 0, "expires_at": time.Now().Add(time.Minute)}
 	life, stop := start(0)
 	checked["market_session"] = 11759
 	send(life, "submit-checked", checked, http.StatusBadRequest)
 	checked["market_session"] = 0
+	checked["market_version"] = "1:2:3"
+	send(life, "submit-checked", checked, http.StatusBadRequest)
+	delete(checked, "market_version")
 	send(life, "submit-checked", checked, http.StatusOK)
 	info, err := os.Stat(socket)
 	if err != nil || info.Mode().Perm() != 0660 {
@@ -162,6 +172,43 @@ func TestLocalRunBindsSnapshotAndOrdersToGeneration(t *testing.T) {
 		t.Fatal(s, err)
 	}
 	checked["market_session"] = 11759
+	send(fresh, "submit-checked", checked, http.StatusBadRequest)
+	for _, invalid := range []any{"", nil, 1} {
+		checked["market_version"] = invalid
+		send(fresh, "submit-checked", checked, http.StatusBadRequest)
+	}
+	checkRejected := func(version string) {
+		t.Helper()
+		checked["market_version"] = version
+		got := send(fresh, "submit-checked", checked, http.StatusOK)
+		if got.Status != types.OrdStatusRejected || got.RejectReasonText != "simulator_admission_changed" ||
+			got.OrderID != 0 || got.SecurityID != instrument || got.ClientOrderID != order.ClientOrderID || got.ClOrdLinkID != order.ClOrdLinkID ||
+			got.Account != account || got.Symbol != symbol || got.Side != order.Side || got.Quantity != order.Quantity || !got.Price.Equal(order.Price) {
+			t.Fatalf("unexpected market version rejection: %+v", got)
+		}
+	}
+	frames := filepath.Join(dir, "simba.frames")
+	checkRejected("1:2:3")
+	next := filepath.Join(dir, "next.frames")
+	if err := os.WriteFile(next, []byte("first"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(next, frames); err != nil {
+		t.Fatal(err)
+	}
+	version := frameVersion(next)
+	checkRejected(version)
+	if err := os.Rename(next, frames); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(next, []byte("other"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(next, frames); err != nil {
+		t.Fatal(err)
+	}
+	checkRejected(version)
+	checked["market_version"] = frameVersion(frames)
 	send(fresh, "submit-checked", checked, http.StatusOK)
 	r, err = client.Get(fmt.Sprintf("http://venue/runs/%d/snapshot", fresh))
 	if err != nil {

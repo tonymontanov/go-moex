@@ -137,6 +137,7 @@ func serveVenue(ctx context.Context, dir string, lose bool, marketSession int32)
 			Revision      *int64                   `json:"order_log_revision"`
 			ExpiresAt     time.Time                `json:"expires_at"`
 			MarketSession json.RawMessage          `json:"market_session"`
+			MarketVersion json.RawMessage          `json:"market_version"`
 		}
 		var request any = &cancelOrder
 		if checked {
@@ -150,10 +151,16 @@ func serveVenue(ctx context.Context, dir string, lose bool, marketSession int32)
 			http.Error(w, "invalid order", 400)
 			return
 		}
+		var version string
 		if checked {
 			create = submission.Order
 			if submission.Revision == nil || *submission.Revision < 0 || submission.ExpiresAt.IsZero() || !matchesMarketSession(submission.MarketSession, marketSession) {
 				http.Error(w, "invalid admission", 400)
+				return
+			}
+			if marketSession == 0 && submission.MarketVersion != nil ||
+				marketSession > 0 && (json.Unmarshal(submission.MarketVersion, &version) != nil || version == "") {
+				http.Error(w, "invalid market version", http.StatusBadRequest)
 				return
 			}
 		}
@@ -167,7 +174,15 @@ func serveVenue(ctx context.Context, dir string, lose bool, marketSession int32)
 		}
 		if checked {
 			id, err := strconv.ParseUint(create.ClientOrderID, 10, 64)
-			if err != nil || !sim.RequireOrderPermit(id, *submission.Revision, submission.ExpiresAt) {
+			if err != nil || id == 0 {
+				http.Error(w, "invalid or reused permit", http.StatusConflict)
+				return
+			}
+			if marketSession > 0 && frameVersion(filepath.Join(dir, "simba.frames")) != version {
+				rejectAdmission(w, create)
+				return
+			}
+			if !sim.RequireOrderPermit(id, *submission.Revision, submission.ExpiresAt) {
 				http.Error(w, "invalid or reused permit", http.StatusConflict)
 				return
 			}
@@ -180,11 +195,7 @@ func serveVenue(ctx context.Context, dir string, lose bool, marketSession int32)
 		}
 		var rejection *moex.Error
 		if checked && errors.As(err, &rejection) && rejection.Transport == moex.TransportTWIME && rejection.Kind == moex.ErrorKindExchange && rejection.Code == strconv.Itoa(int(twimetest.AdmissionReject)) {
-			_ = json.NewEncoder(w).Encode(types.OrderInfo{
-				Status: types.OrdStatusRejected, RejectReasonText: "simulator_admission_changed",
-				Account: account, Symbol: symbol, SecurityID: instrument, TradingSessionID: twimetest.AccountSession,
-				ClientOrderID: create.ClientOrderID, ClOrdLinkID: create.ClOrdLinkID, Side: create.Side, Quantity: create.Quantity, Price: create.Price,
-			})
+			rejectAdmission(w, create)
 			return
 		}
 		if err != nil {
@@ -225,4 +236,12 @@ func matchesMarketSession(value json.RawMessage, expected int32) bool {
 	}
 	id, err := strconv.ParseInt(string(value), 10, 32)
 	return err == nil && int32(id) == expected
+}
+
+func rejectAdmission(w http.ResponseWriter, create types.CreateOrderRequest) {
+	_ = json.NewEncoder(w).Encode(types.OrderInfo{
+		Status: types.OrdStatusRejected, RejectReasonText: "simulator_admission_changed",
+		Account: account, Symbol: symbol, SecurityID: instrument, TradingSessionID: twimetest.AccountSession,
+		ClientOrderID: create.ClientOrderID, ClOrdLinkID: create.ClOrdLinkID, Side: create.Side, Quantity: create.Quantity, Price: create.Price,
+	})
 }
