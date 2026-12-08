@@ -27,7 +27,7 @@ const symbol = "ED-6.27"
 
 // У всех операций одного процесса общий локальный счёт и номер жизни репликации.
 // Клиент выбирает этот номер в пути запроса до обращения к TWIME.
-func serveVenue(ctx context.Context, dir string, lose bool) error {
+func serveVenue(ctx context.Context, dir string, lose bool, marketSession int32) error {
 	info, err := os.Lstat(dir)
 	if err != nil {
 		return err
@@ -65,12 +65,18 @@ func serveVenue(ctx context.Context, dir string, lose bool) error {
 	}
 	mux := http.NewServeMux()
 	prefix := "/runs/" + strconv.FormatInt(life, 10)
+	session := struct {
+		Life          int64  `json:"life"`
+		Account       string `json:"account"`
+		Instrument    int32  `json:"instrument"`
+		MarketSource  string `json:"market_source,omitempty"`
+		MarketSession int32  `json:"market_session,omitempty"`
+	}{Life: life, Account: account, Instrument: instrument}
+	if marketSession > 0 {
+		session.MarketSource, session.MarketSession = "simba-t1", marketSession
+	}
 	mux.HandleFunc("GET /session", func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(struct {
-			Life       int64  `json:"life"`
-			Account    string `json:"account"`
-			Instrument int32  `json:"instrument"`
-		}{life, account, instrument})
+		_ = json.NewEncoder(w).Encode(session)
 	})
 	// Модель раз в секунду публикует полный срез своего постоянного рынка.
 	// Чтение по HTTP само не обновляет время публикации.
@@ -91,14 +97,18 @@ func serveVenue(ctx context.Context, dir string, lose bool) error {
 		}
 	}()
 	mux.HandleFunc("GET "+prefix+"/market", func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		market := map[string]any{
 			"source": "spectra-sim", "account": account, "life": life,
 			"instrument": instrument, "session": twimetest.AccountSession,
 			"published_at": time.Unix(0, published.Load()).UTC(),
-			"phase":        "continuous", "bid": 1.4373, "ask": 1.4375,
-			"bid_lots": 2, "ask_lots": 2, "min_price": 1.40, "max_price": 1.48,
-			"max_long_lots": 2,
-		})
+			"min_price":    1.40, "max_price": 1.48, "max_long_lots": 2,
+		}
+		if marketSession == 0 {
+			market["phase"] = "continuous"
+			market["bid"], market["ask"] = 1.4373, 1.4375
+			market["bid_lots"], market["ask_lots"] = 2, 2
+		}
+		_ = json.NewEncoder(w).Encode(market)
 	})
 	mux.HandleFunc("GET "+prefix+"/snapshot", func(w http.ResponseWriter, r *http.Request) { _ = sim.WriteCapture(w) })
 	// Один TWIME-клиент на запрос: потерянная сессия закрывается до следующей команды.
@@ -123,9 +133,10 @@ func serveVenue(ctx context.Context, dir string, lose bool) error {
 		checked := r.URL.Path == prefix+"/submit-checked"
 		submitting := checked || r.URL.Path == prefix+"/submit"
 		var submission struct {
-			Order     types.CreateOrderRequest `json:"order"`
-			Revision  *int64                   `json:"order_log_revision"`
-			ExpiresAt time.Time                `json:"expires_at"`
+			Order         types.CreateOrderRequest `json:"order"`
+			Revision      *int64                   `json:"order_log_revision"`
+			ExpiresAt     time.Time                `json:"expires_at"`
+			MarketSession json.RawMessage          `json:"market_session"`
 		}
 		var request any = &cancelOrder
 		if checked {
@@ -141,7 +152,7 @@ func serveVenue(ctx context.Context, dir string, lose bool) error {
 		}
 		if checked {
 			create = submission.Order
-			if submission.Revision == nil || *submission.Revision < 0 || submission.ExpiresAt.IsZero() {
+			if submission.Revision == nil || *submission.Revision < 0 || submission.ExpiresAt.IsZero() || !matchesMarketSession(submission.MarketSession, marketSession) {
 				http.Error(w, "invalid admission", 400)
 				return
 			}
@@ -182,7 +193,9 @@ func serveVenue(ctx context.Context, dir string, lose bool) error {
 		}
 		_ = json.NewEncoder(w).Encode(result)
 	}
-	mux.HandleFunc("POST "+prefix+"/submit", trade)
+	if marketSession == 0 {
+		mux.HandleFunc("POST "+prefix+"/submit", trade)
+	}
 	mux.HandleFunc("POST "+prefix+"/submit-checked", trade)
 	mux.HandleFunc("POST "+prefix+"/cancel", trade)
 	server := &http.Server{Handler: mux, ReadTimeout: 10 * time.Second, WriteTimeout: 12 * time.Second, BaseContext: func(net.Listener) context.Context { return ctx }}
@@ -202,4 +215,14 @@ func serveVenue(ctx context.Context, dir string, lose bool) error {
 		}
 		return nil
 	}
+}
+
+// Старый клиент модели может опустить поле. При выбранном источнике SIMBA
+// допуск обязан содержать номер публичной сессии, заданный владельцем процесса.
+func matchesMarketSession(value json.RawMessage, expected int32) bool {
+	if value == nil {
+		return expected == 0
+	}
+	id, err := strconv.ParseInt(string(value), 10, 32)
+	return err == nil && int32(id) == expected
 }
