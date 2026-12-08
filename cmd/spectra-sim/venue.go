@@ -42,7 +42,7 @@ func serveVenue(ctx context.Context, dir string, lose bool, marketSession int32)
 		return err
 	}
 	life := n.Int64() + 1
-	sim, err := twimetest.ListenAccountGeneration(account, instrument, life)
+	sim, err := twimetest.ListenMarketAccountGeneration(account, instrument, life)
 	if err != nil {
 		return err
 	}
@@ -178,11 +178,16 @@ func serveVenue(ctx context.Context, dir string, lose bool, marketSession int32)
 				http.Error(w, "invalid or reused permit", http.StatusConflict)
 				return
 			}
-			if marketSession > 0 && frameVersion(filepath.Join(dir, "simba.frames")) != version {
-				rejectAdmission(w, create)
-				return
+			var marketCurrent func() bool
+			if marketSession > 0 {
+				path := filepath.Join(dir, "simba.frames")
+				marketCurrent = func() bool { return frameVersion(path) == version }
+				if !marketCurrent() {
+					rejectAdmission(w, create)
+					return
+				}
 			}
-			if !sim.RequireOrderPermit(id, *submission.Revision, submission.ExpiresAt) {
+			if !sim.RequireOrderPermitWithMarket(id, *submission.Revision, submission.ExpiresAt, marketCurrent) {
 				http.Error(w, "invalid or reused permit", http.StatusConflict)
 				return
 			}

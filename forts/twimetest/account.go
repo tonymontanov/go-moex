@@ -54,6 +54,12 @@ type AccountSimulator interface {
 	Close() error
 }
 
+// MarketAccountSimulator дополняет независимый счёт условием публичного рынка.
+type MarketAccountSimulator interface {
+	AccountSimulator
+	RequireOrderPermitWithMarket(uint64, int64, time.Time, func() bool) bool
+}
+
 // ListenAccountGateway открывает только loopback. Состояние живёт до Close.
 func ListenAccountGateway(account string, instrument int32) (AccountSimulator, error) {
 	return ListenAccountGeneration(account, instrument, AccountLife)
@@ -61,6 +67,12 @@ func ListenAccountGateway(account string, instrument int32) (AccountSimulator, e
 
 // ListenAccountGeneration задаёт номер жизни репликации для одного запуска модели.
 func ListenAccountGeneration(account string, instrument int32, life int64) (AccountSimulator, error) {
+	return ListenMarketAccountGeneration(account, instrument, life)
+}
+
+// ListenMarketAccountGeneration открывает тот же шлюз для сценариев с проверкой
+// публичного рынка в момент принятия приказа.
+func ListenMarketAccountGeneration(account string, instrument int32, life int64) (MarketAccountSimulator, error) {
 	a, err := listenAccount(nil, account, instrument, life)
 	if err != nil {
 		return nil, err
@@ -116,7 +128,7 @@ func (a *AccountGateway) handle(g *Gateway, f twime.Frame) bool {
 		}
 		if p, ok := a.permits[id]; ok {
 			delete(a.permits, id)
-			if p.revision != int64(len(a.rows)) || !time.Now().Before(p.expires) {
+			if p.revision != int64(len(a.rows)) || (p.marketCurrent != nil && !p.marketCurrent()) || !time.Now().Before(p.expires) {
 				g.Push(twime.BusinessMessageReject{ClOrdID: id, OrdRejReason: AdmissionReject})
 				return true
 			}
@@ -163,19 +175,27 @@ func (a *AccountGateway) appendRow(r plaza.Row) {
 const AdmissionReject int32 = -65001
 
 type orderPermit struct {
-	revision int64
-	expires  time.Time
+	revision      int64
+	expires       time.Time
+	marketCurrent func() bool
 }
 
 // RequireOrderPermit связывает одно условие с известным ClOrdID до запроса TWIME.
 // Запоздавший кадр сохраняет то же условие и после тайм-аута HTTP-клиента.
 func (a *AccountGateway) RequireOrderPermit(id uint64, revision int64, expires time.Time) bool {
+	return a.RequireOrderPermitWithMarket(id, revision, expires, nil)
+}
+
+// RequireOrderPermitWithMarket повторно проверяет публичное окно в момент решения
+// по кадру TWIME под блокировкой счёта. marketCurrent читает только источник
+// рынка и не должен обращаться к этому же шлюзу. nil оставляет модельный рынок.
+func (a *AccountGateway) RequireOrderPermitWithMarket(id uint64, revision int64, expires time.Time, marketCurrent func() bool) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if _, exists := a.permits[id]; exists || a.used[id] || id == 0 || revision < 0 || expires.IsZero() {
 		return false
 	}
-	a.permits[id] = orderPermit{revision, expires}
+	a.permits[id] = orderPermit{revision: revision, expires: expires, marketCurrent: marketCurrent}
 	return true
 }
 
