@@ -507,6 +507,13 @@ func (m Message) RangeSecurityMassStatus(visit func(int32, SecurityTradingStatus
 	if binary.LittleEndian.Uint16(m.body[:2]) != stride || len(m.body) != 4+count*stride {
 		return false
 	}
+	// Оба поля обязательны в шаблоне 19. Проверяем всю группу перед
+	// изменением первого инструмента, включая строки неизвестных инструментов.
+	for pos := 4; pos < len(m.body); pos += stride {
+		if int32(binary.LittleEndian.Uint32(m.body[pos:])) == NullInt32 || SecurityTradingStatus(m.body[pos+4]) == TradingStatusNull {
+			return false
+		}
+	}
 	for pos := 4; pos < len(m.body); pos += stride {
 		visit(int32(binary.LittleEndian.Uint32(m.body[pos:])), SecurityTradingStatus(m.body[pos+4]))
 	}

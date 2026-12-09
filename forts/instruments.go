@@ -533,7 +533,7 @@ func (s *InstrumentSession) onDefinition(v simba.SecurityDefinitionView, version
 func (s *InstrumentSession) onMassStatus(id int32, status simba.SecurityTradingStatus, sendingTime uint64) {
 	s.mu.Lock()
 	in := s.byID[id]
-	if in == nil || status == simba.TradingStatusNull {
+	if in == nil {
 		s.mu.Unlock()
 		return
 	}

@@ -211,15 +211,16 @@ func TestInstrumentSessionMassStatus(t *testing.T) {
 		s.Stats().ParseErrors != 0 || s.Stats().UnknownMessages != 0 {
 		t.Fatal(after, s.Stats(), calls)
 	}
-	p[44] = 255
+	p[44] = 17
+	p[49] = 255 // Ошибка второй строки не должна применить первую.
 	s.HandlePacket(p)
-	if got, _ := s.Get(id); got.TradingStatus != after.TradingStatus || calls != 1 {
+	if got, _ := s.Get(id); got.TradingStatus != after.TradingStatus || calls != 1 || s.Stats().ParseErrors != 1 {
 		t.Fatal("null changed trading status")
 	}
-	p[44] = 17
+	p[49] = 17
 	le.PutUint16(p[36:], 4)
 	s.HandlePacket(p)
-	if got, _ := s.Get(id); got.TradingStatus != after.TradingStatus || s.Stats().ParseErrors != 1 {
+	if got, _ := s.Get(id); got.TradingStatus != after.TradingStatus || s.Stats().ParseErrors != 2 {
 		t.Fatal("malformed group accepted")
 	}
 }
