@@ -496,6 +496,23 @@ func (v SecurityDefinitionView) Event(i int) EventEntry {
 	return e
 }
 
+// RangeSecurityMassStatus декодирует группу NoRelatedSym. SecurityIDSource
+// константен и не занимает байтов. В обработчик передаются только целые записи.
+func (m Message) RangeSecurityMassStatus(visit func(int32, SecurityTradingStatus)) bool {
+	if m.Kind != KindSecurityMassStatus || m.Header.SchemaID != SchemaID || m.Header.BlockLength != 0 || len(m.body) < 4 {
+		return false
+	}
+	const stride = 5
+	count := int(binary.LittleEndian.Uint16(m.body[2:4]))
+	if binary.LittleEndian.Uint16(m.body[:2]) != stride || len(m.body) != 4+count*stride {
+		return false
+	}
+	for pos := 4; pos < len(m.body); pos += stride {
+		visit(int32(binary.LittleEndian.Uint32(m.body[pos:])), SecurityTradingStatus(m.body[pos+4]))
+	}
+	return true
+}
+
 // SecurityStatusView — SecurityStatus (template 9 on v8, 28 on v9).
 //
 //	off  0  SecurityID              Int32

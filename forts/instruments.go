@@ -338,6 +338,16 @@ func (s *InstrumentSession) HandlePacket(buf []byte) {
 				s.mu.Unlock()
 				metricInc(s.met.parseErrors)
 			}
+		case simba.KindSecurityMassStatus:
+			if m.Header.Version != p.Version() || !m.RangeSecurityMassStatus(func(id int32, status simba.SecurityTradingStatus) {
+				s.onMassStatus(id, status, sendingTime)
+			}) {
+				s.mu.Lock()
+				s.stats.ParseErrors++
+				s.mu.Unlock()
+				metricInc(s.met.parseErrors)
+				return
+			}
 		case simba.KindSecurityStatus:
 			var v simba.SecurityStatusView
 			if v, ok = m.SecurityStatusView(); ok {
@@ -515,6 +525,27 @@ func (s *InstrumentSession) onDefinition(v simba.SecurityDefinitionView, version
 	}
 	if complete {
 		s.markReady()
+	}
+}
+
+// Массовый статус передаёт только код и состояние. Полное определение
+// устанавливает связь с символом, а лимиты обновляются отдельными сообщениями.
+func (s *InstrumentSession) onMassStatus(id int32, status simba.SecurityTradingStatus, sendingTime uint64) {
+	s.mu.Lock()
+	in := s.byID[id]
+	if in == nil || status == simba.TradingStatusNull {
+		s.mu.Unlock()
+		return
+	}
+	prev := in.TradingStatus
+	in.TradingStatus = status
+	in.UpdatedAtNs = sendingTime
+	s.stats.StatusUpdates++
+	cp := *in
+	s.mu.Unlock()
+	metricInc(s.met.statusUpdates)
+	if s.cfg.OnStatus != nil && status != prev {
+		s.cfg.OnStatus(&cp, prev)
 	}
 }
 

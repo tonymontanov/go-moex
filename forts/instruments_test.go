@@ -1,6 +1,7 @@
 package forts
 
 import (
+	"encoding/binary"
 	"io"
 	"testing"
 
@@ -164,5 +165,61 @@ func TestInstrumentSessionStatusUpdate(t *testing.T) {
 	}
 	if s.Stats().StatusUpdates != 1 {
 		t.Fatalf("StatusUpdates %d", s.Stats().StatusUpdates)
+	}
+}
+
+func TestInstrumentSessionMassStatus(t *testing.T) {
+	s := NewInstrumentSession(InstrumentSessionConfig{})
+	for _, p := range loadInfoFixture(t) {
+		s.HandlePacket(p)
+	}
+	const id = 7362296
+	before, ok := s.Get(id)
+	if !ok {
+		t.Fatal("missing instrument fixture")
+	}
+	calls := 0
+	s.cfg.OnStatus = func(in *Instrument, previous simba.SecurityTradingStatus) {
+		calls++
+		if in.SecurityID != id || previous != before.TradingStatus || in.TradingStatus != simba.TradingStatusInstrumentHalt {
+			t.Fatal("wrong status change")
+		}
+	}
+	// Две строки Status и следующий Heartbeat внутри того же пакета.
+	p := make([]byte, 28+8+4+2*5+8)
+	le := binary.LittleEndian
+	le.PutUint16(p[4:], uint16(len(p)))
+	le.PutUint16(p[6:], 9)
+	le.PutUint64(p[8:], before.UpdatedAtNs+1)
+	for _, off := range []int{28, 50} {
+		le.PutUint16(p[off+4:], 19780)
+		le.PutUint16(p[off+6:], 10)
+	}
+	le.PutUint16(p[30:], 19)
+	le.PutUint16(p[36:], 5)
+	le.PutUint16(p[38:], 2)
+	le.PutUint32(p[40:], id)
+	p[44] = byte(simba.TradingStatusInstrumentHalt)
+	le.PutUint32(p[45:], 999)
+	p[49] = 17
+	le.PutUint16(p[52:], 1)
+	s.HandlePacket(p)
+	after, ok := s.Get(id)
+	_, unknown := s.Get(999)
+	if !ok || unknown || calls != 1 || after.TradingStatus.Tradable() || after.UpdatedAtNs != before.UpdatedAtNs+1 ||
+		after.Symbol != before.Symbol || !after.HighLimitPx.Equal(before.HighLimitPx) || !after.InitialMarginOnBuy.Equal(before.InitialMarginOnBuy) ||
+		s.Stats().ParseErrors != 0 || s.Stats().UnknownMessages != 0 {
+		t.Fatal(after, s.Stats(), calls)
+	}
+	p[44] = 255
+	s.HandlePacket(p)
+	if got, _ := s.Get(id); got.TradingStatus != after.TradingStatus || calls != 1 {
+		t.Fatal("null changed trading status")
+	}
+	p[44] = 17
+	le.PutUint16(p[36:], 4)
+	s.HandlePacket(p)
+	if got, _ := s.Get(id); got.TradingStatus != after.TradingStatus || s.Stats().ParseErrors != 1 {
+		t.Fatal("malformed group accepted")
 	}
 }
