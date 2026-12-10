@@ -6,6 +6,27 @@ module addition, refactor) per project convention — see repository root
 "why is this weird" questions are answered here rather than re-litigated
 in code comments.
 
+## 10 декабря 2026 — один пропуск ORDERS-LOG через Historical Replay
+
+Команда `simba-replay fetch` использует два адреса Historical Replay группы ORDERS-LOG
+из конфигурации Т1. При доступе через SSH для каждого биржевого адреса нужен свой
+локальный проброс. В `frames.raw` обе линии должны подтверждать одни и те же
+пакеты непосредственно перед и после пропущенного номера. В запросе протокола
+есть только номер, поэтому ответ проверяется по сессии из инкрементального заголовка,
+биржевому времени соседей и типам сообщений SBE v10.
+
+```sh
+go run ./cmd/simba-replay fetch -seq 285607 -frames "$archive/frames.raw" \
+  -primary "127.0.0.1:$primary_port" -secondary "127.0.0.1:$secondary_port" \
+  -out "$new_replay_dir"
+```
+
+Команда выполняет по одному запросу к каждому адресу. При совпадении байтов
+появляется новый каталог для `moex-preflight -replay-dir` с файлами
+`primary.packet`, `secondary.packet`, `verified-at`. Время `verified-at`
+отражает фактическую проверку серверных ответов. Готовность книги по архиву
+и применимость восстановленного пакета устанавливает `moex-preflight`.
+
 ## 7 декабря 2026 — приватное восстановление SPECTRA
 
 Ядро может читать сохранённую реплику через `plaza.Replay` и сопоставлять команды с сетевыми подтверждениями TWIME по числовым идентификаторам инструмента, сессии и заявки. Локальный шлюз `forts/twimetest` воспроизводит потерю первого подтверждения. Условия полноты реплики и ограничения Т1 приведены в [описании приватного среза](plaza-private.md).
