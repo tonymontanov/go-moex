@@ -19,7 +19,7 @@ func TestSession(t *testing.T) {
 	for _, reject := range []bool{false, true} {
 		client, server := net.Pipe()
 		ch := make(chan result, 1)
-		cred := credentials{Sender: "FAKE", Password: "test-fixture"}
+		cred := credentials{Sender: "FAKE", Password: "fixture"}
 		go func() { defer client.Close(); r := result{}; r.Reason = session(client, cred, &r); ch <- r }()
 		server.SetDeadline(time.Now().Add(2 * time.Second))
 		reader := bufio.NewReader(server)
@@ -79,7 +79,7 @@ func TestStoredSessionAcrossConnections(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		res := probe(args[0], credentials{Sender: "FAKE", Password: "test-fixture"}, false, 0, 0, func() (net.Conn, error) { return net.DialTimeout("tcp4", args[1], 2*time.Second) })
+		res := probe(args[0], credentials{Sender: "FAKE", Password: "fixture"}, false, 0, 0, func() (net.Conn, error) { return net.DialTimeout("tcp4", args[1], 2*time.Second) })
 		if start != 7 && (res.Reason != "ok" || res.Sent != start+2 || res.Received != start+2) {
 			t.Fatal(res)
 		}
@@ -92,7 +92,7 @@ func TestStoredSessionAcrossConnections(t *testing.T) {
 	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	c := credentials{Sender: "FAKE", Password: "test-fixture"}
+	c := credentials{Sender: "FAKE", Password: "fixture"}
 	noDial := func() (net.Conn, error) {
 		t.Fatal("получено неожиданное подключение")
 		return nil, nil
@@ -152,7 +152,10 @@ func TestStoredSessionAcrossConnections(t *testing.T) {
 			}
 			reply := fix.NewMessage(typ)
 			if typ == "A" {
-				reply.SetInt(98, 0).SetInt(108, 10).SetInt(1409, 0)
+				reply.SetInt(98, 0).SetInt(108, 10)
+				if start == 1 {
+					reply.SetInt(1409, 0)
+				}
 			}
 			if typ == "1" {
 				id, _ := m.GetStr(112)
@@ -223,5 +226,12 @@ func TestLogonParametersAndStoredDate(t *testing.T) {
 	}
 	if _, err := d.read("TEST"); err == nil || err.Error() != "session_date_requires_reconciliation" {
 		t.Fatal(err)
+	}
+}
+
+func TestCredentialPasswordLength(t *testing.T) {
+	var c credentials
+	if !parseCredentials([]byte(`{"sender_comp_id":"TEST","password":"12345678"}`), &c) || parseCredentials([]byte(`{"sender_comp_id":"TEST","password":"123456789"}`), &c) {
+		t.Fatal("неверная проверка длины пароля MFIX")
 	}
 }

@@ -67,7 +67,7 @@ func load(credPath string) (credentials, bool) {
 	return c, ok
 }
 func parseCredentials(b []byte, c *credentials) bool {
-	return json.Unmarshal(b, c) == nil && valid(c.Sender) && valid(c.Password)
+	return json.Unmarshal(b, c) == nil && valid(c.Sender) && valid(c.Password) && len(c.Password) <= 8
 }
 
 var badFrame = errors.New("invalid_frame")
@@ -195,7 +195,7 @@ func session(conn net.Conn, c credentials, res *result) string {
 			if !hasEnc || enc != 0 || !hasHB || heartbeat != 10 {
 				return "unexpected_logon_parameters"
 			}
-			if res.Logon || res.Status == nil || *res.Status != 0 || note != "" {
+			if res.Logon || (res.Status != nil && *res.Status != 0) || note != "" {
 				return "logon_with_status_or_text"
 			}
 			res.Logon = true
