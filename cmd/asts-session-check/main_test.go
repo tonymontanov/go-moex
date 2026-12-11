@@ -235,3 +235,11 @@ func TestCredentialPasswordLength(t *testing.T) {
 		t.Fatal("неверная проверка длины пароля MFIX")
 	}
 }
+
+func TestConflictingLogoutStatus(t *testing.T) {
+	msg := fix.NewMessage("5").SetInt(1409, 4).SetInt(1409, 8)
+	raw := fix.Encode(peer, "TEST", 3, "20261121-22:00:00.000", msg)
+	if _, err := readFrame(bufio.NewReader(bytes.NewReader(raw))); err != badFrame {
+		t.Fatal("два статуса в подтверждении выхода", err)
+	}
+}

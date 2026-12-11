@@ -101,6 +101,17 @@ func readFrame(r *bufio.Reader) (*fix.Message, error) {
 	if raw[len(raw)-8] != 1 || string(raw[len(raw)-7:len(raw)-4]) != "10=" || raw[len(raw)-1] != 1 {
 		return nil, badFrame
 	}
+	// Административные сообщения пробы не содержат повторяющихся групп.
+	// Не выбираем одно значение из нескольких противоречивых статусов или номеров.
+	seen := make(map[int]bool)
+	for field := range strings.SplitSeq(string(raw[:len(raw)-1]), "\x01") {
+		name, _, ok := strings.Cut(field, "=")
+		tag, err := strconv.Atoi(name)
+		if !ok || err != nil || tag <= 0 || strconv.Itoa(tag) != name || seen[tag] {
+			return nil, badFrame
+		}
+		seen[tag] = true
+	}
 	m, e := fix.Decode(raw)
 	if e != nil || fix.VerifyChecksum(raw, m) != nil {
 		return nil, badFrame
