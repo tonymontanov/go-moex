@@ -120,11 +120,9 @@ func readReviewFrame(r *bufio.Reader) (reviewFrame, error) {
 	return f, nil
 }
 
-const reviewTimeLayout = "20060102-15:04:05.000000000"
-
 func reviewTime(value string) bool {
-	t, err := time.Parse(reviewTimeLayout, value)
-	return err == nil && value == t.Format(reviewTimeLayout)
+	t, err := time.Parse(astsTimeLayout, value)
+	return err == nil && value == t.Format(astsTimeLayout)
 }
 
 func skipOnReplay(kind string) bool {

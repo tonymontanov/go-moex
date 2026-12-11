@@ -28,6 +28,10 @@ func TestSession(t *testing.T) {
 			if e != nil || m.MsgType() != typ {
 				t.Fatalf("expected %s; error %v", typ, e)
 			}
+			ts, _ := m.GetStr(52)
+			if !reviewTime(ts) {
+				t.Fatal("неверный формат SendingTime исходящего кадра ASTS")
+			}
 			n, _ := m.GetInt(34)
 			if n != seq {
 				t.Fatal("bad sequence")

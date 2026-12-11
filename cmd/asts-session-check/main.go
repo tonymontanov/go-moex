@@ -19,6 +19,7 @@ import (
 	"github.com/tonymontanov/go-moex/internal/fix"
 )
 
+const astsTimeLayout = "20060102-15:04:05.000000000"
 const peer = "MFIXTradeID"
 const endpoint = "91.208.232.200:9120"
 
@@ -158,7 +159,7 @@ func session(conn net.Conn, c credentials, res *result) string {
 			return errors.New("sequence exhausted")
 		}
 		seq := res.Sent + 1
-		raw := fix.Encode(c.Sender, peer, seq, time.Now().UTC().Format("20060102-15:04:05.000"), m)
+		raw := fix.Encode(c.Sender, peer, seq, time.Now().UTC().Format(astsTimeLayout), m)
 		n, e := conn.Write(raw)
 		if e == nil && n != len(raw) {
 			return io.ErrShortWrite
