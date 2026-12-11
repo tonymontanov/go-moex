@@ -39,11 +39,15 @@ type reviewFrame struct {
 }
 
 func readReviewFrame(r *bufio.Reader) (reviewFrame, error) {
-	var f reviewFrame
 	raw, err := readWire(r)
 	if err != nil {
-		return f, err
+		return reviewFrame{}, err
 	}
+	return parseReviewFrame(raw)
+}
+
+func parseReviewFrame(raw []byte) (reviewFrame, error) {
+	var f reviewFrame
 	// В теле приказа допустимы повторяющиеся группы. Сохраняем порядок всех
 	// полей и исключаем из сравнения лишь изменяемые при повторе поля заголовка.
 	hash := sha256.New()
@@ -133,10 +137,12 @@ func skipOnReplay(kind string) bool {
 	return false
 }
 
+const maxResendCount = 2000
+
 func reviewRange(request, archive, reply io.Reader, expectedPeer string) (out reviewResult) {
 	reqReader := bufio.NewReader(request)
 	req, err := readReviewFrame(reqReader)
-	if err != nil || req.kind != "2" || req.poss == "Y" || req.to != expectedPeer || req.begin < 1 || req.end < req.begin || req.end-req.begin >= 2000 {
+	if err != nil || req.kind != "2" || req.poss == "Y" || req.to != expectedPeer || req.begin < 1 || req.end < req.begin || req.end-req.begin >= maxResendCount {
 		out.Outcome = "invalid_bounded_request"
 		return
 	}
@@ -144,55 +150,105 @@ func reviewRange(request, archive, reply io.Reader, expectedPeer string) (out re
 		out.Outcome = "extra_request_data"
 		return
 	}
+	return reviewReply(req, archive, bufio.NewReader(reply), nil)
+}
+
+// Для сверки достаточно отпечатка и времени оригинала. Подстроки FIX-полей
+// нужно копировать, иначе маленькая метка удерживает в памяти весь кадр.
+type replayMark struct {
+	digest [sha256.Size]byte
+	orig   string
+}
+
+func (m replayMark) matches(f reviewFrame) bool {
+	return f.poss == "Y" && f.orig == m.orig && f.digest == m.digest
+}
+
+type liveRange struct {
+	before, after, requested string
+	begin, end               int64
+	accepted                 map[int64]replayMark
+}
+
+// Файл дочитываем до EOF, а сокет — ровно до конца запрошенного диапазона.
+// Следующий обычный кадр остаётся в том же буферизованном reader.
+func reviewReply(req reviewFrame, archive io.Reader, reader *bufio.Reader, live *liveRange) (out reviewResult) {
 	out.Begin, out.End = req.begin, req.end
 	count := req.end - req.begin + 1
-	originals := make([]reviewFrame, count)
-	reader := bufio.NewReader(archive)
-	for i := range originals {
-		original, err := readReviewFrame(reader)
-		if err != nil || original.from != req.to || original.to != req.from || original.seq != req.begin+int64(i) || original.sent > req.sent || (original.kind == "4" && original.gap != "Y") || original.orig != "" || (original.poss != "" && original.poss != "N") {
-			out.Outcome = "invalid_original_archive"
+	type originalMark struct {
+		kind, sent string
+		digest     [sha256.Size]byte
+	}
+	var originals []originalMark
+	if archive != nil {
+		originals = make([]originalMark, count)
+		source := bufio.NewReader(archive)
+		for i := range originals {
+			original, err := readReviewFrame(source)
+			if err != nil || original.from != req.to || original.to != req.from || original.seq != req.begin+int64(i) || original.sent > req.sent || (original.kind == "4" && original.gap != "Y") || original.orig != "" || (original.poss != "" && original.poss != "N") {
+				out.Outcome = "invalid_original_archive"
+				return
+			}
+			if live != nil && (original.sent < live.before || original.sent > live.after) {
+				out.Outcome = "original_outside_gap_time"
+				return
+			}
+			originals[i] = originalMark{strings.Clone(original.kind), strings.Clone(original.sent), original.digest}
+		}
+		if _, err := source.Peek(1); err != io.EOF {
+			out.Outcome = "extra_original_data"
 			return
 		}
-		originals[i] = original
 	}
-	if _, err := reader.Peek(1); err != io.EOF {
-		out.Outcome = "extra_original_data"
-		return
-	}
-	reader = bufio.NewReader(reply)
-	replayed := make([]bool, count)
-	gaps := make(map[int64]int64)
+	accepted := make(map[int64]replayMark)
+	var interrupted bool
 	next := req.begin
-	for {
+	for live == nil || next <= req.end {
 		f, err := readReviewFrame(reader)
 		if err == io.EOF {
 			break
 		}
+		if live != nil && err != nil {
+			out.Outcome = reason(err)
+			return
+		}
 		if err != nil || f.sent < req.sent || f.from != req.to || f.to != req.from || f.seq < req.begin || f.seq > req.end || f.seq > next {
 			out.Outcome = "invalid_replay_stream"
 			return
+		}
+		if f.seq < next {
+			mark, found := accepted[f.seq]
+			if !found || !mark.matches(f) {
+				switch {
+				case f.kind == "4":
+					out.Outcome = "conflicting_gap_fill"
+				case !found:
+					out.Outcome = "late_replay_after_gap_fill"
+				default:
+					out.Outcome = "original_replay_mismatch"
+				}
+				return
+			}
+			out.Duplicates++
+			continue
 		}
 		if f.kind == "4" {
 			if f.gap != "Y" || f.poss != "Y" || f.next <= f.seq || f.next > req.end+1 {
 				out.Outcome = "invalid_gap_fill_or_reset"
 				return
 			}
-			if f.seq < next {
-				if gaps[f.seq] != f.next {
-					out.Outcome = "conflicting_gap_fill"
-					return
-				}
-				out.Duplicates++
-				continue
-			}
-			gaps[f.seq] = f.next
-			for _, original := range originals[f.seq-req.begin : f.next-req.begin] {
-				if !skipOnReplay(original.kind) && original.kind != "3" {
-					out.SkippedApp++
-				}
-				if original.kind == "8" {
-					out.SkippedReports++
+			accepted[f.seq] = replayMark{f.digest, strings.Clone(f.orig)}
+			if originals != nil {
+				for _, original := range originals[f.seq-req.begin : f.next-req.begin] {
+					if original.kind == "3" || original.kind == "5" || original.kind == "A" || original.kind == "4" {
+						interrupted = true
+					}
+					if !skipOnReplay(original.kind) && original.kind != "3" {
+						out.SkippedApp++
+					}
+					if original.kind == "8" {
+						out.SkippedReports++
+					}
 				}
 			}
 			out.GapFilled += int(f.next - f.seq)
@@ -200,22 +256,16 @@ func reviewRange(request, archive, reply io.Reader, expectedPeer string) (out re
 			continue
 		}
 		i := f.seq - req.begin
-		original := originals[i]
-		if skipOnReplay(f.kind) || f.poss != "Y" || f.orig != original.sent || f.digest != original.digest {
+		if skipOnReplay(f.kind) || f.poss != "Y" || f.orig == "" || (originals != nil && (f.orig != originals[i].sent || f.digest != originals[i].digest)) {
 			out.Outcome = "original_replay_mismatch"
 			return
 		}
-		if f.seq < next {
-			if !replayed[i] {
-				out.Outcome = "late_replay_after_gap_fill"
-				return
-			}
-			out.Duplicates++
-			continue
+		if f.kind == "3" {
+			interrupted = true
 		}
-		replayed[i] = true
+		accepted[f.seq] = replayMark{f.digest, strings.Clone(f.orig)}
 		out.Replayed++
-		if f.kind == "8" {
+		if originals != nil && f.kind == "8" {
 			out.Reports++
 		}
 		next++
@@ -224,11 +274,20 @@ func reviewRange(request, archive, reply io.Reader, expectedPeer string) (out re
 	switch {
 	case !out.Transport:
 		out.Outcome = "incomplete_sequence"
+	case originals == nil:
+		out.Outcome = "original_archive_required"
 	case out.SkippedApp != 0:
 		out.Outcome = "application_data_skipped"
 	default:
 		out.Application = true
 		out.Outcome = "ok"
+		if live != nil {
+			if interrupted {
+				out.Outcome = "session_interrupted_in_gap"
+			} else {
+				live.accepted = accepted
+			}
+		}
 	}
 	return
 }

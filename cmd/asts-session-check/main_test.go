@@ -20,7 +20,7 @@ func TestSession(t *testing.T) {
 		client, server := net.Pipe()
 		ch := make(chan result, 1)
 		cred := credentials{Sender: "FAKE", Password: "fixture"}
-		go func() { defer client.Close(); r := result{}; r.Reason = session(client, cred, &r); ch <- r }()
+		go func() { defer client.Close(); r := result{}; r.Reason = session(client, cred, &r, nil); ch <- r }()
 		server.SetDeadline(time.Now().Add(2 * time.Second))
 		reader := bufio.NewReader(server)
 		recv := func(typ string, seq int64) *fix.Message {
@@ -83,7 +83,7 @@ func TestStoredSessionAcrossConnections(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		res := probe(args[0], credentials{Sender: "FAKE", Password: "fixture"}, false, 0, 0, func() (net.Conn, error) { return net.DialTimeout("tcp4", args[1], 2*time.Second) })
+		res := probe(args[0], credentials{Sender: "FAKE", Password: "fixture"}, false, 0, 0, nil, func() (net.Conn, error) { return net.DialTimeout("tcp4", args[1], 2*time.Second) })
 		if start != 7 && (res.Reason != "ok" || res.Sent != start+2 || res.Received != start+2) {
 			t.Fatal(res)
 		}
@@ -101,20 +101,20 @@ func TestStoredSessionAcrossConnections(t *testing.T) {
 		t.Fatal("получено неожиданное подключение")
 		return nil, nil
 	}
-	if r := probe(dir, c, true, 1, 1, noDial); r.Reason != "initialized" {
+	if r := probe(dir, c, true, 1, 1, nil, noDial); r.Reason != "initialized" {
 		t.Fatal(r)
 	}
-	if r := probe(dir, c, true, 1, 1, noDial); r.Reason == "initialized" {
+	if r := probe(dir, c, true, 1, 1, nil, noDial); r.Reason == "initialized" {
 		t.Fatal("повторная инициализация")
 	}
-	if r := probe(dir, credentials{Sender: "OTHER"}, false, 0, 0, noDial); r.TCP {
+	if r := probe(dir, credentials{Sender: "OTHER"}, false, 0, 0, nil, noDial); r.TCP {
 		t.Fatal(r)
 	}
 	lock, err := openCursor(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r := probe(dir, c, false, 0, 0, noDial); r.Reason != "state_directory_busy" {
+	if r := probe(dir, c, false, 0, 0, nil, noDial); r.Reason != "state_directory_busy" {
 		t.Fatal(r)
 	}
 	lock.Close()
@@ -175,7 +175,7 @@ func TestStoredSessionAcrossConnections(t *testing.T) {
 		}
 		cancel()
 	}
-	if r := probe(dir, c, false, 0, 0, noDial); r.Reason != "sequence_reconciliation_required" {
+	if r := probe(dir, c, false, 0, 0, nil, noDial); r.Reason != "sequence_reconciliation_required" {
 		t.Fatal(r)
 	}
 	path := filepath.Join(dir, "cursor.json")
@@ -190,7 +190,7 @@ func TestStoredSessionAcrossConnections(t *testing.T) {
 	if err := os.WriteFile(path, changed, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if r := probe(dir, c, false, 0, 0, noDial); r.Reason != "state_missing_or_invalid" {
+	if r := probe(dir, c, false, 0, 0, nil, noDial); r.Reason != "state_missing_or_invalid" {
 		t.Fatal(r)
 	}
 }
@@ -200,7 +200,7 @@ func TestLogonParametersAndStoredDate(t *testing.T) {
 		client, server := net.Pipe()
 		done := make(chan string, 1)
 		c := credentials{Sender: "TEST", Password: "abc"}
-		go func() { defer client.Close(); done <- session(client, c, &result{}) }()
+		go func() { defer client.Close(); done <- session(client, c, &result{}, nil) }()
 		server.SetDeadline(time.Now().Add(2 * time.Second))
 		_, err := readFrame(bufio.NewReader(server))
 		if err != nil {

@@ -28,14 +28,15 @@ type credentials struct {
 	Password string `json:"password"`
 }
 type result struct {
-	TCP       bool   `json:"tcp_connected"`
-	Received  int64  `json:"last_received_seq"`
-	Sent      int64  `json:"last_sent_seq"`
-	Logon     bool   `json:"logon_confirmed"`
-	Heartbeat bool   `json:"heartbeat_confirmed"`
-	Logout    bool   `json:"logout_confirmed"`
-	Reason    string `json:"outcome"`
-	Status    *int64 `json:"session_status,omitempty"`
+	Recovery  *reviewResult `json:"resend,omitempty"`
+	TCP       bool          `json:"tcp_connected"`
+	Received  int64         `json:"last_received_seq"`
+	Sent      int64         `json:"last_sent_seq"`
+	Logon     bool          `json:"logon_confirmed"`
+	Heartbeat bool          `json:"heartbeat_confirmed"`
+	Logout    bool          `json:"logout_confirmed"`
+	Reason    string        `json:"outcome"`
+	Status    *int64        `json:"session_status,omitempty"`
 }
 
 func valid(s string) bool {
@@ -119,6 +120,10 @@ func readFrame(r *bufio.Reader) (*fix.Message, error) {
 	if e != nil {
 		return nil, e
 	}
+	return parseAdminFrame(raw)
+}
+
+func parseAdminFrame(raw []byte) (*fix.Message, error) {
 	// Административные сообщения пробы не содержат повторяющихся групп.
 	// Не выбираем одно значение из нескольких противоречивых статусов или номеров.
 	seen := make(map[int]bool)
@@ -151,15 +156,17 @@ func reason(e error) string {
 		return "transport_error"
 	}
 }
-func session(conn net.Conn, c credentials, res *result) string {
+func session(conn net.Conn, c credentials, res *result, originals io.Reader) string {
 	conn.SetDeadline(time.Now().Add(35 * time.Second))
 	reader := bufio.NewReader(conn)
+	var sentTime string
 	send := func(m *fix.Message) error {
 		if res.Sent >= math.MaxInt32 {
 			return errors.New("sequence exhausted")
 		}
 		seq := res.Sent + 1
-		raw := fix.Encode(c.Sender, peer, seq, time.Now().UTC().Format(astsTimeLayout), m)
+		sentTime = time.Now().UTC().Format(astsTimeLayout)
+		raw := fix.Encode(c.Sender, peer, seq, sentTime, m)
 		n, e := conn.Write(raw)
 		if e == nil && n != len(raw) {
 			return io.ErrShortWrite
@@ -172,9 +179,32 @@ func session(conn net.Conn, c credentials, res *result) string {
 	if e := send(fix.NewMessage("A").SetInt(98, 0).SetInt(108, 10).SetStr(554, c.Password)); e != nil {
 		return reason(e)
 	}
+	var gap liveRange
+	var prevTime string
 	id := fmt.Sprintf("check-%d", time.Now().UnixNano())
 	for {
-		m, e := readFrame(reader)
+		raw, e := readWire(reader)
+		if e != nil {
+			return reason(e)
+		}
+		if gap.accepted != nil {
+			f, err := parseReviewFrame(raw)
+			if err != nil {
+				return reason(err)
+			}
+			if f.seq >= gap.begin && f.seq <= gap.end {
+				mark, exists := gap.accepted[f.seq]
+				if !exists || f.sent < gap.requested || !mark.matches(f) {
+					res.Recovery.Application = false
+					res.Recovery.Outcome = "conflicting_replay"
+					return res.Recovery.Outcome
+				}
+				res.Recovery.Duplicates++
+				continue
+			}
+			gap.accepted = nil
+		}
+		m, e := parseAdminFrame(raw)
 		if e != nil {
 			return reason(e)
 		}
@@ -184,9 +214,31 @@ func session(conn net.Conn, c credentials, res *result) string {
 			return "unexpected_peer"
 		}
 		n, ok := m.GetInt(34)
-		if !ok || res.Received >= math.MaxInt32 || n != res.Received+1 {
+		if !ok || !validSeq(n) || n <= res.Received {
 			return "unexpected_sequence"
 		}
+		stamp, _ := m.GetStr(52)
+		if n > res.Received+1 {
+			begin, end := res.Received+1, n-1
+			if !res.Logon || res.Recovery != nil || end-begin >= maxResendCount {
+				return "unexpected_sequence"
+			}
+			if !reviewTime(prevTime) || !reviewTime(stamp) || stamp < prevTime {
+				return "invalid_gap_time"
+			}
+			// Кадр m остаётся здесь до подтверждения пропущенной истории.
+			if err := send(fix.NewMessage("2").SetInt(7, begin).SetInt(16, end)); err != nil {
+				return reason(err)
+			}
+			request := reviewFrame{from: c.Sender, to: peer, sent: sentTime, begin: begin, end: end}
+			gap = liveRange{before: prevTime, after: stamp, requested: sentTime, begin: begin, end: end}
+			recovery := reviewReply(request, originals, reader, &gap)
+			res.Recovery = &recovery
+			if recovery.Outcome != "ok" {
+				return recovery.Outcome
+			}
+		}
+		prevTime = stamp
 		res.Received = n
 		if reset, ok := m.GetStr(141); ok && reset != "N" {
 			return "unexpected_reset"
@@ -261,7 +313,7 @@ func session(conn net.Conn, c credentials, res *result) string {
 		}
 	}
 }
-func probe(dir string, c credentials, init bool, nextIn, nextOut int64, dial func() (net.Conn, error)) result {
+func probe(dir string, c credentials, init bool, nextIn, nextOut int64, originals io.Reader, dial func() (net.Conn, error)) result {
 	var res result
 	store, err := openCursor(dir)
 	if err != nil {
@@ -296,7 +348,7 @@ func probe(dir string, c credentials, init bool, nextIn, nextOut int64, dial fun
 		res.Reason = err.Error()
 		return res
 	}
-	res.Reason = session(conn, c, &res)
+	res.Reason = session(conn, c, &res, originals)
 	if res.Reason == "ok" {
 		cursor.NextIn, cursor.NextOut = res.Received+1, res.Sent+1
 		cursor.Pending = false
@@ -313,18 +365,35 @@ func main() {
 	}
 	creds := flag.String("credentials", "", "приватный файл учётных данных тестового фондового MFIX")
 	dir := flag.String("state-dir", "", "существующий приватный каталог одной сессии Т1")
+	archivePath := flag.String("resend-originals", "", "независимая запись оригиналов одного ожидаемого пропущенного диапазона этой сессии")
 	init := flag.Bool("init", false, "создать курсоры по согласованным с биржей номерам без подключения")
 	nextIn := flag.Int64("next-in", 0, "первый ожидаемый входящий номер при инициализации")
 	nextOut := flag.Int64("next-out", 0, "следующий исходящий номер при инициализации")
 	flag.Parse()
-	if flag.NArg() != 0 || *creds == "" || *dir == "" || (!*init && (*nextIn != 0 || *nextOut != 0)) {
+	if flag.NArg() != 0 || (*init && *archivePath != "") || *creds == "" || *dir == "" || (!*init && (*nextIn != 0 || *nextOut != 0)) {
 		flag.Usage()
 		os.Exit(2)
 	}
 	c, ok := load(*creds)
 	res := result{Reason: "local_credential_format_or_permissions"}
+	var originals io.Reader
+	if ok && *archivePath != "" {
+		f, err := os.OpenFile(*archivePath, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+		if err != nil {
+			ok = false
+			res.Reason = "original_archive_unavailable"
+		} else {
+			defer f.Close()
+			if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
+				ok = false
+				res.Reason = "original_archive_unavailable"
+			} else {
+				originals = f
+			}
+		}
+	}
 	if ok {
-		res = probe(*dir, c, *init, *nextIn, *nextOut, func() (net.Conn, error) { return net.DialTimeout("tcp4", endpoint, 8*time.Second) })
+		res = probe(*dir, c, *init, *nextIn, *nextOut, originals, func() (net.Conn, error) { return net.DialTimeout("tcp4", endpoint, 8*time.Second) })
 	}
 	if err := json.NewEncoder(os.Stdout).Encode(res); err != nil || (res.Reason != "ok" && res.Reason != "initialized") {
 		os.Exit(1)
