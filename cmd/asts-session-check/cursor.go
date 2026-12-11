@@ -12,8 +12,6 @@ import (
 	"time"
 )
 
-const scope = "asts-eq-t1/MFIXTradeID"
-
 type cursorState struct {
 	Date    string `json:"msk_date"`
 	Scope   string `json:"scope"`
@@ -52,7 +50,7 @@ func openCursor(path string) (cursorDir, error) {
 // Переход биржевого дня требует отдельно подтверждённых номеров.
 func moscowDate() string    { return time.Now().In(time.FixedZone("MSK", 3*60*60)).Format(time.DateOnly) }
 func validSeq(n int64) bool { return n > 0 && n <= math.MaxInt32 }
-func (d cursorDir) initialize(sender string, in, out int64) error {
+func (d cursorDir) initialize(scope, sender string, in, out int64) error {
 	if !validSeq(in) || !validSeq(out) {
 		return errors.New("invalid_initial_sequence")
 	}
@@ -63,7 +61,7 @@ func (d cursorDir) initialize(sender string, in, out int64) error {
 	return d.save(cursorState{Date: moscowDate(), Scope: scope, Sender: sender, NextIn: in, NextOut: out})
 }
 
-func (d cursorDir) read(sender string) (cursorState, error) {
+func (d cursorDir) read(scope, sender string) (cursorState, error) {
 	var s cursorState
 	invalid := errors.New("state_missing_or_invalid")
 	f, err := os.OpenFile(filepath.Join(d.Name(), "cursor.json"), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)

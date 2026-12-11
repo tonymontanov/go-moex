@@ -1,4 +1,4 @@
-// Административная проверка фондового MFIX Т1: Logon, TestRequest, Heartbeat и Logout.
+// Административная проверка фондового и валютного MFIX на тестовых маршрутах: Logon, TestRequest, Heartbeat и Logout.
 package main
 
 import (
@@ -20,14 +20,22 @@ import (
 )
 
 const astsTimeLayout = "20060102-15:04:05.000000000"
-const peer = "MFIXTradeID"
-const endpoint = "91.208.232.200:9120"
+
+type marketProfile struct {
+	name, peer, endpoint, scope string
+}
+
+// Транзакционные шлюзы ASTS Developers / Internet. Фондовый scope уже записан
+// существующими версиями клиента и сохраняется при обновлении.
+var equity = marketProfile{name: "equity", peer: "MFIXTradeID", endpoint: "91.208.232.200:9120", scope: "asts-eq-t1/MFIXTradeID"}
+var currency = marketProfile{name: "currency", peer: "MFIXTradeIDCurr", endpoint: "91.208.232.200:9212", scope: "asts-fx-developers/MFIXTradeIDCurr"}
 
 type credentials struct {
 	Sender   string `json:"sender_comp_id"`
 	Password string `json:"password"`
 }
 type result struct {
+	Market    string        `json:"market"`
 	Recovery  *reviewResult `json:"resend,omitempty"`
 	TCP       bool          `json:"tcp_connected"`
 	Received  int64         `json:"last_received_seq"`
@@ -156,7 +164,7 @@ func reason(e error) string {
 		return "transport_error"
 	}
 }
-func session(conn net.Conn, c credentials, res *result, originals io.Reader) string {
+func (p marketProfile) session(conn net.Conn, c credentials, res *result, originals io.Reader) string {
 	conn.SetDeadline(time.Now().Add(35 * time.Second))
 	reader := bufio.NewReader(conn)
 	var sentTime string
@@ -166,7 +174,7 @@ func session(conn net.Conn, c credentials, res *result, originals io.Reader) str
 		}
 		seq := res.Sent + 1
 		sentTime = time.Now().UTC().Format(astsTimeLayout)
-		raw := fix.Encode(c.Sender, peer, seq, sentTime, m)
+		raw := fix.Encode(c.Sender, p.peer, seq, sentTime, m)
 		n, e := conn.Write(raw)
 		if e == nil && n != len(raw) {
 			return io.ErrShortWrite
@@ -210,7 +218,7 @@ func session(conn net.Conn, c credentials, res *result, originals io.Reader) str
 		}
 		from, _ := m.GetStr(49)
 		to, _ := m.GetStr(56)
-		if from != peer || to != c.Sender {
+		if from != p.peer || to != c.Sender {
 			return "unexpected_peer"
 		}
 		n, ok := m.GetInt(34)
@@ -230,7 +238,7 @@ func session(conn net.Conn, c credentials, res *result, originals io.Reader) str
 			if err := send(fix.NewMessage("2").SetInt(7, begin).SetInt(16, end)); err != nil {
 				return reason(err)
 			}
-			request := reviewFrame{from: c.Sender, to: peer, sent: sentTime, begin: begin, end: end}
+			request := reviewFrame{from: c.Sender, to: p.peer, sent: sentTime, begin: begin, end: end}
 			gap = liveRange{before: prevTime, after: stamp, requested: sentTime, begin: begin, end: end}
 			recovery := reviewReply(request, originals, reader, &gap)
 			res.Recovery = &recovery
@@ -313,8 +321,8 @@ func session(conn net.Conn, c credentials, res *result, originals io.Reader) str
 		}
 	}
 }
-func probe(dir string, c credentials, init bool, nextIn, nextOut int64, originals io.Reader, dial func() (net.Conn, error)) result {
-	var res result
+func (p marketProfile) probe(dir string, c credentials, init bool, nextIn, nextOut int64, originals io.Reader, dial func(string) (net.Conn, error)) result {
+	res := result{Market: p.name}
 	store, err := openCursor(dir)
 	if err != nil {
 		res.Reason = err.Error()
@@ -322,19 +330,19 @@ func probe(dir string, c credentials, init bool, nextIn, nextOut int64, original
 	}
 	defer store.Close()
 	if init {
-		if err := store.initialize(c.Sender, nextIn, nextOut); err != nil {
+		if err := store.initialize(p.scope, c.Sender, nextIn, nextOut); err != nil {
 			res.Reason = err.Error()
 			return res
 		}
 		res.Reason = "initialized"
 		return res
 	}
-	cursor, err := store.read(c.Sender)
+	cursor, err := store.read(p.scope, c.Sender)
 	if err != nil {
 		res.Reason = err.Error()
 		return res
 	}
-	conn, err := dial()
+	conn, err := dial(p.endpoint)
 	if err != nil {
 		res.Reason = reason(err)
 		return res
@@ -348,7 +356,7 @@ func probe(dir string, c credentials, init bool, nextIn, nextOut int64, original
 		res.Reason = err.Error()
 		return res
 	}
-	res.Reason = session(conn, c, &res, originals)
+	res.Reason = p.session(conn, c, &res, originals)
 	if res.Reason == "ok" {
 		cursor.NextIn, cursor.NextOut = res.Received+1, res.Sent+1
 		cursor.Pending = false
@@ -363,8 +371,9 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "review-resend" {
 		os.Exit(reviewCommand(os.Args[2:], os.Stdout))
 	}
-	creds := flag.String("credentials", "", "приватный файл учётных данных тестового фондового MFIX")
-	dir := flag.String("state-dir", "", "существующий приватный каталог одной сессии Т1")
+	market := flag.String("market", equity.name, "рынок тестового MFIX Developers: equity или currency")
+	creds := flag.String("credentials", "", "приватный файл учётных данных выбранного тестового MFIX")
+	dir := flag.String("state-dir", "", "существующий приватный каталог сессии выбранного рынка")
 	archivePath := flag.String("resend-originals", "", "независимая запись оригиналов одного ожидаемого пропущенного диапазона этой сессии")
 	init := flag.Bool("init", false, "создать курсоры по согласованным с биржей номерам без подключения")
 	nextIn := flag.Int64("next-in", 0, "первый ожидаемый входящий номер при инициализации")
@@ -374,8 +383,17 @@ func main() {
 		flag.Usage()
 		os.Exit(2)
 	}
+	profile := equity
+	switch *market {
+	case equity.name:
+	case currency.name:
+		profile = currency
+	default:
+		fmt.Fprintln(os.Stderr, "неизвестный рынок MFIX, допустимы equity и currency")
+		os.Exit(2)
+	}
 	c, ok := load(*creds)
-	res := result{Reason: "local_credential_format_or_permissions"}
+	res := result{Market: profile.name, Reason: "local_credential_format_or_permissions"}
 	var originals io.Reader
 	if ok && *archivePath != "" {
 		f, err := os.OpenFile(*archivePath, os.O_RDONLY|syscall.O_NONBLOCK, 0)
@@ -393,7 +411,7 @@ func main() {
 		}
 	}
 	if ok {
-		res = probe(*dir, c, *init, *nextIn, *nextOut, originals, func() (net.Conn, error) { return net.DialTimeout("tcp4", endpoint, 8*time.Second) })
+		res = profile.probe(*dir, c, *init, *nextIn, *nextOut, originals, func(endpoint string) (net.Conn, error) { return net.DialTimeout("tcp4", endpoint, 8*time.Second) })
 	}
 	if err := json.NewEncoder(os.Stdout).Encode(res); err != nil || (res.Reason != "ok" && res.Reason != "initialized") {
 		os.Exit(1)

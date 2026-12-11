@@ -13,6 +13,12 @@ import (
 )
 
 func TestSessionResend(t *testing.T) {
+	for _, profile := range []marketProfile{equity, currency} {
+		t.Run(profile.name, func(t *testing.T) { testSessionResend(t, profile) })
+	}
+}
+
+func testSessionResend(t *testing.T, profile marketProfile) {
 	for _, tc := range []struct {
 		name, outcome                string
 		gapEnd                       int64
@@ -34,8 +40,11 @@ func TestSessionResend(t *testing.T) {
 				t.Fatal(err)
 			}
 			c := credentials{Sender: "TEST", Password: "fixture"}
-			noDial := func() (net.Conn, error) { t.Fatal("неожиданное соединение"); return nil, nil }
-			if res := probe(dir, c, true, 5, 1, nil, noDial); res.Reason != "initialized" {
+			noDial := func(string) (net.Conn, error) {
+				t.Fatal("неожиданное соединение")
+				return nil, nil
+			}
+			if res := profile.probe(dir, c, true, 5, 1, nil, noDial); res.Reason != "initialized" {
 				t.Fatal(res)
 			}
 			listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -50,7 +59,7 @@ func TestSessionResend(t *testing.T) {
 				origTime = time.Now().UTC().AddDate(0, 0, -1).Format(astsTimeLayout)
 			}
 			frame := func(seq int64, stamp string, m *fix.Message) []byte {
-				return fix.Encode(peer, c.Sender, seq, stamp, m)
+				return fix.Encode(profile.peer, c.Sender, seq, stamp, m)
 			}
 			report := func(id string, replay bool) *fix.Message {
 				kind := "8"
@@ -74,7 +83,7 @@ func TestSessionResend(t *testing.T) {
 			}
 			done := make(chan result, 1)
 			go func() {
-				done <- probe(dir, c, false, 0, 0, originals, func() (net.Conn, error) {
+				done <- profile.probe(dir, c, false, 0, 0, originals, func(string) (net.Conn, error) {
 					return net.DialTimeout("tcp4", listener.Addr().String(), time.Second)
 				})
 			}()
@@ -90,6 +99,11 @@ func TestSessionResend(t *testing.T) {
 				m, err := readFrame(reader)
 				if err != nil {
 					t.Fatal(err)
+				}
+				from, _ := m.GetStr(49)
+				to, _ := m.GetStr(56)
+				if from != c.Sender || to != profile.peer {
+					t.Fatalf("кадр %s адресован %s → %s", kind, from, to)
 				}
 				if n, _ := m.GetInt(34); n != seq || m.MsgType() != kind {
 					t.Fatalf("ожидался %s №%d, получен %s №%d", kind, seq, m.MsgType(), n)
@@ -144,7 +158,7 @@ func TestSessionResend(t *testing.T) {
 				if res.Received != 5 || res.Heartbeat || res.Logout || res.Sent != 3 {
 					t.Fatal(res)
 				}
-				if retry := probe(dir, c, false, 0, 0, nil, noDial); retry.Reason != "sequence_reconciliation_required" {
+				if retry := profile.probe(dir, c, false, 0, 0, nil, noDial); retry.Reason != "sequence_reconciliation_required" {
 					t.Fatal(retry)
 				}
 				return
@@ -157,7 +171,7 @@ func TestSessionResend(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer store.Close()
-			cursor, err := store.read(c.Sender)
+			cursor, err := store.read(profile.scope, c.Sender)
 			if err != nil || cursor.NextIn != 11 || cursor.NextOut != 5 {
 				t.Fatal(cursor, err)
 			}

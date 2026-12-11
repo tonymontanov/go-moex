@@ -20,7 +20,7 @@ func TestSession(t *testing.T) {
 		client, server := net.Pipe()
 		ch := make(chan result, 1)
 		cred := credentials{Sender: "FAKE", Password: "fixture"}
-		go func() { defer client.Close(); r := result{}; r.Reason = session(client, cred, &r, nil); ch <- r }()
+		go func() { defer client.Close(); r := result{}; r.Reason = equity.session(client, cred, &r, nil); ch <- r }()
 		server.SetDeadline(time.Now().Add(2 * time.Second))
 		reader := bufio.NewReader(server)
 		recv := func(typ string, seq int64) *fix.Message {
@@ -39,7 +39,7 @@ func TestSession(t *testing.T) {
 			return m
 		}
 		reply := func(m *fix.Message, seq int64) {
-			if _, e := server.Write(fix.Encode(peer, cred.Sender, seq, "20261121-22:00:00.000", m)); e != nil {
+			if _, e := server.Write(fix.Encode(equity.peer, cred.Sender, seq, "20261121-22:00:00.000", m)); e != nil {
 				t.Fatal(e)
 			}
 		}
@@ -83,7 +83,7 @@ func TestStoredSessionAcrossConnections(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		res := probe(args[0], credentials{Sender: "FAKE", Password: "fixture"}, false, 0, 0, nil, func() (net.Conn, error) { return net.DialTimeout("tcp4", args[1], 2*time.Second) })
+		res := equity.probe(args[0], credentials{Sender: "FAKE", Password: "fixture"}, false, 0, 0, nil, func(string) (net.Conn, error) { return net.DialTimeout("tcp4", args[1], 2*time.Second) })
 		if start != 7 && (res.Reason != "ok" || res.Sent != start+2 || res.Received != start+2) {
 			t.Fatal(res)
 		}
@@ -97,24 +97,24 @@ func TestStoredSessionAcrossConnections(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := credentials{Sender: "FAKE", Password: "fixture"}
-	noDial := func() (net.Conn, error) {
+	noDial := func(string) (net.Conn, error) {
 		t.Fatal("получено неожиданное подключение")
 		return nil, nil
 	}
-	if r := probe(dir, c, true, 1, 1, nil, noDial); r.Reason != "initialized" {
+	if r := equity.probe(dir, c, true, 1, 1, nil, noDial); r.Reason != "initialized" {
 		t.Fatal(r)
 	}
-	if r := probe(dir, c, true, 1, 1, nil, noDial); r.Reason == "initialized" {
+	if r := equity.probe(dir, c, true, 1, 1, nil, noDial); r.Reason == "initialized" {
 		t.Fatal("повторная инициализация")
 	}
-	if r := probe(dir, credentials{Sender: "OTHER"}, false, 0, 0, nil, noDial); r.TCP {
+	if r := equity.probe(dir, credentials{Sender: "OTHER"}, false, 0, 0, nil, noDial); r.TCP {
 		t.Fatal(r)
 	}
 	lock, err := openCursor(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r := probe(dir, c, false, 0, 0, nil, noDial); r.Reason != "state_directory_busy" {
+	if r := equity.probe(dir, c, false, 0, 0, nil, noDial); r.Reason != "state_directory_busy" {
 		t.Fatal(r)
 	}
 	lock.Close()
@@ -165,7 +165,7 @@ func TestStoredSessionAcrossConnections(t *testing.T) {
 				id, _ := m.GetStr(112)
 				reply = fix.NewMessage("0").SetStr(112, id)
 			}
-			if _, err := server.Write(fix.Encode(peer, c.Sender, seq, "20261121-22:00:00.000", reply)); err != nil {
+			if _, err := server.Write(fix.Encode(equity.peer, c.Sender, seq, "20261121-22:00:00.000", reply)); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -175,7 +175,7 @@ func TestStoredSessionAcrossConnections(t *testing.T) {
 		}
 		cancel()
 	}
-	if r := probe(dir, c, false, 0, 0, nil, noDial); r.Reason != "sequence_reconciliation_required" {
+	if r := equity.probe(dir, c, false, 0, 0, nil, noDial); r.Reason != "sequence_reconciliation_required" {
 		t.Fatal(r)
 	}
 	path := filepath.Join(dir, "cursor.json")
@@ -190,7 +190,7 @@ func TestStoredSessionAcrossConnections(t *testing.T) {
 	if err := os.WriteFile(path, changed, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if r := probe(dir, c, false, 0, 0, nil, noDial); r.Reason != "state_missing_or_invalid" {
+	if r := equity.probe(dir, c, false, 0, 0, nil, noDial); r.Reason != "state_missing_or_invalid" {
 		t.Fatal(r)
 	}
 }
@@ -200,13 +200,13 @@ func TestLogonParametersAndStoredDate(t *testing.T) {
 		client, server := net.Pipe()
 		done := make(chan string, 1)
 		c := credentials{Sender: "TEST", Password: "abc"}
-		go func() { defer client.Close(); done <- session(client, c, &result{}, nil) }()
+		go func() { defer client.Close(); done <- equity.session(client, c, &result{}, nil) }()
 		server.SetDeadline(time.Now().Add(2 * time.Second))
 		_, err := readFrame(bufio.NewReader(server))
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = server.Write(fix.Encode(peer, c.Sender, 1, "20261121-22:00:00.000", reply))
+		_, err = server.Write(fix.Encode(equity.peer, c.Sender, 1, "20261121-22:00:00.000", reply))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -225,10 +225,10 @@ func TestLogonParametersAndStoredDate(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer d.Close()
-	if err := d.save(cursorState{Date: "2000-01-01", Scope: scope, Sender: "TEST", NextIn: 4, NextOut: 4}); err != nil {
+	if err := d.save(cursorState{Date: "2000-01-01", Scope: equity.scope, Sender: "TEST", NextIn: 4, NextOut: 4}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.read("TEST"); err == nil || err.Error() != "session_date_requires_reconciliation" {
+	if _, err := d.read(equity.scope, "TEST"); err == nil || err.Error() != "session_date_requires_reconciliation" {
 		t.Fatal(err)
 	}
 }
@@ -242,7 +242,7 @@ func TestCredentialPasswordLength(t *testing.T) {
 
 func TestConflictingLogoutStatus(t *testing.T) {
 	msg := fix.NewMessage("5").SetInt(1409, 4).SetInt(1409, 8)
-	raw := fix.Encode(peer, "TEST", 3, "20261121-22:00:00.000", msg)
+	raw := fix.Encode(equity.peer, "TEST", 3, "20261121-22:00:00.000", msg)
 	if _, err := readFrame(bufio.NewReader(bytes.NewReader(raw))); err != badFrame {
 		t.Fatal("два статуса в подтверждении выхода", err)
 	}
