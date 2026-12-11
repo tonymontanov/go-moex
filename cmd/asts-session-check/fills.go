@@ -19,6 +19,7 @@ import (
 // исполнений задаёт CumQty, независимо от номеров двух FIX-сессий.
 type orderScope struct {
 	account, firm, client, clientRef, board, symbol, side, total string
+	limit                                                        string
 }
 
 type orderFill struct {
@@ -29,13 +30,15 @@ type orderFill struct {
 }
 
 type fillStream struct {
-	reader          *bufio.Reader
-	peer, recipient string
-	previous        reviewFrame
-	dropCopy        bool
-	tradeNumbers    map[string]bool
-	duplicates      int
-	last            orderFill
+	reader             *bufio.Reader
+	peer, recipient    string
+	bounded            bool
+	startTime, endTime time.Time
+	previous           reviewFrame
+	dropCopy           bool
+	tradeNumbers       map[string]bool
+	duplicates         int
+	last               orderFill
 }
 
 var moscowZone = time.FixedZone("MSK", 3*3600)
@@ -87,7 +90,7 @@ func selectedFillFields(raw []byte) (map[string]string, error) {
 			}
 		case "448", "447", "452":
 			return nil, errors.New("invalid_parties")
-		case "1", "11", "14", "15", "17", "31", "32", "37", "38", "39", "54", "55", "60", "64", "75", "150", "151", "167", "336", "423", "6029", "9173", "9412", "9580":
+		case "1", "11", "14", "15", "17", "31", "32", "37", "38", "39", "40", "44", "54", "55", "60", "64", "75", "150", "151", "167", "336", "423", "6029", "9173", "9412", "9580":
 			if _, exists := fields[tag]; exists {
 				return nil, errors.New("ambiguous_fill_field")
 			}
@@ -97,32 +100,38 @@ func selectedFillFields(raw []byte) (map[string]string, error) {
 	return fields, nil
 }
 
-func (s *fillStream) next(order, date string) (orderFill, error) {
+func (s *fillStream) report() (map[string]string, error) {
 	for {
 		raw, err := readWire(s.reader)
 		if err == io.EOF {
-			return orderFill{}, io.EOF
+			return nil, io.EOF
 		}
 		if err != nil {
-			return orderFill{}, errors.New("invalid_or_truncated_input")
+			return nil, errors.New("invalid_or_truncated_input")
 		}
 		f, err := parseReviewFrame(raw)
 		if err != nil {
-			return orderFill{}, err
+			return nil, err
 		}
 		if f.from != s.peer || (s.recipient != "" && f.to != s.recipient) {
-			return orderFill{}, errors.New("unexpected_peer")
+			return nil, errors.New("unexpected_peer")
 		}
 		s.recipient = f.to
+		if s.bounded {
+			stamp, _ := time.Parse(astsTimeLayout, f.sent)
+			if !stamp.After(s.startTime) || stamp.After(s.endTime) {
+				return nil, errors.New("event_outside_interval")
+			}
+		}
 		if f.poss == "Y" {
 			if f.seq != s.previous.seq || f.orig != s.previous.sent || f.digest != s.previous.digest {
-				return orderFill{}, errors.New("unverified_replay")
+				return nil, errors.New("unverified_replay")
 			}
 			s.duplicates++
 			continue
 		}
-		if s.previous.seq != 0 && f.seq != s.previous.seq+1 {
-			return orderFill{}, errors.New("sequence_gap")
+		if (s.bounded || s.previous.seq != 0) && f.seq != s.previous.seq+1 {
+			return nil, errors.New("sequence_gap")
 		}
 		s.previous = f
 		switch f.kind {
@@ -130,23 +139,30 @@ func (s *fillStream) next(order, date string) (orderFill, error) {
 			continue
 		case "8":
 		default:
-			return orderFill{}, errors.New("unsupported_frame")
+			return nil, errors.New("unsupported_frame")
 		}
 		v, err := selectedFillFields(raw)
 		if err != nil {
-			return orderFill{}, err
+			return nil, err
 		}
 		if !valid(v["37"]) {
-			return orderFill{}, errors.New("missing_order_id")
+			return nil, errors.New("missing_order_id")
+		}
+		return v, nil
+	}
+}
+
+func (s *fillStream) next(order, date string) (orderFill, error) {
+	for {
+		v, err := s.report()
+		if err != nil {
+			return orderFill{}, err
 		}
 		if v["37"] != order {
 			continue
 		}
 		if v["150"] == "0" && s.last.status == "" {
 			continue
-		}
-		if (v["150"] != "F" && v["150"] != "4") || v["9580"] != "" || (v["423"] != "" && v["423"] != "2") || (v["167"] != "" && v["167"] != "FXSPOT") {
-			return orderFill{}, errors.New("unsupported_order_event")
 		}
 		fill, err := s.checkFill(v, date)
 		if err != nil {
@@ -159,6 +175,9 @@ func (s *fillStream) next(order, date string) (orderFill, error) {
 
 func (s *fillStream) checkFill(v map[string]string, date string) (orderFill, error) {
 	var fill orderFill
+	if (v["150"] != "F" && v["150"] != "4" && v["150"] != "0") || v["9580"] != "" || (v["423"] != "" && v["423"] != "2") || (v["167"] != "" && v["167"] != "FXSPOT") {
+		return fill, errors.New("unsupported_order_event")
+	}
 	// Для сравнения нужен явный календарный день сделки. SendingTime может
 	// относиться к другой дате, особенно при повторной доставке.
 	if (v["150"] == "F" && v["75"] == "" && v["9173"] == "") || v["75"] != "" && v["75"] != date || v["9173"] != "" && v["9173"] != date {
@@ -189,12 +208,32 @@ func (s *fillStream) checkFill(v map[string]string, date string) (orderFill, err
 		return fill, errors.New("invalid_fill_amount")
 	}
 	scope := orderScope{account: v["1"], clientRef: v["11"], firm: v["party/1"], client: v["party/3"], board: v["336"], symbol: v["55"], side: v["54"], total: total.RatString()}
+	if s.bounded {
+		if v["150"] == "4" && v["44"] == "" && v["40"] != "1" {
+			scope.limit = s.last.limit
+		} else {
+			limit, ok := fillDecimal(v["44"])
+			if !ok || limit.Sign() == 0 || v["40"] != "2" {
+				return fill, errors.New("invalid_limit")
+			}
+			scope.limit = limit.RatString()
+		}
+		if !total.IsInt() || !cum.IsInt() || !leaves.IsInt() {
+			return fill, errors.New("fractional_lots")
+		}
+	}
 	fill = orderFill{orderScope: scope, cumulative: cum.RatString(), leaves: leaves.RatString(), status: v["39"], executed: stamp}
 	priorScope := s.last.orderScope
+	if v["150"] == "0" {
+		if s.last.status != "" || fill.status != "0" || cum.Sign() != 0 || leaves.Cmp(total) != 0 || v["32"] != "" && v["32"] != "0" {
+			return fill, errors.New("invalid_new_order")
+		}
+		return fill, nil
+	}
 	if v["150"] == "4" {
 		// В ответе на отмену ClOrdID может принадлежать запросу снятия.
 		priorScope.clientRef = scope.clientRef
-		if s.last.status != "1" || priorScope != scope || fill.status != "4" || fill.leaves != "0" || fill.cumulative != s.last.cumulative || stamp.Before(s.last.executed) {
+		if (s.last.status != "1" && s.last.status != "0") || priorScope != scope || fill.status != "4" || fill.leaves != "0" || fill.cumulative != s.last.cumulative || stamp.Before(s.last.executed) {
 			return fill, errors.New("inconsistent_partial_cancel")
 		}
 		if v["32"] != "" {
@@ -210,10 +249,16 @@ func (s *fillStream) checkFill(v map[string]string, date string) (orderFill, err
 	if !qOK || !pOK || qty.Sign() == 0 || price.Sign() == 0 {
 		return fill, errors.New("invalid_fill_amount")
 	}
+	if s.bounded {
+		limit, _ := new(big.Rat).SetString(scope.limit)
+		if scope.side == "1" && price.Cmp(limit) > 0 || scope.side == "2" && price.Cmp(limit) < 0 {
+			return fill, errors.New("price_outside_limit")
+		}
+	}
 	previous := new(big.Rat)
 	if s.last.status != "" {
 		previous.SetString(s.last.cumulative)
-		if s.last.status != "1" || priorScope != scope {
+		if (s.last.status != "1" && s.last.status != "0") || priorScope != scope {
 			return fill, errors.New("order_changed")
 		}
 	}
@@ -317,6 +362,17 @@ func compareFills(trade, copyStream *fillStream, order, date string) (out fillRe
 	}
 }
 
+func fillPeers(market string) (string, string) {
+	switch market {
+	case equity.name:
+		return equity.peer, "MFIXDropCopyID"
+	case currency.name:
+		return currency.peer, "MFIXDropCopyCurrID"
+	default:
+		return "", ""
+	}
+}
+
 func fillsCommand(args []string, w io.Writer) int {
 	flags := flag.NewFlagSet("review-order-fills", flag.ContinueOnError)
 	market := flags.String("market", "", "equity или currency, ASTS Developers")
@@ -330,13 +386,8 @@ func fillsCommand(args []string, w io.Writer) int {
 	if _, err := time.Parse("20060102", *date); err != nil {
 		return 2
 	}
-	var tradePeer, copyPeer string
-	switch *market {
-	case equity.name:
-		tradePeer, copyPeer = equity.peer, "MFIXDropCopyID"
-	case currency.name:
-		tradePeer, copyPeer = currency.peer, "MFIXDropCopyCurrID"
-	default:
+	tradePeer, copyPeer := fillPeers(*market)
+	if tradePeer == "" {
 		return 2
 	}
 	t, err := os.Open(*trade)

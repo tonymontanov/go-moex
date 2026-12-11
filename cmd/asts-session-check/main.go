@@ -368,6 +368,9 @@ func (p marketProfile) probe(dir string, c credentials, init bool, nextIn, nextO
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "review-position" {
+		os.Exit(positionCommand(os.Args[2:], os.Stdout))
+	}
 	if len(os.Args) > 1 && os.Args[1] == "review-order-fills" {
 		os.Exit(fillsCommand(os.Args[2:], os.Stdout))
 	}

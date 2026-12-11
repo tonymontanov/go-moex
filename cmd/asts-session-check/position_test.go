@@ -1,0 +1,173 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/tonymontanov/go-moex/internal/fix"
+)
+
+func TestPositionReview(t *testing.T) {
+	for _, market := range []string{"equity", "currency"} {
+		t.Run(market, func(t *testing.T) {
+			scope := positionScope{TradeRecipient: "TRADE", CopyRecipient: "COPY", Market: market, Firm: "FIRM", Client: "CLIENT", Account: "PRIVATE", Symbol: "SBER", Board: "TQBR", Unit: "SBER", Quote: "RUB", Lot: "10", Date: "20261210", Settlement: "20261211"}
+			if market == "currency" {
+				scope.Symbol = "CNYRUB_TOM"
+				scope.Board = "CETS"
+				scope.Unit = "CNY"
+			}
+			a := positionSnapshot{positionScope: scope, AsOf: time.Date(2026, 12, 10, 10, 59, 0, 0, time.UTC), TradeSeq: 4, CopySeq: 81, Units: "100", Cash: "2000", Orders: map[string]workingOrder{"55": {Limit: "11", Side: "1", Ref: "R55", Total: "4", Cum: "1"}}}
+			b := a
+			b.AsOf = a.AsOf.Add(2 * time.Minute)
+			b.TradeSeq = 7
+			b.CopySeq = 84
+			b.Units = "110"
+			b.Cash = "1897.5"
+			b.Orders = map[string]workingOrder{"55": {Limit: "11", Side: "1", Ref: "R55", Total: "4", Cum: "3"}}
+			tradePeer, dcPeer := fillPeers(market)
+			frame := func(dc bool, seq int64, order string, dup bool, edits map[int]string) []byte {
+				peer, target := tradePeer, "TRADE"
+				if dc {
+					peer, target = dcPeer, "COPY"
+				}
+				side, qty, total, cum, leaves, status, tradeID := "1", "2", "4", "3", "1", "1", "700"
+				if order == "56" {
+					side, qty, total, cum, leaves, status, tradeID = "2", "1", "1", "1", "0", "2", "701"
+				}
+				if dc {
+					tradeID = order
+				}
+				letter := "B"
+				if side == "2" {
+					letter = "S"
+				}
+				limit := "11"
+				if side == "2" {
+					limit = "10"
+				}
+				v := map[int]string{40: "2", 44: limit, 37: order, 11: "R" + order, 17: tradeID + "|" + letter + "|140000", 150: "F", 39: status, 1: scope.Account, 55: scope.Symbol, 336: scope.Board, 54: side, 31: "10.25", 32: qty, 38: total, 14: cum, 151: leaves, 60: "20261210-11:00:00", 75: scope.Date, 64: scope.Settlement, 6029: scope.Quote}
+				for tag, val := range edits {
+					v[tag] = val
+				}
+				m := fix.NewMessage("8")
+				stamp := sentTime
+				if dup {
+					m.SetStr(43, "Y").SetStr(122, sentTime)
+					stamp = replayTime
+				}
+				for _, tag := range []int{37, 40, 44, 11, 17, 150, 39, 1, 55, 336, 54, 31, 32, 38, 14, 151, 60, 75, 64, 6029} {
+					if v[tag] != "" {
+						m.SetStr(tag, v[tag])
+					}
+				}
+				m.SetInt(453, 2).SetStr(448, scope.Firm).SetStr(447, "D").SetInt(452, 1).SetStr(448, scope.Client).SetStr(447, "D").SetInt(452, 3)
+				return fix.Encode(peer, target, seq, stamp, m)
+			}
+			join := func(f ...[]byte) []byte { return bytes.Join(f, nil) }
+			trade := join(frame(false, 5, "55", false, nil), frame(false, 6, "56", false, nil), frame(false, 7, "99", false, map[int]string{1: "OTHER"}))
+			dc := join(frame(true, 82, "56", false, nil), frame(true, 82, "56", true, nil), frame(true, 83, "55", false, nil), frame(true, 84, "99", false, map[int]string{1: "OTHER"}))
+			check := func(t *testing.T, end positionSnapshot, tx, copyData []byte, want string) {
+				t.Helper()
+				dir := t.TempDir()
+				args := []string{}
+				x, _ := json.Marshal(a)
+				y, _ := json.Marshal(end)
+				for key, data := range map[string][]byte{"before": x, "after": y, "trade": tx, "drop-copy": copyData} {
+					path := filepath.Join(dir, key)
+					if err := os.WriteFile(path, data, 0600); err != nil {
+						t.Fatal(err)
+					}
+					args = append(args, "-"+key, path)
+				}
+				var out bytes.Buffer
+				exit := positionCommand(args, &out)
+				var res positionResult
+				if json.Unmarshal(out.Bytes(), &res) != nil || res.Outcome != want || (exit == 0) != (want == "matched_position") || bytes.Contains(out.Bytes(), []byte(scope.Account)) {
+					t.Fatal(want, out.String())
+				}
+				expectedOrders := 2
+				if _, ok := end.Orders["57"]; ok {
+					expectedOrders++
+				}
+				if exit == 0 && (res.Fills != 2 || res.Orders != expectedOrders || res.Open != len(end.Orders)) {
+					t.Fatal(res)
+				}
+			}
+			t.Run("two_orders_and_restart", func(t *testing.T) { check(t, b, trade, dc, "matched_position") })
+			for name, change := range map[string]func(*positionSnapshot){
+				"position_mismatch":               func(s *positionSnapshot) { s.Units = "109" },
+				"gross_cash_mismatch":             func(s *positionSnapshot) { s.Cash = "1897.51" },
+				"trade_open_order_mismatch":       func(s *positionSnapshot) { s.Orders = map[string]workingOrder{} },
+				"snapshot_scope_or_time_mismatch": func(s *positionSnapshot) { s.Lot = "1" },
+				"drop_copy_incomplete_interval":   func(s *positionSnapshot) { s.CopySeq++ },
+				"trade_event_outside_interval":    func(s *positionSnapshot) { s.AsOf = a.AsOf.Add(time.Second) },
+			} {
+				t.Run(name, func(t *testing.T) { end := b; change(&end); check(t, end, trade, dc, name) })
+			}
+			t.Run("incorrect_limit", func(t *testing.T) {
+				check(t, b, trade, frame(true, 82, "56", false, map[int]string{44: "12"}), "drop_copy_price_outside_limit")
+			})
+			t.Run("unknown_recipient", func(t *testing.T) {
+				end := b
+				end.CopyRecipient = "ANOTHER"
+				check(t, end, trade, dc, "snapshot_scope_or_time_mismatch")
+			})
+			t.Run("wrong_recipient_in_file", func(t *testing.T) {
+				check(t, b, trade, fix.Encode(dcPeer, "OTHER", 82, sentTime, fix.NewMessage("0")), "drop_copy_unexpected_peer")
+			})
+			t.Run("old_heartbeat", func(t *testing.T) {
+				check(t, b, trade, fix.Encode(dcPeer, "COPY", 82, "20261209-11:00:00.000000000", fix.NewMessage("0")), "drop_copy_event_outside_interval")
+			})
+			t.Run("absent_cursor", func(t *testing.T) {
+				raw, _ := json.Marshal(a)
+				var fields map[string]any
+				json.Unmarshal(raw, &fields)
+				delete(fields, "trade_seq")
+				raw, _ = json.Marshal(fields)
+				file := filepath.Join(t.TempDir(), "snapshot")
+				if err := os.WriteFile(file, raw, 0600); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := readPosition(file); err == nil {
+					t.Fatal("пропущенный курсор принят за ноль")
+				}
+			})
+			t.Run("gap", func(t *testing.T) { check(t, b, trade, frame(true, 83, "55", false, nil), "drop_copy_sequence_gap") })
+			t.Run("foreign_settlement", func(t *testing.T) {
+				check(t, b, trade, frame(true, 82, "55", false, map[int]string{64: "20261212"}), "drop_copy_settlement_mismatch")
+			})
+			t.Run("missing_closed_order", func(t *testing.T) {
+				end := b
+				end.CopySeq = 82
+				check(t, end, trade, frame(true, 82, "55", false, nil), "missing_drop_copy_event")
+			})
+			t.Run("unexplained_disappearance", func(t *testing.T) {
+				end := b
+				end.Orders = map[string]workingOrder{}
+				end.TradeSeq = 5
+				check(t, end, frame(false, 5, "99", false, map[int]string{1: "OTHER"}), dc, "trade_open_order_mismatch")
+			})
+			t.Run("cancel_after_partial", func(t *testing.T) {
+				end := b
+				end.Orders = map[string]workingOrder{}
+				end.TradeSeq++
+				end.CopySeq++
+				cancel := map[int]string{150: "4", 39: "4", 32: "", 31: "", 151: "0", 17: "CANCEL"}
+				check(t, end, join(trade, frame(false, 8, "55", false, cancel)), join(dc, frame(true, 85, "55", false, cancel)), "matched_position")
+			})
+			t.Run("new_order", func(t *testing.T) {
+				end := b
+				end.Orders = map[string]workingOrder{"55": b.Orders["55"], "57": {Limit: "11", Side: "1", Ref: "R57", Total: "4", Cum: "0"}}
+				end.TradeSeq++
+				end.CopySeq++
+				newOrder := map[int]string{150: "0", 39: "0", 14: "0", 32: "", 31: "", 151: strconv.Itoa(4), 17: "NEW"}
+				check(t, end, join(trade, frame(false, 8, "57", false, newOrder)), join(dc, frame(true, 85, "57", false, newOrder)), "matched_position")
+			})
+		})
+	}
+}
