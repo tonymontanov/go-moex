@@ -6,6 +6,19 @@ module addition, refactor) per project convention — see repository root
 "why is this weird" questions are answered here rather than re-litigated
 in code comments.
 
+## 11 декабря 2026 — сверка записанного ответа MFIX на ResendRequest
+
+`asts-session-check review-resend` читает три бинарных файла с разделителем SOH. Нужны один исходящий запрос с конечным диапазоном до 2000 номеров, независимая непрерывная запись исходных входящих кадров этого диапазона и входящий ответ с повторами или GapFill. При сборе сохраните принадлежность всех трёх файлов одному сеансу. CompID и номера могут повторяться в другие дни. Для сравнения времён нужны согласованные часы.
+
+```sh
+./asts-session-check review-resend -peer MFIXTradeID \
+  -request request.fix -originals originals.fix -reply reply.fix
+```
+
+Команда работает без сети и доступа к курсору. Для валютного developers-стенда укажите `-peer MFIXTradeIDCurr`. Сверяются направления сообщений, номера, BodyLength, CheckSum, время оригинала и байты упорядоченных полей за исключением длины, контрольной суммы и меняющихся полей повтора (43, 52, 122). Порядок и значения полей повторяющихся групп участвуют в сравнении. Поддержаны записи с наносекундным временем по спецификации ASTS 2026-3. [Тестовые среды MOEX, с. 2](https://ftp.moex.ru/pub/FAST/ASTS/docs/ASTS_TestEnvironments-7.pdf#page=2) · [Нумерация](https://docshub.moex.com/docs/protocols/equity-fx-money/fix/specification/session_scripts) · [Заголовок ASTS](https://docshub.moex.com/docs/protocols/equity-fx-money/fix/specification/field_groups)
+
+На модельных записях обеих площадок точный повтор отчёта с тем же номером посчитан один раз. Если GapFill закрывает номер оригинального отчёта, `transport_complete=true`, `application_complete=false`, код выхода 1. При неполном диапазоне оба признака ложны. Код 0 доказывает совпадение прикладных кадров внутри указанного диапазона. Число отчётов отражает отдельное поле `recovered_execution_reports`. Для позиции и исполнения в торговом профиле по-прежнему требуется сверка по прикладным идентификаторам с независимым источником. Открытый диапазон (16=0) и пересечение сброса номеров требуют отдельной записи с определёнными границами. [Записи для воспроизведения](/home/agent/artefacts/sleipnir/reports/2026-12-11-moex-replay-load/result.md)
+
 ## 11 декабря 2026 — нумерация диагностического клиента фондового MFIX Т1
 
 В `cmd/asts-session-check` перенесён административный сеанс ранее применённого фондового клиента. Команда использует фиксированный тестовый маршрут INET/MFIXTradeID. Режим инициализации требует закреплённых участником входящего и исходящего номеров. Создание курсоров не открывает сетевое соединение.

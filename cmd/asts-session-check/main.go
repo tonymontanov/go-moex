@@ -72,9 +72,12 @@ func parseCredentials(b []byte, c *credentials) bool {
 
 var badFrame = errors.New("invalid_frame")
 
-func readFrame(r *bufio.Reader) (*fix.Message, error) {
+func readWire(r *bufio.Reader) ([]byte, error) {
 	first, e := r.ReadSlice(1)
 	if e != nil {
+		if e == io.EOF && len(first) != 0 {
+			return nil, io.ErrUnexpectedEOF
+		}
 		return nil, e
 	}
 	header := string(first)
@@ -82,6 +85,9 @@ func readFrame(r *bufio.Reader) (*fix.Message, error) {
 		return nil, badFrame
 	}
 	length, e := r.ReadSlice(1)
+	if e == io.EOF {
+		return nil, io.ErrUnexpectedEOF
+	}
 	if e != nil {
 		return nil, e
 	}
@@ -89,17 +95,28 @@ func readFrame(r *bufio.Reader) (*fix.Message, error) {
 		return nil, badFrame
 	}
 	n, e := strconv.Atoi(string(length[2 : len(length)-1]))
-	if e != nil || n < 5 || n > 65536 {
+	if e != nil || strconv.Itoa(n) != string(length[2:len(length)-1]) || n < 5 || n > 65536 {
 		return nil, badFrame
 	}
 	prefix := header + string(length)
 	raw := make([]byte, len(prefix)+n+7)
 	copy(raw, prefix)
 	if _, e = io.ReadFull(r, raw[len(prefix):]); e != nil {
+		if e == io.EOF {
+			return nil, io.ErrUnexpectedEOF
+		}
 		return nil, e
 	}
 	if raw[len(raw)-8] != 1 || string(raw[len(raw)-7:len(raw)-4]) != "10=" || raw[len(raw)-1] != 1 {
 		return nil, badFrame
+	}
+	return raw, nil
+}
+
+func readFrame(r *bufio.Reader) (*fix.Message, error) {
+	raw, e := readWire(r)
+	if e != nil {
+		return nil, e
 	}
 	// Административные сообщения пробы не содержат повторяющихся групп.
 	// Не выбираем одно значение из нескольких противоречивых статусов или номеров.
@@ -290,6 +307,9 @@ func probe(dir string, c credentials, init bool, nextIn, nextOut int64, dial fun
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "review-resend" {
+		os.Exit(reviewCommand(os.Args[2:], os.Stdout))
+	}
 	creds := flag.String("credentials", "", "приватный файл учётных данных тестового фондового MFIX")
 	dir := flag.String("state-dir", "", "существующий приватный каталог одной сессии Т1")
 	init := flag.Bool("init", false, "создать курсоры по согласованным с биржей номерам без подключения")
