@@ -6,6 +6,21 @@ module addition, refactor) per project convention — see repository root
 "why is this weird" questions are answered here rather than re-litigated
 in code comments.
 
+## 12 декабря 2026 — архивная проверка ASTS FAST
+
+`cmd/asts-fast-review` читает UDP из локальной записи. Для повторения из корня SDK с распакованным каталогом загрузок в текущей директории (сами файлы остаются сжатыми) выполнить
+
+```sh
+research-run -- go run ./cmd/asts-fast-review -market equity -board TQBR -symbol MGNT -pcap dump-eq_09_49-10_05.pcap.gz
+research-run -- go run ./cmd/asts-fast-review -market currency -board CETS -symbol GLDRUB_TOM -pcap dump-cur_09_45-10_15.cap.gz
+```
+
+[Записи](https://ftp.moex.com/pub/FAST/ASTS/dump/) и [описание источника](https://ftp.moex.com/pub/FAST/ASTS/dump/readme.txt). SHA-256 фондового архива `196a5d6c4ab81fd8e3958ec4e3e9835cc5d3b7f3d5c115a8f091853855f6d9a0`, валютного `7e31d6a11321ac534f3ccc71c2014d809bc7dd41d24bbced07dfba9df0c82894`. В `internal/astsfast/testdata` находятся только полезные нагрузки UDP кадров 31 и 94 первого архива, 30956 и 33815 второго (нумерация с единицы).
+
+Порты 18041/18042 и 18001/18002, шаблоны 2920/2910 и 3710/3700 [FIX50SP2-2025-Oct](https://ftp.moex.com/pub/FAST/ASTS/template/FIX50SP2-2025-Oct.xml), SHA-256 `ff691f11f688cd604a2a861f0ecfe4080a4a6c313de7287048c276d745ccf603`. Словарь copy локален для пакета. [Сборка снимка](https://ftp.moex.com/pub/FAST/ASTS/docs/ENG_Market_Data_Multicast_User_Guide_Ver_5_1.pdf#page=36) требует непрерывных фрагментов от RouteFirst до LastFragment. Между полными снимками сверяются RptSeq, границы MsgSeqNum по полю 369, набор ID, стороны, цены, количества, статусы и подфазы заявок. Пустая книга обозначена J. Пропущенный фрагмент исключает снимок из сравнения. Пропуск обновления, противоречие, смена сессии со сбросом номера или отсутствие интервала с изменениями завершают проверку ошибкой. Лимит 250 тысяч заявок и столько же ещё не сверенных обновлений на инструмент.
+
+На MGNT получено 5 снимков, 4 интервала с изменениями, RptSeq 64517–101523, 37006 обновлений и 2796 заявок в конце. На GLDRUB_TOM получено 60 снимков, 50 интервалов с изменениями, RptSeq 0–36016, 36016 обновлений и 444 заявки. Хвост после последней границы (8707 и 1107 записей) в сверку не входит. Прочие шаблоны учитываются отдельно. Проверка охватывает журнал заявок одного инструмента. Допуск к торгам, фаза рынка, справочник, целостность остальных потоков и сетевое восстановление A/B по этому результату не определяются.
+
 ## 12 декабря 2026 — количественная сверка позиции по двум снимкам и каналам MFIX
 
 Команда `asts-session-check review-position -before before.json -after after.json -trade trade.fix -drop-copy copy.fix` работает локально. Оба снимка имеют одинаковую форму. Это входной формат сверки, который заполняется данными независимого источника и подтверждёнными границами записей.
