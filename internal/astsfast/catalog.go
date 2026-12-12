@@ -29,6 +29,7 @@ type Event struct {
 }
 
 type Reference struct {
+	Phase                                 Phase
 	atSnapshot, atFirst                   *Instrument
 	CheckedPrices, PricesBeforeDefinition uint64
 	SnapshotStatuses                      map[int64]uint64

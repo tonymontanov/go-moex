@@ -2,7 +2,6 @@ package astsfast
 
 import (
 	"errors"
-	"fmt"
 	"slices"
 	"time"
 
@@ -31,6 +30,9 @@ type Observation struct {
 	Applied            int             `json:"applied"`
 	Tail               int             `json:"unverified_tail"`
 	Missing            uint64          `json:"stream_missing"`
+	VerifiedAt         time.Time       `json:"verified_at"`
+	EndState           string          `json:"end_state"`
+	History            []Transition    `json:"phase_history"`
 }
 
 type Level struct {
@@ -51,12 +53,12 @@ func levels(side map[string]Level, direction int) []Level {
 // известные к его началу. Хвост потока остаётся за пределами книги.
 func (r *Review) Export(market string, ref *Reference, lines LineReport) (Observation, error) {
 	var out Observation
-	if r.Matched == 0 || r.Recoveries != 0 || r.Incomplete != 0 || r.assembling != nil || ref == nil || ref.atSnapshot == nil || r.lastStatus != 17 || r.lastConnection != 100 {
+	if r.Matched == 0 || r.Recoveries != 0 || r.Incomplete != 0 || r.assembling != nil ||
+		ref == nil || ref.atSnapshot == nil || ref.Phase.verifiedAt.IsZero() || r.lastStatus != 17 || r.lastConnection != 100 {
 		return out, errors.New("для экспорта нужен сверенный снимок нормальных торгов с полным справочником")
 	}
 	d := ref.atSnapshot
-	stamp := fmt.Sprintf("%018d", r.lastTime)
-	at, err := time.Parse("060102150405.000000", stamp[:12]+"."+stamp[12:])
+	at, err := sendingTime(r.lastTime)
 	if err != nil {
 		return out, err
 	}
@@ -83,6 +85,7 @@ func (r *Review) Export(market string, ref *Reference, lines LineReport) (Observ
 		Currency: d.Currency, SettlementCurrency: d.SettlementCurrency,
 		Bids: levels(bids, -1), Asks: levels(asks, 1),
 		Matched: r.Matched, Applied: r.Applied, Tail: r.Tail(), Missing: lines.Updates.Missing,
+		VerifiedAt: ref.Phase.verifiedAt, EndState: ref.Phase.State, History: slices.Clone(ref.Phase.History),
 	}
 	if len(out.Bids) == 0 || len(out.Asks) == 0 || !out.Bids[0].Price.LessThan(out.Asks[0].Price) {
 		return Observation{}, errors.New("нет двусторонней книги с положительным спредом")

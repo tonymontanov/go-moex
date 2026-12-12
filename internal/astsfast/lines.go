@@ -81,6 +81,7 @@ type Lines struct {
 	Audit     *ReportAudit
 	Reference *Reference
 	LineReport
+	marketName       string
 	book             *Review
 	update, snapshot uint32
 	port             uint16
@@ -96,8 +97,10 @@ func NewLines(market string, book *Review) (*Lines, error) {
 	l := &Lines{book: book, pending: make(map[packetKey]*packet)}
 	switch market {
 	case "equity":
+		l.marketName = "MOEX Stock Market"
 		l.port, l.update, l.snapshot = 18041, EquityUpdate, EquitySnapshot
 	case "currency":
+		l.marketName = "MOEX FX Market"
 		l.port, l.update, l.snapshot = 18001, CurrencyUpdate, CurrencySnapshot
 	default:
 		return nil, errors.New("требуется -market equity или currency")
@@ -211,6 +214,13 @@ func (l *Lines) emit() error {
 			if l.Audit != nil {
 				l.Audit.lastMissing = m.Sequence - 1
 			}
+			if ref := l.Reference; ref != nil {
+				ref.Phase.gapThrough = int64(m.Sequence - 1)
+				if err := ref.Phase.invalidate(m, ref.Latest, "gap", 0, ""); err != nil {
+					return err
+				}
+				ref.Phase.History[len(ref.Phase.History)-1].FirstMissing = s.last + 1
+			}
 			if err := l.book.noteGap(s.last+1, m.Sequence-1); err != nil {
 				return err
 			}
@@ -218,8 +228,19 @@ func (l *Lines) emit() error {
 	}
 	s.last = m.Sequence
 	if p.key.feed == statuses || p.key.feed == definitions {
-		if err := l.Reference.feed(p.key.feed, m, l.book); err != nil {
+		ref := l.Reference
+		old, events := ref.Latest, len(ref.Events)
+		if err := ref.feed(p.key.feed, m, l.book); err != nil {
 			return fmt.Errorf("кадр %d: %w", p.frame, err)
+		}
+		if len(ref.Events) > events {
+			if m.Template == SessionStatus && m.Board != l.marketName {
+				return fmt.Errorf("кадр %d: чужой рынок %q в ISF", p.frame, m.Board)
+			}
+			return ref.Phase.status(m, ref.Latest)
+		}
+		if old != ref.Latest && !sameTerms(old, ref.Latest) {
+			return ref.Phase.invalidate(m, ref.Latest, "definition", ref.Latest.Status, ref.Latest.Period)
 		}
 		return nil
 	}
@@ -240,9 +261,14 @@ func (l *Lines) emit() error {
 			return fmt.Errorf("кадр %d: %w", p.frame, err)
 		}
 	}
-	before := l.book.Snapshots
+	before, matched, incomplete := l.book.Snapshots, l.book.Matched, l.book.Incomplete
 	if err := l.book.Feed(m); err != nil {
 		return fmt.Errorf("кадр %d: %w", p.frame, err)
+	}
+	if ref := l.Reference; ref != nil && incomplete != l.book.Incomplete {
+		if err := ref.Phase.invalidate(m, ref.Latest, "fragment_loss", 0, ""); err != nil {
+			return err
+		}
 	}
 	if l.Reference != nil && before != l.book.Snapshots {
 		l.Reference.atSnapshot = l.Reference.atFirst
@@ -250,6 +276,7 @@ func (l *Lines) emit() error {
 			l.Reference.SnapshotStatuses = make(map[int64]uint64)
 		}
 		l.Reference.SnapshotStatuses[m.SecurityStatus]++
+		return l.Reference.Phase.snapshot(m, l.book, l.Reference, l.book.Matched > matched)
 	}
 	return nil
 }
@@ -263,6 +290,13 @@ func (l *Lines) Finish() error {
 	if l.Reference != nil {
 		if err := l.Reference.finish(); err != nil {
 			return err
+		}
+		if l.book.assembling != nil {
+			// Последний W так и не собрался. Разрыв стал известен на границе записи.
+			tail := Message{SendingTime: l.lastTime, Sequence: l.Snapshots.last}
+			if err := l.Reference.Phase.invalidate(tail, l.Reference.Latest, "fragment_loss", 0, ""); err != nil {
+				return err
+			}
 		}
 	}
 	return l.book.Finish()

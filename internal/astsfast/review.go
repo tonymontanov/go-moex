@@ -46,9 +46,19 @@ func (b book) apply(e Entry) error {
 	return nil
 }
 
+// Recovery связывает пропуск инструмента с базой и первой успешной
+// сверкой после неё. Время дано по первому фрагменту соответствующего W.
+type Recovery struct {
+	Previous, Missing, Base int64
+	BaseTime                uint64 `json:",string"`
+	Confirmed               int64  `json:",omitempty"`
+	ConfirmedTime           uint64 `json:",string,omitempty"`
+}
+
 // Review сравнивает только подтверждённые границы двух полных снимков.
 // Обновления вне интервала остаются за пределами доказанной последовательности.
 type Review struct {
+	RecoveryHistory            []Recovery `json:",omitempty"`
 	lastTime                   uint64
 	lastStatus, lastConnection int64
 	// Без явного выбора восстановления пропуск RptSeq всегда завершает проверку.
@@ -215,6 +225,10 @@ func (r *Review) compare(report int64) error {
 			if r.Recoveries == 0 {
 				r.FirstLostReport = missing
 			}
+			if len(r.RecoveryHistory) >= maxEntries {
+				return errors.New("превышен лимит восстановлений ASTS")
+			}
+			r.RecoveryHistory = append(r.RecoveryHistory, Recovery{Previous: r.LastReport, Missing: missing, Base: report, BaseTime: r.start.SendingTime})
 			r.Recoveries++
 			r.SkippedReports += report - r.LastReport
 			r.RecoveredAt = report
@@ -266,6 +280,10 @@ func (r *Review) verify(report int64) error {
 	}
 	if report > r.LastReport {
 		r.Matched++
+		if r.awaitingCheck {
+			event := &r.RecoveryHistory[len(r.RecoveryHistory)-1]
+			event.Confirmed, event.ConfirmedTime = report, r.start.SendingTime
+		}
 		r.awaitingCheck = false
 	}
 	return nil
