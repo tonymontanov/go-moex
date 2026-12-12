@@ -5,6 +5,7 @@ import (
 	"container/heap"
 	"errors"
 	"fmt"
+	"time"
 )
 
 // MaxPending ограничивает перестановку по числу уникальных сообщений в
@@ -43,11 +44,12 @@ type packetKey struct {
 }
 
 type packet struct {
-	key   packetKey
-	msg   Message
-	raw   []byte
-	lines byte
-	frame uint64
+	key      packetKey
+	msg      Message
+	raw      []byte
+	lines    byte
+	frame    uint64
+	received time.Time
 }
 
 type packets []*packet
@@ -78,6 +80,7 @@ func (q *packets) Pop() any {
 // обновлений и потока снимков собственные номера, включая heartbeat.
 // После любой ошибки обработку записи следует прекратить.
 type Lines struct {
+	stream    *Stream
 	Audit     *ReportAudit
 	Reference *Reference
 	LineReport
@@ -145,6 +148,11 @@ func (l *Lines) Feed(ip [4]byte, port uint16, frame uint64, raw []byte) error {
 	if channel.cyclic() {
 		key.stamp = m.SendingTime
 	}
+	if l.stream != nil {
+		if done, err := l.stream.accept(key, line, m.SendingTime, raw); done || err != nil {
+			return err
+		}
+	}
 	if prev := l.pending[key]; prev != nil {
 		if !bytes.Equal(raw, prev.raw) {
 			return fmt.Errorf("пакет %d: разные данные в кадрах %d и %d", key.seq, prev.frame, frame)
@@ -156,9 +164,17 @@ func (l *Lines) Feed(ip [4]byte, port uint16, frame uint64, raw []byte) error {
 		return nil
 	}
 	p := &packet{key: key, raw: bytes.Clone(raw), msg: m, lines: line, frame: frame}
+	if l.stream != nil {
+		p.received = l.stream.now
+	}
 	l.pending[key] = p
 	heap.Push(&l.queue, p)
-	if l.queue.Len() > MaxPending {
+	if l.stream != nil {
+		l.stream.queuedBytes += len(raw)
+		if l.queue.Len() > 16384 || l.stream.queuedBytes > 8<<20 {
+			return errors.New("переполнение окна перестановки FAST")
+		}
+	} else if l.queue.Len() > MaxPending {
 		return l.emit()
 	}
 	return nil
@@ -185,6 +201,9 @@ func (l *Lines) emit() error {
 		return fmt.Errorf("кадр %d: пакет %d за пределами окна перестановки", p.frame, m.Sequence)
 	}
 	l.lastTime = m.SendingTime
+	if l.stream != nil {
+		l.stream.remember(p)
+	}
 	s := l.stats(p.key.feed)
 	switch p.lines {
 	case 1:
@@ -272,10 +291,18 @@ func (l *Lines) emit() error {
 	}
 	if l.Reference != nil && before != l.book.Snapshots {
 		l.Reference.atSnapshot = l.Reference.atFirst
-		if l.Reference.SnapshotStatuses == nil {
-			l.Reference.SnapshotStatuses = make(map[int64]uint64)
+		if l.stream == nil {
+			if l.Reference.SnapshotStatuses == nil {
+				l.Reference.SnapshotStatuses = make(map[int64]uint64)
+			}
+			l.Reference.SnapshotStatuses[m.SecurityStatus]++
+		} else {
+			at, err := sendingTime(l.book.lastTime)
+			if err != nil {
+				return err
+			}
+			l.stream.lastSnapshot = at
 		}
-		l.Reference.SnapshotStatuses[m.SecurityStatus]++
 		return l.Reference.Phase.snapshot(m, l.book, l.Reference, l.book.Matched > matched)
 	}
 	return nil

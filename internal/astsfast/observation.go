@@ -62,13 +62,31 @@ func (r *Review) Export(market string, ref *Reference, lines LineReport) (Observ
 	if err != nil {
 		return out, err
 	}
+	bids, asks, err := depth(r.current, d)
+	if err != nil {
+		return out, err
+	}
+	out = Observation{
+		Profile: "asts-replay-v1", Source: "asts_fast_archive",
+		Market: market, Symbol: r.Symbol, Board: r.Board,
+		SnapshotAt: at, Report: r.LastReport, Status: r.lastStatus,
+		Lot: d.RoundLot, Divider: d.LotDivider, Tick: d.Tick,
+		Currency: d.Currency, SettlementCurrency: d.SettlementCurrency,
+		Bids: bids, Asks: asks,
+		Matched: r.Matched, Applied: r.Applied, Tail: r.Tail(), Missing: lines.Updates.Missing,
+		VerifiedAt: ref.Phase.verifiedAt, EndState: ref.Phase.State, History: slices.Clone(ref.Phase.History),
+	}
+	return out, nil
+}
+
+func depth(orders book, d *Instrument) ([]Level, []Level, error) {
 	bids, asks := map[string]Level{}, map[string]Level{}
-	for _, e := range r.current {
+	for _, e := range orders {
 		if e.Status == "T" {
 			continue
 		}
 		if e.Status != "O" || !e.Price.Mod(d.Tick).IsZero() {
-			return out, errors.New("неизвестный статус заявки или неверный шаг цены")
+			return nil, nil, errors.New("неизвестный статус заявки или неверный шаг цены")
 		}
 		side := bids
 		if e.Kind == "1" {
@@ -77,18 +95,9 @@ func (r *Review) Export(market string, ref *Reference, lines LineReport) (Observ
 		k := e.Price.String()
 		side[k] = Level{e.Price, side[k].Quantity.Add(e.Quantity)}
 	}
-	out = Observation{
-		Profile: "asts-replay-v1", Source: "asts_fast_archive",
-		Market: market, Symbol: r.Symbol, Board: r.Board,
-		SnapshotAt: at, Report: r.LastReport, Status: r.lastStatus,
-		Lot: d.RoundLot, Divider: d.LotDivider, Tick: d.Tick,
-		Currency: d.Currency, SettlementCurrency: d.SettlementCurrency,
-		Bids: levels(bids, -1), Asks: levels(asks, 1),
-		Matched: r.Matched, Applied: r.Applied, Tail: r.Tail(), Missing: lines.Updates.Missing,
-		VerifiedAt: ref.Phase.verifiedAt, EndState: ref.Phase.State, History: slices.Clone(ref.Phase.History),
+	buy, sell := levels(bids, -1), levels(asks, 1)
+	if len(buy) == 0 || len(sell) == 0 || !buy[0].Price.LessThan(sell[0].Price) {
+		return nil, nil, errors.New("нет двусторонней книги с положительным спредом")
 	}
-	if len(out.Bids) == 0 || len(out.Asks) == 0 || !out.Bids[0].Price.LessThan(out.Asks[0].Price) {
-		return Observation{}, errors.New("нет двусторонней книги с положительным спредом")
-	}
-	return out, nil
+	return buy, sell, nil
 }
