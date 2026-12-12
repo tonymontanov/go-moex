@@ -205,7 +205,7 @@ func TestLocalRunBindsSnapshotAndOrdersToGeneration(t *testing.T) {
 	if err := os.Symlink(next, frames); err != nil {
 		t.Fatal(err)
 	}
-	version := frameVersion(next)
+	version := frameVersion(next) + "|r1"
 	checkRejected(version)
 	if err := os.Rename(next, frames); err != nil {
 		t.Fatal(err)
@@ -217,7 +217,9 @@ func TestLocalRunBindsSnapshotAndOrdersToGeneration(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkRejected(version)
-	checked["market_version"] = frameVersion(frames)
+	checkRejected(frameVersion(frames))
+	checkRejected(frameVersion(frames) + "|r1|12:missing")
+	checked["market_version"] = frameVersion(frames) + "|r1"
 	sendOrder(t, client, fresh, "submit-checked", checked, http.StatusOK)
 	r, err = client.Get(fmt.Sprintf("http://venue/runs/%d/snapshot", fresh))
 	if err != nil {

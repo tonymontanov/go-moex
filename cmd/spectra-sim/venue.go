@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -73,10 +74,12 @@ func serveVenue(ctx context.Context, dir string, lose, fillOne bool, marketSessi
 		Life          int64  `json:"life"`
 		Account       string `json:"account"`
 		Instrument    int32  `json:"instrument"`
+		ReplayVersion int    `json:"replay_version,omitempty"`
 		MarketSource  string `json:"market_source,omitempty"`
 		MarketSession int32  `json:"market_session,omitempty"`
 	}{Life: life, Account: account, Instrument: instrument}
 	if marketSession > 0 {
+		session.ReplayVersion = 1
 		session.MarketSource, session.MarketSession = "simba-t1", marketSession
 	}
 	mux.HandleFunc("GET /session", func(w http.ResponseWriter, r *http.Request) {
@@ -185,7 +188,10 @@ func serveVenue(ctx context.Context, dir string, lose, fillOne bool, marketSessi
 			var marketCurrent func() bool
 			if marketSession > 0 {
 				path := filepath.Join(dir, "simba.frames")
-				marketCurrent = func() bool { return frameVersion(path) == version }
+				parts := strings.Split(version, "|")
+				marketCurrent = func() bool {
+					return len(parts) >= 2 && parts[0] != "" && parts[1] == "r1" && replayCurrent(dir, parts[2:]) && frameVersion(path) == parts[0]
+				}
 				if !marketCurrent() {
 					rejectAdmission(w, create)
 					return
