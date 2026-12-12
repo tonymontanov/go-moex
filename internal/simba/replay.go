@@ -84,6 +84,9 @@ func (c *ReplayClient) Replay(ctx context.Context, begSeq, endSeq uint32, handle
 	if version == 0 {
 		version = SchemaVersion9
 	}
+	if !SupportedVersion(version) {
+		return res, ErrSchemaVersion
+	}
 	var deadline time.Time = time.Now().Add(sessionTimeout)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d

@@ -3,10 +3,9 @@
 package simba
 
 import (
-	"context"
-	"encoding/binary"
 	"errors"
 	"net"
+	"os"
 	"syscall"
 )
 
@@ -35,49 +34,43 @@ func listenSourceSpecific(group *net.UDPAddr, source net.IP, iface *net.Interfac
 				break
 			}
 		}
+		if ifaceIP.IsUnspecified() {
+			return nil, errors.New("у выбранного интерфейса нет IPv4")
+		}
 	}
 
 	var mreq [12]byte // imr_multiaddr, imr_interface, imr_sourceaddr — network byte order each.
 	copy(mreq[0:4], group.IP.To4())
 	copy(mreq[4:8], ifaceIP)
 	copy(mreq[8:12], source.To4())
-	_ = binary.BigEndian
 
-	var joinErr error
-	var lc net.ListenConfig = net.ListenConfig{
-		Control: func(network, address string, c syscall.RawConn) error {
-			var ctrlErr error
-			var err error = c.Control(func(fd uintptr) {
-				ctrlErr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 1)
-			})
-			if err != nil {
-				return err
-			}
-			return ctrlErr
-		},
-	}
-	var pc net.PacketConn
-	var err error
-	pc, err = lc.ListenPacket(context.Background(), "udp4", group.String())
+	// net.ListenPacket для multicast подменяет адрес группы на INADDR_ANY.
+	// На общем порту соседняя группа тогда может имитировать живую линию.
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_DGRAM|syscall.SOCK_CLOEXEC|syscall.SOCK_NONBLOCK, syscall.IPPROTO_UDP)
 	if err != nil {
 		return nil, err
 	}
-	var conn *net.UDPConn = pc.(*net.UDPConn)
-	var raw syscall.RawConn
-	raw, err = conn.SyscallConn()
-	if err != nil {
-		_ = conn.Close()
+	f := os.NewFile(uintptr(fd), "multicast")
+	defer f.Close()
+	if err = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 1); err != nil {
 		return nil, err
 	}
-	err = raw.Control(func(fd uintptr) {
-		joinErr = syscall.SetsockoptString(int(fd), syscall.IPPROTO_IP, ipAddSourceMembership, string(mreq[:]))
-	})
-	if err == nil {
-		err = joinErr
-	}
-	if err != nil {
-		_ = conn.Close()
+	const ipMulticastAll = 49 // IP_MULTICAST_ALL, linux/in.h
+	if err = syscall.SetsockoptInt(fd, syscall.IPPROTO_IP, ipMulticastAll, 0); err != nil {
 		return nil, err
 	}
-	return conn, nil
+	addr := &syscall.SockaddrInet4{Port: group.Port}
+	copy(addr.Addr[:], group.IP.To4())
+	if err = syscall.Bind(fd, addr); err != nil {
+		return nil, err
+	}
+	if err = syscall.SetsockoptString(fd, syscall.IPPROTO_IP, ipAddSourceMembership, string(mreq[:])); err != nil {
+		return nil, err
+	}
+	// FilePacketConn дублирует дескриптор, исходный закрывается здесь.
+	pc, err := net.FilePacketConn(f)
+	if err != nil {
+		return nil, err
+	}
+	return pc.(*net.UDPConn), nil
 }

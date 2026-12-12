@@ -10,6 +10,12 @@ import "github.com/shopspring/decimal"
 
 // CreateOrderRequest — new order parameters.
 type CreateOrderRequest struct {
+	// ClOrdLinkID — внешний номер TWIME, тег 583. Ноль оставляет обычное
+	// поведение SDK. Область уникальности обеспечивает владелец сессии.
+	ClOrdLinkID int32
+	// ExpectedSecurityID проверяется перед TWIME-отправкой, когда известна привязка.
+	ExpectedSecurityID int32
+
 	Symbol string
 	Side   Side
 	// Price — limit price. Mandatory: FORTS FIX Gate has no Market OrdType

@@ -124,15 +124,16 @@ type snapshotAssembler struct {
 }
 
 type instrumentBook struct {
-	id        int32
-	engine    *orderbook.Engine
-	state     BookState
-	pending   []bufferedDelta
-	firstSeq  uint32 // MsgSeqNum of the oldest retained pending update (after overflow).
-	overflow  bool
-	asm       snapshotAssembler
-	changed   bool
-	syncCount int
+	id          int32
+	engine      *orderbook.Engine
+	state       BookState
+	pending     []bufferedDelta
+	firstSeq    uint32 // MsgSeqNum of the oldest retained pending update (after overflow).
+	overflow    bool
+	asm         snapshotAssembler
+	changed     bool
+	syncCount   int
+	lossChecked bool // Полный снимок покрывает последний пропуск Incremental.
 }
 
 // BookSession — see file doc.
@@ -151,10 +152,12 @@ type BookSession struct {
 	// book whose RptSeq lags a snapshot's is reloaded from it (spec §4.2.5:
 	// "RptSeq gaps show the exact instruments affected").
 	lossWindow       bool
-	lossWindowCycles int
+	lossCycleStarted bool
+	lossThrough      uint32
 
-	snapHave bool
-	snapLast uint32
+	snapHave  bool
+	snapLast  uint32
+	snapStart uint64 // SendingTime первого пакета текущего цикла A/B.
 
 	stats   BookSessionStats
 	feed    feedState
@@ -177,7 +180,7 @@ func NewBookSession(cfg BookSessionConfig) *BookSession {
 		logger = moex.NoopLogger()
 	}
 	if cfg.Feed.Replayer == nil && cfg.SIMBA.ReplayHost != "" {
-		cfg.Feed.Replayer = &simba.ReplayClient{Addr: cfg.SIMBA.ReplayHost}
+		cfg.Feed.Replayer = &simba.ReplayClient{Addr: cfg.SIMBA.ReplayHost, Version: cfg.SIMBA.ReplaySchemaVersion}
 	}
 	var s *BookSession = &BookSession{cfg: cfg, logger: logger, books: make(map[int32]*instrumentBook), changed: make([]*instrumentBook, 0, 64)}
 	s.feedInit()
@@ -542,12 +545,22 @@ func (s *BookSession) toLiveLocked(b *instrumentBook) {
 // numbering; books stay until the EmptyBook that follows.
 func (s *BookSession) onSequenceReset(newSeq uint32) {
 	s.stats.SequenceResets++
+	s.clearLossWindowLocked()
 	for _, b := range s.books {
 		b.engine.ResetSeq()
 	}
 }
 
+func (s *BookSession) clearLossWindowLocked() {
+	s.lossWindow, s.lossCycleStarted, s.snapHave = false, false, false
+	s.discardPartialSnapshotsLocked()
+	if s.collecting == 0 {
+		s.stopSnapshotListenerLocked()
+	}
+}
+
 func (s *BookSession) onEmptyBook() {
+	s.clearLossWindowLocked()
 	s.stats.EmptyBooks++
 	s.afterEmptyBook = true
 	for _, b := range s.books {
@@ -594,25 +607,40 @@ func (s *BookSession) HandleSnapshotPacket(buf []byte) {
 	defer s.mu.Unlock()
 	s.stats.SnapPackets++
 
-	var seq uint32 = p.Header().MsgSeqNum
-	var restart bool = seq == 1
+	h := p.Header()
+	seq := h.MsgSeqNum
+	restart := seq == 1
+	// Запоздалая копия начала цикла с другой линии не закрывает
+	// окно восстановления и не сбрасывает частично собранный снимок.
+	if s.snapHave && h.SendingTime != 0 && (h.SendingTime < s.snapStart || restart && h.SendingTime == s.snapStart) {
+		return
+	}
 	if s.snapHave && !restart {
 		if seq <= s.snapLast {
 			return // duplicate (A/B legs)
 		}
 		if seq != s.snapLast+1 {
 			s.stats.SnapGaps++
+			s.lossCycleStarted = false
 			s.discardPartialSnapshotsLocked()
 		}
 	}
 	if restart {
+		s.snapStart = h.SendingTime
 		s.stats.SnapCycles++
 		s.discardPartialSnapshotsLocked()
 		if s.lossWindow {
-			// Two restarts after the gap guarantee one complete cycle in
-			// which every instrument's snapshot was checked.
-			s.lossWindowCycles++
-			if s.lossWindowCycles >= 2 {
+			// Потерю хвоста цикла не видно по нумерации следующего.
+			// Проверяем покрытие последнего пропуска по каждой книге.
+			complete := s.lossCycleStarted && h.SendingTime != 0
+			for _, book := range s.books {
+				if !book.lossChecked {
+					complete = false
+					break
+				}
+			}
+			s.lossCycleStarted = h.SendingTime != 0
+			if complete {
 				s.lossWindow = false
 				if s.collecting == 0 {
 					s.stopSnapshotListenerLocked()
@@ -636,7 +664,6 @@ func (s *BookSession) HandleSnapshotPacket(buf []byte) {
 	if b == nil || (b.state != BookCollecting && !s.lossWindow) {
 		return
 	}
-	var h simba.PacketHeader = p.Header()
 	if h.IsStartOfSnapshot() {
 		b.asm = snapshotAssembler{active: true, L: v.LastMsgSeqNumProcessed, R: v.RptSeq, entries: b.asm.entries[:0]}
 	}
@@ -674,7 +701,12 @@ func (s *BookSession) discardPartialSnapshotsLocked() {
 func (s *BookSession) completeSnapshotLocked(b *instrumentBook) {
 	var a snapshotAssembler = b.asm
 	b.asm = snapshotAssembler{}
+	if s.lossWindow && a.L < s.lossThrough {
+		s.stats.SnapshotsDeferred++
+		return
+	}
 	if b.state == BookLive {
+		b.lossChecked = true
 		// Loss window: a live book whose RptSeq lags the snapshot's missed
 		// updates inside the lost range and has seen none since (otherwise
 		// its RptSeq gap would already have forced a resync). The snapshot
@@ -698,6 +730,7 @@ func (s *BookSession) completeSnapshotLocked(b *instrumentBook) {
 	}
 	b.engine.LoadSnapshot(a.entries, uint64(a.R))
 	var pending []bufferedDelta = b.pending
+	b.lossChecked = true
 	s.stats.Syncs++
 	s.metricInc(s.metrics.syncs)
 	s.toLiveLocked(b)

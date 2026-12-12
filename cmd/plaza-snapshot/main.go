@@ -1,0 +1,191 @@
+// plaza-snapshot читает три приватные подписки SPECTRA до первого согласованного среза.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+
+	"os"
+	"os/signal"
+	"slices"
+	"time"
+
+	"github.com/tonymontanov/go-moex/forts/plaza"
+)
+
+func run() error {
+	account := flag.String("account", "", "семисимвольный клиентский код SPECTRA")
+	scheme := flag.String("scheme-dir", "", "каталог схем CGate")
+	ini := flag.String("ini", "", "INI для журнала CGate")
+	port := flag.Int("port", 4001, "порт локального роутера")
+	timeout := flag.Duration("timeout", 3*time.Minute, "предельное время чтения")
+	observe := flag.Duration("observe", 0, "минимальный интервал наблюдения после первого среза")
+	record := flag.String("record", "", "новый закрытый файл нормализованных событий")
+	replay := flag.String("replay", "", "воспроизвести файл событий до конца")
+	baseline := flag.Bool("baseline-only", false, "разрешить предварительное наблюдение без собственных строк; видимость раздела ещё не доказана")
+	watch := flag.Bool("watch", false, "выводить промежуточные согласованные снимки в stdout до конца наблюдения")
+	funds := flag.Bool("funds", false, "денежная строка выбранного раздела из FORTS_PART_REPL")
+	member := flag.Bool("participant", false, "подтвердить видимость выбранного раздела в FORTS_PART_REPL")
+	profile := flag.Bool("profile-binding", false, "подтвердить привязку текущего логина к разделу в REFDATA.user")
+	clearingDate := flag.String("clearing-date", "", "сегодняшняя дата формирования остатков по Москве, YYYY-MM-DD")
+	closing := flag.Int64("clearing-session", 0, "sess_id закрываемого торгового дня (PART type=5, CLR type=3)")
+	opening := flag.Int64("part-session", 0, "sess_id загрузки следующего торгового дня; 0 — взять из первого PART type=1 после целевого type=5")
+	flag.Parse()
+	usable := func(s plaza.Snapshot, reason string) bool {
+		return reason == "" || *baseline && reason == plaza.EmptyVisibility && s.LatestEventSession > 0
+	}
+	if (*watch && (*observe <= 0 || *replay != "")) || len(*account) != 7 || *timeout <= 0 || *observe < 0 || *observe >= *timeout || (*baseline && (*record != "" || *replay != "")) || (*replay != "" && (*record != "" || *observe != 0)) {
+		return errors.New("invalid account, timeout or record/replay combination")
+	}
+	r := plaza.NewReplica(*account)
+	var latest plaza.Snapshot
+	var reason string
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	ctx, cancel := context.WithTimeout(ctx, *timeout)
+	defer cancel()
+	if *clearingDate != "" || *closing != 0 || *opening != 0 {
+		if *replay != "" || *record != "" || *baseline || *watch || *observe != 0 || *member || *profile || *funds {
+			return errors.New("invalid clearing mode")
+		}
+		return readClearingSnapshot(ctx, *account, *scheme, *ini, *port, *clearingDate, *closing, *opening)
+	}
+	if *funds {
+		if *replay != "" || *record != "" || *baseline || *watch || *observe != 0 || *member || *profile {
+			return errors.New("invalid funds mode")
+		}
+		return readFundsSnapshot(ctx, *account, *scheme, *ini, *port)
+	}
+	if *member || *profile {
+		if *replay != "" || *record != "" || *baseline || *watch || *observe != 0 {
+			return errors.New("invalid participant mode")
+		}
+		replica := plaza.NewParticipantReplica(*account)
+		c, finish := context.WithCancel(ctx)
+		defer finish()
+		reader := readParticipant
+		if *profile {
+			reader = readProfile
+		}
+		matched := false
+		err := reader(c, *account, *scheme, *ini, *port, func(e plaza.Event) error {
+			if c.Err() != nil {
+				return nil
+			}
+			if err := replica.Apply(e); err != nil {
+				return err
+			}
+			if replica.ParticipantVisible() {
+				matched = true
+				finish()
+			}
+			return nil
+		})
+		if !matched || !errors.Is(err, context.Canceled) {
+			return errors.New("current account visibility not corroborated by selected source")
+		}
+		return json.NewEncoder(os.Stdout).Encode(map[string]any{"account": *account, "visible": true})
+	}
+	if *replay != "" {
+		f, err := os.Open(*replay)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		latest, err = plaza.Replay(f, *account)
+		if err != nil {
+			return err
+		}
+	} else {
+		var encoder *json.Encoder
+		var file *os.File
+		if *record != "" {
+			f, err := os.OpenFile(*record, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+			if err != nil {
+				return err
+			}
+			file = f
+			defer file.Close()
+			encoder = json.NewEncoder(f)
+			if err := encoder.Encode(plaza.RecordHeader{Version: 1, Account: *account}); err != nil {
+				return err
+			}
+		}
+		finish := errors.New("observation completed")
+		readCtx, finishRead := context.WithCancelCause(ctx)
+		defer finishRead(nil)
+		var timer *time.Timer
+		var lastOutput time.Time
+		var prior plaza.Snapshot
+		err := readLive(readCtx, *account, *scheme, *ini, *port, func(e plaza.Event) error {
+			if readCtx.Err() != nil {
+				return nil
+			}
+			if err := r.Apply(e); err != nil {
+				return err
+			}
+			if encoder != nil {
+				if err := encoder.Encode(e); err != nil {
+					return err
+				}
+			}
+			if (timer == nil || *watch) && (e.Kind == "commit" || e.Kind == "online") {
+				snapshot, why := r.Snapshot()
+				reason = why
+				if usable(snapshot, reason) {
+					if *watch && (time.Since(lastOutput) >= 250*time.Millisecond ||
+						snapshot.LatestEventSession != prior.LatestEventSession ||
+						!slices.Equal(snapshot.Orders, prior.Orders) || !slices.Equal(snapshot.OrderLog, prior.OrderLog) ||
+						!slices.Equal(snapshot.Deals, prior.Deals) || !slices.Equal(snapshot.Positions, prior.Positions)) {
+						if err := json.NewEncoder(os.Stdout).Encode(snapshot); err != nil {
+							return err
+						}
+						prior = snapshot
+						lastOutput = time.Now()
+					}
+					if timer != nil {
+						return nil
+					}
+					if *observe == 0 {
+						finishRead(finish)
+					} else {
+						timer = time.AfterFunc(*observe, func() { finishRead(finish) })
+					}
+				}
+			}
+			return nil
+		})
+		if timer != nil {
+			timer.Stop()
+		}
+		latest, reason = r.Snapshot()
+		if !errors.Is(context.Cause(readCtx), finish) || !errors.Is(err, context.Canceled) {
+			return fmt.Errorf("private snapshot unavailable (%s): %w", reason, err)
+		}
+		if !usable(latest, reason) {
+			return errors.New(reason)
+		}
+		if file != nil {
+			if err := encoder.Encode(plaza.Event{Kind: "end"}); err != nil {
+				return err
+			}
+			if err := file.Sync(); err != nil {
+				return err
+			}
+		}
+	}
+	if !usable(latest, reason) {
+		return errors.New(reason)
+	}
+	return json.NewEncoder(os.Stdout).Encode(latest)
+}
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}

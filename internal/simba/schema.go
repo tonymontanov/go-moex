@@ -5,7 +5,7 @@ DESCRIPTION:
 Schema identification and template-id normalisation across SIMBA schema
 versions. The wire carries (SchemaID, Version) in every SBE header and
 MOEX renumbers templates between versions (history section of
-spectra_simba_en.pdf): SecurityDefinition was 18 → 20 → 21 → 27,
+spectra_simba_en.pdf): SecurityDefinition was 18 → 20 → 21 → 27 → 29,
 SecurityStatus 9 → 28, TradingSessionStatus 11 → 23 → 26, ... Production
 captures from 2026-05-15 still carried Version=8 (SecurityDefinition=21)
 while the published schema was already 9.0 — a decoder that hard-codes
@@ -15,7 +15,7 @@ Kind is the version-independent message identity used by the rest of the
 package; kindOf maps a wire template id to it for every supported version.
 Order-log templates (Heartbeat 1, SequenceReset 2, EmptyBook 4, BestPrices
 14, OrderUpdate 15, OrderExecution 16, OrderBookSnapshot 17) have been
-stable since version 3 (when MDFlags2 was added) and are identical in 8/9.
+stable since version 3 (when MDFlags2 was added) and are identical in 8/9/10.
 */
 package simba
 
@@ -24,11 +24,12 @@ import "fmt"
 // SchemaID — sbe:messageSchema id of SIMBA SPECTRA (all versions).
 const SchemaID uint16 = 19780
 
-// Supported schema versions (wire `version` field). Both are accepted by
+// Supported schema versions (wire `version` field). All are accepted by
 // default; production ran 8 in May 2026 while the FTP schema was 9.0.
 const (
-	SchemaVersion8 uint16 = 8
-	SchemaVersion9 uint16 = 9
+	SchemaVersion8  uint16 = 8
+	SchemaVersion9  uint16 = 9
+	SchemaVersion10 uint16 = 10
 )
 
 // Kind — version-independent message identity.
@@ -144,6 +145,13 @@ func kindOf(version uint16, templateID uint16) Kind {
 		case 9:
 			return KindSecurityStatus
 		}
+	case SchemaVersion10:
+		switch templateID {
+		case 29:
+			return KindSecurityDefinition
+		case 28:
+			return KindSecurityStatus
+		}
 	case SchemaVersion9:
 		switch templateID {
 		case 27:
@@ -157,7 +165,9 @@ func kindOf(version uint16, templateID uint16) Kind {
 
 // SupportedVersion reports whether this package knows the template table
 // of a schema version.
-func SupportedVersion(v uint16) bool { return v == SchemaVersion8 || v == SchemaVersion9 }
+func SupportedVersion(v uint16) bool {
+	return v == SchemaVersion8 || v == SchemaVersion9 || v == SchemaVersion10
+}
 
 // kindShape — how to skip a message body after its root block (see
 // messageSize). Keyed by Kind so it is version-independent.
@@ -173,8 +183,6 @@ func kindShape(k Kind) (shape templateShape, known bool) {
 		return templateShape{groupDims: []int{3, 3, 3, 3, 3}, varData: 2}, true
 	case KindSecurityMassStatus:
 		return templateShape{groupDims: []int{4}}, true
-	case KindDiscreteAuction:
-		return templateShape{unsizable: true}, true
 	}
 	return templateShape{}, false
 }

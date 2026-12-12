@@ -52,7 +52,7 @@ func (mc *MarketDataClient) NewBookSession(onBook func(securityID int32, engine 
 // ResolveSecurityID maps a human symbol to the numeric SecurityID SIMBA
 // keys on, by briefly listening to the "Instruments" multicast feed for a
 // matching SecurityDefinition message (template 21 on schema version 8,
-// 27 on version 9 — both handled). Requires
+// 27 on version 9 and 29 on version 10). Requires
 // Config.SIMBA.InstrumentsGroupA to be set; results are cached for the
 // lifetime of the Client.
 func (mc *MarketDataClient) ResolveSecurityID(ctx context.Context, symbol string) (int32, error) {
@@ -72,6 +72,7 @@ func (mc *MarketDataClient) ResolveSecurityID(ctx context.Context, symbol string
 	var err error
 	listener, err = simba.Listen(simba.ListenerConfig{
 		GroupAddr: cfg.InstrumentsGroupA,
+		SourceIP:  cfg.SourceIPA,
 		Interface: cfg.NetworkInterface,
 		Logger:    mc.c.logger,
 	})
@@ -104,9 +105,7 @@ func (mc *MarketDataClient) ResolveSecurityID(ctx context.Context, symbol string
 				continue
 			}
 			var sym string = sd.SymbolString()
-			mc.c.simbaMu.Lock()
-			mc.c.symbolToSecurityID[sym] = sd.SecurityID
-			mc.c.simbaMu.Unlock()
+			mc.c.rememberSecurityID(sym, sd.SecurityID)
 			if sym == symbol {
 				found = sd.SecurityID
 				cancel()

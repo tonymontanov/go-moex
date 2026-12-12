@@ -156,10 +156,13 @@ func (p *Packet) Next() (m Message, ok bool, err error) {
 // messageSizeKind returns the body size of a message of kind k, or -1 if
 // it cannot be derived from the schema.
 func messageSizeKind(k Kind, blockLength uint16, body []byte) (int, error) {
+	if k == KindDiscreteAuction {
+		return walkAuctionUnderlyings(body, int(blockLength), nil)
+	}
 	var shape templateShape
 	var known bool
 	shape, known = kindShape(k)
-	if !known || shape.unsizable {
+	if !known {
 		if int(blockLength) > len(body) {
 			return 0, ErrBodyTooShort
 		}

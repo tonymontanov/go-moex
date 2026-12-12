@@ -105,7 +105,7 @@ func TestParsePacketGuards(t *testing.T) {
 	}
 
 	bad = append([]byte{}, good...)
-	binary.LittleEndian.PutUint16(bad[28+6:28+8], 10)
+	binary.LittleEndian.PutUint16(bad[28+6:28+8], 11)
 	if _, err := ParsePacket(bad, 0); err != ErrSchemaVersion {
 		t.Fatalf("unknown version guard: %v", err)
 	}
@@ -123,13 +123,13 @@ func TestParsePacketGuards(t *testing.T) {
 // TestKindAcrossSchemaVersions: SecurityDefinition is template 21 on
 // version 8 (what production carried in May 2026) and 27 on version 9.
 func TestKindAcrossSchemaVersions(t *testing.T) {
-	if kindOf(8, 21) != KindSecurityDefinition || kindOf(9, 27) != KindSecurityDefinition {
+	if kindOf(8, 21) != KindSecurityDefinition || kindOf(9, 27) != KindSecurityDefinition || kindOf(10, 29) != KindSecurityDefinition {
 		t.Fatal("SecurityDefinition mapping")
 	}
-	if kindOf(8, 27) != KindUnknown || kindOf(9, 21) != KindUnknown {
+	if kindOf(8, 27) != KindUnknown || kindOf(9, 21) != KindUnknown || kindOf(10, 27) != KindUnknown || kindOf(9, 29) != KindUnknown {
 		t.Fatal("cross-version ids must not map")
 	}
-	if kindOf(8, 9) != KindSecurityStatus || kindOf(9, 28) != KindSecurityStatus {
+	if kindOf(8, 9) != KindSecurityStatus || kindOf(9, 28) != KindSecurityStatus || kindOf(10, 28) != KindSecurityStatus {
 		t.Fatal("SecurityStatus mapping")
 	}
 	for _, id := range []uint16{1, 2, 4, 14, 15, 16, 17} {
@@ -258,5 +258,34 @@ func TestParsePacketZeroAlloc(t *testing.T) {
 	}
 	if sink == 0 {
 		t.Fatal("sink")
+	}
+}
+
+func TestDiscreteAuctionGroupFollowedByHeartbeat(t *testing.T) {
+	body := make([]byte, 52)
+	binary.LittleEndian.PutUint64(body[24:], 123)
+	binary.LittleEndian.PutUint32(body[32:], 456)
+	binary.LittleEndian.PutUint64(body[44:], 789)
+	body = append(body, 0, 0, 2, 2, 0, 'R', 'I', 4, 0, 'G', 'A', 'Z', 'R')
+	msg := sbeMessage(TemplateDiscreteAuction, 52, body)
+	p, err := ParsePacket(incrementalPacket(1, FlagLastFragment, msg, sbeMessage(TemplateHeartbeat, 0, nil)), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, ok, err := p.Next()
+	if err != nil || !ok {
+		t.Fatalf("auction %v %v", ok, err)
+	}
+	a, ok := m.DiscreteAuction()
+	if !ok || a.AuctionID != 123 || a.ExchangeTradingSessionID != 456 || a.TradePeriodID != 789 ||
+		len(a.UnderlyingSymbols) != 2 || a.UnderlyingSymbols[0] != "RI" || a.UnderlyingSymbols[1] != "GAZR" {
+		t.Fatalf("decoded %+v", a)
+	}
+	m, ok, err = p.Next()
+	if err != nil || !ok || m.Kind != KindHeartbeat {
+		t.Fatalf("next message %v, %v", m, err)
+	}
+	if _, err := messageSizeKind(KindDiscreteAuction, 52, body[:len(body)-1]); err != ErrTruncatedGroup {
+		t.Fatalf("truncated group %v", err)
 	}
 }
