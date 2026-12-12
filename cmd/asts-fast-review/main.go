@@ -17,21 +17,16 @@ type result struct {
 	astsfast.Review
 	Market                                  string
 	Decoded, OtherTemplates, UnverifiedTail int
+	Lines                                   astsfast.LineReport
 }
 
 func (r *result) run(path string) error {
-	var updatePort uint16
-	var update, snapshot uint32
-	switch r.Market {
-	case "equity":
-		updatePort, update, snapshot = 18041, astsfast.EquityUpdate, astsfast.EquitySnapshot
-	case "currency":
-		updatePort, update, snapshot = 18001, astsfast.CurrencyUpdate, astsfast.CurrencySnapshot
-	default:
-		return errors.New("требуется -market equity или currency")
-	}
 	if path == "" || r.Board == "" || r.Symbol == "" {
 		return errors.New("нужны -pcap, -board и -symbol")
+	}
+	lines, err := astsfast.NewLines(r.Market, &r.Review)
+	if err != nil {
+		return err
 	}
 	s, err := pcap.Open(path, "")
 	if err != nil {
@@ -46,34 +41,31 @@ func (r *result) run(path string) error {
 		if err != nil {
 			return err
 		}
-		if p.DstPort != updatePort && p.DstPort != updatePort+1 {
-			continue
-		}
-		m, err := astsfast.Decode(p.Payload)
-		if errors.Is(err, astsfast.ErrUnsupported) {
-			r.OtherTemplates++
-			continue
-		}
-		if err != nil {
-			return fmt.Errorf("кадр %d: %w", p.Index+1, err)
-		}
-		if p.DstPort == updatePort && m.Template != update || p.DstPort != updatePort && m.Template != snapshot {
-			return fmt.Errorf("кадр %d: неожиданный шаблон %d", p.Index+1, m.Template)
-		}
-		r.Decoded++
-		if err := r.Feed(m); err != nil {
-			return fmt.Errorf("кадр %d: %w", p.Index+1, err)
+		if err := lines.Feed(p.DstIP, p.DstPort, p.Index+1, p.Payload); err != nil {
+			return err
 		}
 	}
+	if err := lines.Finish(); err != nil {
+		return err
+	}
+	r.Lines = lines.LineReport
 	r.UnverifiedTail = r.Tail()
-	return r.Finish()
+	r.OtherTemplates = int(lines.Heartbeats)
+	for _, s := range []astsfast.LineStats{lines.Updates, lines.Snapshots} {
+		r.Decoded += int(s.OnlyA + s.OnlyB + s.Both)
+	}
+	r.Decoded -= r.OtherTemplates
+	return nil
 }
+
 func main() {
 	var r result
-	path := flag.String("pcap", "", "путь к записи PCAP, включая gzip и zip")
+	path := flag.String("pcap", "", "единая запись Production2 A/B (PCAP, gzip или zip)")
 	flag.StringVar(&r.Market, "market", "", "equity или currency")
 	flag.StringVar(&r.Board, "board", "", "режим торгов")
 	flag.StringVar(&r.Symbol, "symbol", "", "код инструмента")
+	flag.BoolVar(&r.AllowRecovery, "recover", false, "при доказанном пропуске заново начать сверку с полного снимка")
+	strict := flag.Bool("strict-lines", false, "требовать обе линии OLR и OLS и отсутствие пропусков в объединённом потоке")
 	flag.Parse()
 	if err := r.run(*path); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -81,6 +73,10 @@ func main() {
 	}
 	if err := json.NewEncoder(os.Stdout).Encode(r); err != nil {
 		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	if *strict && !r.Lines.CompletePair() {
+		fmt.Fprintln(os.Stderr, "нет парных пакетов A/B или есть пропуск в объединённом потоке")
 		os.Exit(1)
 	}
 }

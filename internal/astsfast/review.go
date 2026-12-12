@@ -3,6 +3,7 @@ package astsfast
 import (
 	"errors"
 	"fmt"
+	"slices"
 )
 
 const maxEntries = 250000
@@ -48,6 +49,14 @@ func (b book) apply(e Entry) error {
 // Review сравнивает только подтверждённые границы двух полных снимков.
 // Обновления вне интервала остаются за пределами доказанной последовательности.
 type Review struct {
+	// Без явного выбора восстановления пропуск RptSeq всегда завершает проверку.
+	AllowRecovery                                       bool `json:"-"`
+	Recoveries                                          int
+	SkippedReports                                      int64
+	FirstLostReport                                     int64
+	RecoveredAt                                         int64
+	awaitingCheck                                       bool
+	gaps                                                []gap
 	Board, Symbol                                       string
 	Snapshots, Matched, Applied, Duplicates, Incomplete int
 	FirstReport, LastReport                             int64
@@ -124,6 +133,57 @@ func (r *Review) Feed(m Message) error {
 	return r.compare(m.Report)
 }
 
+type gap struct{ first, last int64 }
+
+func (r *Review) noteGap(first, last uint32) error {
+	if !r.AllowRecovery {
+		return nil
+	}
+	if len(r.gaps) >= maxEntries {
+		return errors.New("превышен лимит разрывов до снимка")
+	}
+	r.gaps = append(r.gaps, gap{int64(first), int64(last)})
+	return nil
+}
+
+// Для каждой дыры в RptSeq нужен разрыв между пакетами соседних записей
+// инструмента. Один пропуск потока не оправдывает произвольные дыры.
+// Обходим только реально принятые номера, даже если RptSeq снимка огромен.
+func (r *Review) canRecover(report int64) bool {
+	if !r.AllowRecovery || len(r.gaps) == 0 {
+		return false
+	}
+	numbers := make([]int64, 0, len(r.pending)+1)
+	for n := range r.pending {
+		if n <= report {
+			numbers = append(numbers, n)
+		}
+	}
+	slices.Sort(numbers)
+	numbers = append(numbers, report+1)
+	previous, lo := r.LastReport, r.watermark
+	gaps := r.gaps
+	for _, n := range numbers {
+		next := r.start.Watermark + 1
+		if n <= report {
+			next = int64(r.pending[n].Sequence)
+			if next <= r.watermark || next < lo || next > r.start.Watermark {
+				return false
+			}
+		}
+		if n > previous+1 {
+			for len(gaps) > 0 && gaps[0].last <= lo {
+				gaps = gaps[1:]
+			}
+			if len(gaps) == 0 || gaps[0].first <= lo || gaps[0].first >= next {
+				return false
+			}
+		}
+		previous, lo = n, next
+	}
+	return true
+}
+
 func (r *Review) compare(report int64) error {
 	if r.current == nil {
 		r.FirstReport = report
@@ -139,31 +199,35 @@ func (r *Review) compare(report int64) error {
 		if report < r.LastReport {
 			return fmt.Errorf("сброс RptSeq %d → %d", r.LastReport, report)
 		}
+		var missing int64
 		for n := r.LastReport + 1; n <= report; n++ {
-			e, ok := r.pending[n]
-			if !ok {
-				return fmt.Errorf("пропуск RptSeq %d между снимками %d и %d", n, r.LastReport, report)
-			}
-			if int64(e.Sequence) <= r.watermark || int64(e.Sequence) > r.start.Watermark {
-				return fmt.Errorf("RptSeq %d: пакет %d вне границ %d–%d", n, e.Sequence, r.watermark, r.start.Watermark)
-			}
-			if err := r.current.apply(e); err != nil {
-				return fmt.Errorf("RptSeq %d, заявка %s: %w", n, e.ID, err)
-			}
-			delete(r.pending, n)
-			r.Applied++
-		}
-		if len(r.current) != len(r.assembling) {
-			return fmt.Errorf("RptSeq %d: получено %d заявок, в снимке %d", report, len(r.current), len(r.assembling))
-		}
-		for id, e := range r.assembling {
-			if actual, ok := r.current[id]; !ok || !equal(actual, e) {
-				return fmt.Errorf("RptSeq %d: расхождение заявки %s, расчёт %v, снимок %v", report, id, actual, e)
+			if _, ok := r.pending[n]; !ok {
+				missing = n
+				break
 			}
 		}
-		if report > r.LastReport {
-			r.Matched++
+		if missing != 0 {
+			if !r.canRecover(report) {
+				return fmt.Errorf("пропуск RptSeq %d между снимками %d и %d", missing, r.LastReport, report)
+			}
+			if r.Recoveries == 0 {
+				r.FirstLostReport = missing
+			}
+			r.Recoveries++
+			r.SkippedReports += report - r.LastReport
+			r.RecoveredAt = report
+			r.awaitingCheck = true
+			for n := range r.pending {
+				if n <= report {
+					delete(r.pending, n)
+				}
+			}
+		} else if err := r.verify(report); err != nil {
+			return err
 		}
+	}
+	for len(r.gaps) > 0 && r.gaps[0].last <= r.start.Watermark {
+		r.gaps = r.gaps[1:]
 	}
 	r.current = r.assembling
 	r.assembling = nil
@@ -173,7 +237,41 @@ func (r *Review) compare(report int64) error {
 	r.Orders = len(r.current)
 	return nil
 }
+
+func (r *Review) verify(report int64) error {
+	previous := r.watermark
+	for n := r.LastReport + 1; n <= report; n++ {
+		e := r.pending[n]
+		seq := int64(e.Sequence)
+		if seq <= r.watermark || seq < previous || seq > r.start.Watermark {
+			return fmt.Errorf("RptSeq %d: пакет %d вне границ %d–%d", n, e.Sequence, r.watermark, r.start.Watermark)
+		}
+		previous = seq
+		if err := r.current.apply(e); err != nil {
+			return fmt.Errorf("RptSeq %d, заявка %s: %w", n, e.ID, err)
+		}
+		delete(r.pending, n)
+		r.Applied++
+	}
+	if len(r.current) != len(r.assembling) {
+		return fmt.Errorf("RptSeq %d: получено %d заявок, в снимке %d", report, len(r.current), len(r.assembling))
+	}
+	for id, e := range r.assembling {
+		if actual, ok := r.current[id]; !ok || !equal(actual, e) {
+			return fmt.Errorf("RptSeq %d: расхождение заявки %s, расчёт %v, снимок %v", report, id, actual, e)
+		}
+	}
+	if report > r.LastReport {
+		r.Matched++
+		r.awaitingCheck = false
+	}
+	return nil
+}
+
 func (r *Review) Finish() error {
+	if r.awaitingCheck {
+		return errors.New("после восстановления нужен следующий снимок с изменениями")
+	}
 	if r.assembling != nil {
 		r.Incomplete++
 		r.assembling = nil

@@ -11,6 +11,7 @@ import (
 )
 
 const (
+	Heartbeat        = 2108
 	EquitySnapshot   = 2910
 	EquityUpdate     = 2920
 	CurrencySnapshot = 3700
@@ -238,7 +239,7 @@ func Decode(raw []byte) (Message, error) {
 	switch id {
 	case EquitySnapshot, CurrencySnapshot:
 		m.Snapshot = true
-	case EquityUpdate, CurrencyUpdate:
+	case EquityUpdate, CurrencyUpdate, Heartbeat:
 	default:
 		return m, ErrUnsupported
 	}
@@ -250,6 +251,15 @@ func Decode(raw []byte) (Message, error) {
 	}
 	m.Sequence = uint32(seq)
 	m.SendingTime = d.number(false)
+	if d.err != nil || m.SendingTime == 0 {
+		return Message{}, ErrInvalid
+	}
+	if id == Heartbeat {
+		if len(d.data) != 0 {
+			return Message{}, ErrInvalid
+		}
+		return m, nil
+	}
 	if m.Snapshot {
 		m.Watermark = d.optional(false)
 		m.Report = int64(d.number(true))
