@@ -185,15 +185,19 @@ func TestFeedDelayedResetCopy(t *testing.T) {
 	reset := incPacket(1, simba.FlagLastFragment, seqResetMsg(1))
 	binary.LittleEndian.PutUint64(reset[8:], 100)
 	empty := incPacket(1, simba.FlagLastFragment, emptyBookMsg())
+	binary.LittleEndian.PutUint64(empty[8:], 101)
 	s.HandleIncrementalPacket(reset)
 	s.HandleIncrementalPacket(empty)
-	s.HandleIncrementalPacket(incPacket(2, simba.FlagLastFragment, upd(42, 1, 1, 100, 1, simba.MDUpdateActionNew, simba.MDEntryTypeBid)))
+	update := incPacket(2, simba.FlagLastFragment, upd(42, 1, 1, 100, 1, simba.MDUpdateActionNew, simba.MDEntryTypeBid))
+	binary.LittleEndian.PutUint64(update[8:], 102)
+	s.HandleIncrementalPacket(update)
 	s.HandleIncrementalPacket(reset)
 	s.HandleIncrementalPacket(empty)
 	if next, _ := s.FeedExpected(); next != 3 || e.OrderCount() != 1 || s.Stats().SequenceResets != 1 {
 		t.Fatal(s.Stats())
 	}
 	binary.LittleEndian.PutUint64(reset[8:], 200)
+	binary.LittleEndian.PutUint64(empty[8:], 201)
 	s.HandleIncrementalPacket(reset)
 	s.HandleIncrementalPacket(empty)
 	if e.OrderCount() != 0 || s.Stats().SequenceResets != 2 {
@@ -226,5 +230,23 @@ func BenchmarkFeedInOrder(b *testing.B) {
 	for i := uint32(1); b.Loop(); i++ {
 		binary.LittleEndian.PutUint32(p, i)
 		s.HandleIncrementalPacket(p)
+	}
+}
+
+func TestDelayedDeltaFromBeforeReset(t *testing.T) {
+	s, e := liveSession(t, FeedConfig{})
+	emit := func(packet []byte, stamp uint64) {
+		binary.LittleEndian.PutUint64(packet[8:], stamp)
+		s.HandleIncrementalPacket(packet)
+	}
+	emit(incPacket(1, simba.FlagLastFragment, seqResetMsg(1)), 100)
+	emit(incPacket(1, simba.FlagLastFragment, emptyBookMsg()), 101)
+	bid := func(px int64) []byte {
+		return incPacket(2, simba.FlagLastFragment, upd(42, 1, 1, px, 1, simba.MDUpdateActionNew, simba.MDEntryTypeBid))
+	}
+	emit(bid(90), 90)
+	emit(bid(102), 102)
+	if px, _, ok := e.BestBid(); !ok || px != 102 {
+		t.Errorf("после Reset bid=%v ok=%v, ожидали 102", px, ok)
 	}
 }

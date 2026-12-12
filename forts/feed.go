@@ -87,7 +87,7 @@ func (s *BookSession) HandleIncrementalPacket(buf []byte) {
 		sent := packet.Header().SendingTime
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if sent != 0 && sent <= s.feed.lastReset {
+		if s.feed.lastReset != 0 && sent <= s.feed.lastReset {
 			s.stats.IncDuplicates++
 			s.metricInc(s.metrics.dups)
 			return
@@ -108,6 +108,16 @@ func (s *BookSession) HandleIncrementalPacket(buf []byte) {
 // feedAcceptLocked copies only datagrams held for reordering.
 func (s *BookSession) feedAcceptLocked(seq uint32, buf []byte) {
 	var f *feedState = &s.feed
+	// Номер мог повториться после Reset. Проверка общая для UDP и Replay
+	// и предшествует изменению очереди и ожидаемого номера.
+	if f.lastReset != 0 {
+		packet, err := simba.ParsePacket(buf, 0)
+		if err != nil || packet.Header().SendingTime < f.lastReset {
+			s.stats.IncDuplicates++
+			s.metricInc(s.metrics.dups)
+			return
+		}
+	}
 	if !f.have {
 		f.have = true
 		f.expected = seq

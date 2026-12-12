@@ -110,7 +110,8 @@ func (r *Review) Feed(m Message) error {
 		}
 		return nil
 	}
-	if r.assembling != nil && (m.First || m.Sequence != r.next || m.Board != r.Board || m.Symbol != r.Symbol || m.Report != r.start.Report || m.Watermark != r.start.Watermark || m.TradingStatus != r.start.TradingStatus || m.SecurityStatus != r.start.SecurityStatus) {
+	wasAssembling := r.assembling != nil
+	if wasAssembling && (m.First || m.Sequence != r.next || m.Board != r.Board || m.Symbol != r.Symbol || m.Report != r.start.Report || m.Watermark != r.start.Watermark || m.TradingStatus != r.start.TradingStatus || m.SecurityStatus != r.start.SecurityStatus) {
 		r.Incomplete++
 		r.assembling = nil
 	}
@@ -123,6 +124,10 @@ func (r *Review) Feed(m Message) error {
 		r.empty = false
 	}
 	if r.assembling == nil {
+		// Продолжение целевого W без начала также лишает доверия прежнюю фазу.
+		if !wasAssembling {
+			r.Incomplete++
+		}
 		return nil
 	}
 	if len(m.Entries) == 0 || m.Watermark < 0 {

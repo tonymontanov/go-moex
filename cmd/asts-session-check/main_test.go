@@ -247,3 +247,16 @@ func TestConflictingLogoutStatus(t *testing.T) {
 		t.Fatal("два статуса в подтверждении выхода", err)
 	}
 }
+
+func TestAdminFrameRequiresSendingTimeAndReplayOrigin(t *testing.T) {
+	stamp := "20261210-11:00:00.000"
+	for _, raw := range [][]byte{
+		fix.Encode("FROM", "TO", 1, "bad", fix.NewMessage("0")),
+		fix.Encode("FROM", "TO", 1, stamp, fix.NewMessage("0").SetStr(43, "Y")),
+		fix.Encode("FROM", "TO", 1, stamp, fix.NewMessage("0").SetStr(43, "Y").SetStr(122, "20261210-11:01:00.000")),
+	} {
+		if _, err := parseAdminFrame(raw); err == nil {
+			t.Fatal("принят неверный заголовок")
+		}
+	}
+}

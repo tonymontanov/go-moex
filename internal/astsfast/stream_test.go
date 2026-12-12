@@ -247,3 +247,21 @@ func TestBookExpiresBetweenPolls(t *testing.T) {
 		t.Fatal(v, err)
 	}
 }
+
+func TestOrphanSnapshotFragmentInvalidatesVerifiedBook(t *testing.T) {
+	s, at := streamWithBook(t)
+	l := s.lines
+	l.stats(snapshots).last = 10
+	m := Message{Sequence: 12, SendingTime: phaseClock, Template: CurrencySnapshot, Snapshot: true, Symbol: l.book.Symbol, Board: l.book.Board, First: false, Last: true, SecurityStatus: 18, TradingStatus: 100, Report: 3, Watermark: 104, Entries: []Entry{row(3, "a", 0, 10)}}
+	l.queue = append(l.queue, &packet{key: packetKey{feed: snapshots, seq: 12, stamp: phaseClock}, msg: m, lines: 1, received: at})
+	v, err := s.Poll(at.Add(20 * time.Millisecond))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l.stats(snapshots).Missing != 1 {
+		t.Fatal("не воспроизведён пропуск OLS")
+	}
+	if v.Book != nil {
+		t.Errorf("после потери начала W state=%s book=%v incomplete=%d", v.State, v.Book.Report, l.book.Incomplete)
+	}
+}

@@ -147,7 +147,30 @@ func parseAdminFrame(raw []byte) (*fix.Message, error) {
 	if e != nil || fix.VerifyChecksum(raw, m) != nil {
 		return nil, badFrame
 	}
+	stamp, _ := m.GetStr(52)
+	poss, hasPoss := m.GetStr(43)
+	orig, hasOrig := m.GetStr(122)
+	sent, ok := adminTime(stamp)
+	if !ok || (hasPoss && poss != "N" && poss != "Y") || hasOrig != (poss == "Y") {
+		return nil, badFrame
+	}
+	if hasOrig {
+		initial, ok := adminTime(orig)
+		if !ok || initial.After(sent) {
+			return nil, badFrame
+		}
+	}
 	return m, nil
+}
+
+func adminTime(value string) (time.Time, bool) {
+	const layout = "20060102-15:04:05"
+	t, err := time.Parse(layout, value)
+	switch len(value) - len(layout) {
+	case 0, 4, 7, 10:
+		return t, err == nil && !strings.Contains(value, ",")
+	}
+	return time.Time{}, false
 }
 func reason(e error) string {
 	var ne net.Error

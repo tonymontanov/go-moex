@@ -193,7 +193,7 @@ func (r *positionReview) scan(input io.Reader, copySide bool) error {
 		if v["15"] != "" && v["15"] != p.Quote {
 			return errors.New("currency_mismatch")
 		}
-		if copySide && v["11"] == "N/A" && known {
+		if copySide && v["11"] == "N/A" && known && v["150"] != "4" {
 			v["11"] = prior.clientRef
 		}
 		stream.last = prior
@@ -245,7 +245,7 @@ func (r *positionReview) compare(trade, dc io.Reader) string {
 		return "snapshot_scope_or_time_mismatch"
 	}
 	peer, _ := fillPeers(p.Market)
-	if !valid(p.TradeRecipient) || !valid(p.CopyRecipient) || peer == "" || !valid(p.Account) || !valid(p.Firm) || !valid(p.Symbol) || !valid(p.Board) || !valid(p.Unit) || !valid(p.Quote) || p.Unit == p.Quote || (p.Market == equity.name && p.Symbol != p.Unit) {
+	if !valid(p.TradeRecipient) || !valid(p.CopyRecipient) || peer == "" || !valid(p.Account) || !valid(p.Client) || !valid(p.Firm) || !valid(p.Symbol) || !valid(p.Board) || !valid(p.Unit) || !valid(p.Quote) || p.Unit == p.Quote || (p.Market == equity.name && p.Symbol != p.Unit) {
 		return "invalid_scope"
 	}
 	if p.Market == currency.name && (len(p.Unit) != 3 || len(p.Quote) != 3 || !strings.HasPrefix(p.Symbol, p.Unit+p.Quote)) {

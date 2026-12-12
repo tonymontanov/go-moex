@@ -257,6 +257,9 @@ func (s *fillStream) checkFill(v map[string]string, date string) (orderFill, err
 	}
 	previous := new(big.Rat)
 	if s.last.status != "" {
+		if stamp.Before(s.last.executed) {
+			return fill, errors.New("execution_time_regressed")
+		}
 		previous.SetString(s.last.cumulative)
 		if (s.last.status != "1" && s.last.status != "0") || priorScope != scope {
 			return fill, errors.New("order_changed")

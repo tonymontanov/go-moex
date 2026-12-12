@@ -98,6 +98,17 @@ func TestPositionReview(t *testing.T) {
 					t.Fatal(res)
 				}
 			}
+			t.Run("missing_client", func(t *testing.T) {
+				original := a
+				defer func() { a = original }()
+				a.Client = ""
+				a.Orders = map[string]workingOrder{}
+				end := a
+				end.AsOf = b.AsOf
+				end.TradeSeq++
+				end.CopySeq++
+				check(t, end, frame(false, 5, "56", false, nil), frame(true, 82, "56", false, nil), "invalid_scope")
+			})
 			t.Run("two_orders_and_restart", func(t *testing.T) { check(t, b, trade, dc, "matched_position") })
 			for name, change := range map[string]func(*positionSnapshot){
 				"position_mismatch":               func(s *positionSnapshot) { s.Units = "109" },
@@ -158,7 +169,10 @@ func TestPositionReview(t *testing.T) {
 				end.TradeSeq++
 				end.CopySeq++
 				cancel := map[int]string{150: "4", 39: "4", 32: "", 31: "", 151: "0", 17: "CANCEL"}
-				check(t, end, join(trade, frame(false, 8, "55", false, cancel)), join(dc, frame(true, 85, "55", false, cancel)), "matched_position")
+				cancel[11] = "CXL-1"
+				tx := join(trade, frame(false, 8, "55", false, cancel))
+				cancel[11] = "N/A"
+				check(t, end, tx, join(dc, frame(true, 85, "55", false, cancel)), "matched_position")
 			})
 			t.Run("new_order", func(t *testing.T) {
 				end := b
