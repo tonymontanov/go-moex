@@ -54,13 +54,14 @@ type FeedConfig struct {
 }
 
 type feedState struct {
-	have           bool
-	expected       uint32
-	pending        map[uint32][]byte
-	minPend        uint32 // smallest key in pending (0 when empty).
-	timer          *time.Timer
-	replayInFlight bool
-	replayCancel   context.CancelFunc
+	have         bool
+	lastReset    uint64
+	expected     uint32
+	pending      map[uint32][]byte
+	minPend      uint32 // smallest key in pending (0 when empty).
+	timer        *time.Timer
+	replayCtx    context.Context
+	replayCancel context.CancelFunc
 }
 
 func (s *BookSession) feedInit() {
@@ -80,23 +81,32 @@ func (s *BookSession) feedInit() {
 // Incremental feed (either leg). Exposed for replay/testing.
 func (s *BookSession) HandleIncrementalPacket(buf []byte) {
 	if newSeq, isReset := simba.SequenceResetIn(buf); isReset {
+		// SequenceResetIn уже проверил заголовок. Вторая линия может
+		// прислать копию сброса после начала новой нумерации.
+		packet, _ := simba.ParsePacket(buf, 0)
+		sent := packet.Header().SendingTime
 		s.mu.Lock()
+		defer s.mu.Unlock()
+		if sent != 0 && sent <= s.feed.lastReset {
+			s.stats.IncDuplicates++
+			s.metricInc(s.metrics.dups)
+			return
+		}
+		s.feed.lastReset = sent
 		s.feedResetLocked()
 		s.onSequenceReset(newSeq)
 		s.feed.have, s.feed.expected = true, newSeq
 		s.notifyChangedLocked()
-		s.mu.Unlock()
 		return
 	}
 	var seq uint32 = simba.PacketHeaderSeq(buf)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.feedAcceptLocked(seq, buf, false)
+	s.feedAcceptLocked(seq, buf)
 }
 
-// feedAcceptLocked routes one packet through the reorder buffer. copied
-// tells whether buf is already owned by the session (replay/pending).
-func (s *BookSession) feedAcceptLocked(seq uint32, buf []byte, copied bool) {
+// feedAcceptLocked copies only datagrams held for reordering.
+func (s *BookSession) feedAcceptLocked(seq uint32, buf []byte) {
 	var f *feedState = &s.feed
 	if !f.have {
 		f.have = true
@@ -115,26 +125,17 @@ func (s *BookSession) feedAcceptLocked(seq uint32, buf []byte, copied bool) {
 			s.stats.IncDuplicates++
 			return
 		}
-		if len(f.pending) >= s.cfg.Feed.MaxPending {
-			s.feedSkipGapLocked("pending buffer overflow")
-			if seq == f.expected {
-				s.processIncrementalLocked(buf)
-				f.expected = seq + 1
-				s.feedDrainLocked()
-				return
-			}
-		}
-		if copied {
-			f.pending[seq] = buf
-		} else {
-			f.pending[seq] = append([]byte(nil), buf...)
-		}
+		f.pending[seq] = append([]byte(nil), buf...)
 		if f.minPend == 0 || seq < f.minPend {
 			f.minPend = seq
 		}
-		if f.timer == nil && !f.replayInFlight {
-			f.timer = time.AfterFunc(s.cfg.Feed.GapTimeout, s.onGapTimeout)
+		// Сначала учитываем пришедший номер: он может предшествовать
+		// всей очереди, и тогда именно с него надо продолжить.
+		if len(f.pending) > s.cfg.Feed.MaxPending {
+			s.feedSkipGapLocked("pending buffer overflow")
+			return
 		}
+		s.armGapTimerLocked()
 	}
 }
 
@@ -158,24 +159,45 @@ func (s *BookSession) feedDrainLocked() {
 			f.minPend = k
 		}
 	}
-	if len(f.pending) == 0 && f.timer != nil {
+	// expected сдвинулся. Дадим второй линии полный интервал уже
+	// для следующего пропуска, даже если его заметили перед тайм-аутом.
+	if f.timer != nil {
 		f.timer.Stop()
 		f.timer = nil
 	}
+	if len(f.pending) != 0 {
+		s.armGapTimerLocked()
+	}
 }
 
-// onGapTimeout — the gap [expected, minPend) is missing on both feeds.
-func (s *BookSession) onGapTimeout() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+// Следующий разрыв может остаться в очереди даже без новых пакетов UDP.
+func (s *BookSession) armGapTimerLocked() {
+	f := &s.feed
+	if f.timer != nil || f.replayCtx != nil {
+		return
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(s.cfg.Feed.GapTimeout, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		// Stop мог застать уже запущенный обработчик до захвата блокировки.
+		if f.timer != timer {
+			return
+		}
+		f.timer = nil
+		s.onGapTimeoutLocked()
+	})
+	f.timer = timer
+}
+
+func (s *BookSession) onGapTimeoutLocked() {
 	var f *feedState = &s.feed
-	f.timer = nil
 	if len(f.pending) == 0 || f.minPend <= f.expected {
 		s.feedDrainLocked()
 		return
 	}
 	var beg, end uint32 = f.expected, f.minPend - 1
-	if s.cfg.Feed.Replayer != nil && !f.replayInFlight && end-beg+1 <= simba.ReplayMaxPackets {
+	if s.cfg.Feed.Replayer != nil && end-beg+1 <= simba.ReplayMaxPackets {
 		s.startReplayLocked(beg, end)
 		return
 	}
@@ -184,13 +206,12 @@ func (s *BookSession) onGapTimeout() {
 
 func (s *BookSession) startReplayLocked(beg, end uint32) {
 	var f *feedState = &s.feed
-	f.replayInFlight = true
 	s.stats.Replays++
 	s.metricInc(s.metrics.replays)
 	var ctx context.Context
 	var cancel context.CancelFunc
 	ctx, cancel = context.WithTimeout(context.Background(), s.cfg.Feed.ReplayTimeout)
-	f.replayCancel = cancel
+	f.replayCtx, f.replayCancel = ctx, cancel
 	s.logger.Warn("forts: Incremental feed gap, requesting TCP replay", moex.Int("from", int64(beg)), moex.Int("to", int64(end)))
 	go func() {
 		defer cancel()
@@ -198,15 +219,22 @@ func (s *BookSession) startReplayLocked(beg, end uint32) {
 		var err error
 		res, err = s.cfg.Feed.Replayer.Replay(ctx, beg, end, func(buf []byte) {
 			var seq uint32 = simba.PacketHeaderSeq(buf)
-			var copy []byte = append([]byte(nil), buf...)
+			if seq < beg || seq > end {
+				return
+			}
 			s.mu.Lock()
-			s.feedAcceptLocked(seq, copy, true)
-			s.mu.Unlock()
+			defer s.mu.Unlock()
+			if f.replayCtx == ctx && ctx.Err() == nil {
+				s.feedAcceptLocked(seq, buf)
+			}
 		})
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		f.replayInFlight = false
-		f.replayCancel = nil
+		// Смена нумерации или остановка.
+		if f.replayCtx != ctx {
+			return
+		}
+		f.replayCtx, f.replayCancel = nil, nil
 		if err != nil {
 			s.stats.ReplayFailures++
 			s.metricInc(s.metrics.replayFailures)
@@ -214,8 +242,8 @@ func (s *BookSession) startReplayLocked(beg, end uint32) {
 		} else {
 			s.stats.ReplayedPackets += uint64(res.Packets)
 		}
-		if len(f.pending) > 0 && f.minPend > f.expected {
-			// Still missing something: give up on the remainder.
+		if f.expected <= end && len(f.pending) > 0 && f.minPend > f.expected {
+			// Пропускаем только остаток запрошенного диапазона.
 			s.feedSkipGapLocked("after replay")
 		} else {
 			s.feedDrainLocked()
@@ -238,7 +266,11 @@ func (s *BookSession) feedSkipGapLocked(reason string) {
 	s.logger.Warn("forts: Incremental feed gap declared lost", moex.Int("from", int64(f.expected)), moex.Int("to", int64(f.minPend-1)), moex.Int("pending", int64(len(f.pending))))
 	f.expected = f.minPend
 	s.lossWindow = true
-	s.lossWindowCycles = 0
+	s.lossCycleStarted = false
+	s.lossThrough = f.expected - 1
+	for _, b := range s.books {
+		b.lossChecked = false
+	}
 	s.ensureSnapshotListenerLocked()
 	s.feedDrainLocked()
 }
@@ -256,6 +288,7 @@ func (s *BookSession) feedResetLocked() {
 	}
 	if f.replayCancel != nil {
 		f.replayCancel()
+		f.replayCtx, f.replayCancel = nil, nil
 	}
 }
 
