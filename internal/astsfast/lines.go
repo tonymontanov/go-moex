@@ -233,6 +233,9 @@ func (l *Lines) emit() error {
 		}
 	}
 	if l.Reference != nil {
+		if m.First && m.Board == l.book.Board && m.Symbol == l.book.Symbol {
+			l.Reference.atFirst = l.Reference.Latest
+		}
 		if err := l.Reference.checkPrices(m, l.book); err != nil {
 			return fmt.Errorf("кадр %d: %w", p.frame, err)
 		}
@@ -242,6 +245,7 @@ func (l *Lines) emit() error {
 		return fmt.Errorf("кадр %d: %w", p.frame, err)
 	}
 	if l.Reference != nil && before != l.book.Snapshots {
+		l.Reference.atSnapshot = l.Reference.atFirst
 		if l.Reference.SnapshotStatuses == nil {
 			l.Reference.SnapshotStatuses = make(map[int64]uint64)
 		}

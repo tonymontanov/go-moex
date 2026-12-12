@@ -49,6 +49,8 @@ func (b book) apply(e Entry) error {
 // Review сравнивает только подтверждённые границы двух полных снимков.
 // Обновления вне интервала остаются за пределами доказанной последовательности.
 type Review struct {
+	lastTime                   uint64
+	lastStatus, lastConnection int64
 	// Без явного выбора восстановления пропуск RptSeq всегда завершает проверку.
 	AllowRecovery                                       bool `json:"-"`
 	Recoveries                                          int
@@ -232,6 +234,7 @@ func (r *Review) compare(report int64) error {
 	r.current = r.assembling
 	r.assembling = nil
 	r.Snapshots++
+	r.lastTime, r.lastStatus, r.lastConnection = r.start.SendingTime, r.start.SecurityStatus, r.start.TradingStatus
 	r.LastReport = report
 	r.watermark = r.start.Watermark
 	r.Orders = len(r.current)

@@ -6,6 +6,23 @@ module addition, refactor) per project convention — see repository root
 "why is this weird" questions are answered here rather than re-litigated
 in code comments.
 
+## 12 декабря 2026 — архивное наблюдение ASTS
+
+Для воспроизведения укажите в D каталог публичных записей из раздела ниже.
+Команды выдают по одному документу профиля `asts-replay-v1` для сборки MOEX.
+
+```sh
+research-run -- go run ./cmd/asts-fast-review -observation -market equity -board TQBR -symbol MGNT -pcap "$D/dump-eq_09_49-10_05.pcap.gz" > MGNT.json
+research-run -- go run ./cmd/asts-fast-review -observation -market currency -board CETS -symbol GLDRUB_TOM -pcap "$D/dump-cur_09_45-10_15.cap.gz" > GLDRUB_TOM.json
+```
+
+Сверены RptSeq 101523 и 36016. Время UTC и параметры инструмента относятся
+к началу последнего полного снимка W. До пяти цен на сторону, количество
+суммируется по открытым заявкам, десятичные значения передаются строками.
+Обновления после снимка не входят в книгу. Пропуски общего канала OLR
+учитываются отдельно от сверки символа. При `-strict-lines` непарная запись
+не порождает документ. Архив не подтверждает текущую торговую фазу или счёт.
+
 ## 12 декабря 2026 — справочник, статусы и поиск разрывов ASTS
 
 Для воспроизведения укажите каталог двух публичных архивов из раздела ниже в `D`. Параметры относятся к [шаблонам октября 2025 года](https://ftp.moex.com/pub/FAST/ASTS/template/FIX50SP2-2025-Oct.xml) и [Production2](https://ftp.moex.com/pub/FAST/ASTS/config/config_production2.xml).

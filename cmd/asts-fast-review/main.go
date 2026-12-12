@@ -72,23 +72,40 @@ func main() {
 	audit := flag.Bool("audit-reports", false, "найти пропуски RptSeq по всем инструментам OLR")
 	reference := flag.Bool("reference", false, "проверить полный цикл справочника IDF и события ISF")
 	strict := flag.Bool("strict-lines", false, "требовать совпадающие копии A/B и отсутствие разрывов в каждом выбранном потоке")
+	export := flag.Bool("observation", false, "вывести архивный срез для наблюдения в ядре MOEX")
 	flag.Parse()
 	if *audit {
 		r.Audit = &astsfast.ReportAudit{}
 	}
-	if *reference {
+	if *reference || *export {
 		r.Reference = &astsfast.Reference{}
 	}
 	if err := r.run(*path); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	if err := json.NewEncoder(os.Stdout).Encode(r); err != nil {
+	rejectLines := *strict && (!r.Lines.CompletePair() || r.Reference != nil && !r.Reference.CompletePair())
+	const lineError = "нет парных пакетов A/B или есть пропуск в объединённом потоке"
+	// Отчёт полезен и при отказе. Снимок для импорта в этом случае не выдаём.
+	if *export && rejectLines {
+		fmt.Fprintln(os.Stderr, lineError)
+		os.Exit(1)
+	}
+	var result any = r
+	if *export {
+		view, err := r.Export(r.Market, r.Reference, r.Lines)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		result = view
+	}
+	if err := json.NewEncoder(os.Stdout).Encode(result); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	if *strict && (!r.Lines.CompletePair() || r.Reference != nil && !r.Reference.CompletePair()) {
-		fmt.Fprintln(os.Stderr, "нет парных пакетов A/B или есть пропуск в объединённом потоке")
+	if rejectLines {
+		fmt.Fprintln(os.Stderr, lineError)
 		os.Exit(1)
 	}
 }

@@ -1,0 +1,91 @@
+package astsfast
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"time"
+
+	"github.com/shopspring/decimal"
+)
+
+// Observation — переносимый архивный срез. Здесь нет реквизитов и сведений о счёте.
+type Observation struct {
+	Profile            string          `json:"profile"`
+	Source             string          `json:"source"`
+	TradingEnabled     bool            `json:"trading_enabled"`
+	Market             string          `json:"market"`
+	Symbol             string          `json:"symbol"`
+	Board              string          `json:"board"`
+	SnapshotAt         time.Time       `json:"snapshot_at"`
+	Report             int64           `json:"report"`
+	Status             int64           `json:"status"`
+	Lot                decimal.Decimal `json:"lot"`
+	Divider            int64           `json:"divider"`
+	Tick               decimal.Decimal `json:"tick"`
+	Currency           string          `json:"currency"`
+	SettlementCurrency string          `json:"settlement_currency"`
+	Bids               []Level         `json:"bids"`
+	Asks               []Level         `json:"asks"`
+	Matched            int             `json:"matched"`
+	Applied            int             `json:"applied"`
+	Tail               int             `json:"unverified_tail"`
+	Missing            uint64          `json:"stream_missing"`
+}
+
+type Level struct {
+	Price    decimal.Decimal `json:"price"`
+	Quantity decimal.Decimal `json:"quantity"`
+}
+
+func levels(side map[string]Level, direction int) []Level {
+	result := make([]Level, 0, len(side))
+	for _, l := range side {
+		result = append(result, l)
+	}
+	slices.SortFunc(result, func(a, b Level) int { return direction * a.Price.Cmp(b.Price) })
+	return result[:min(5, len(result))]
+}
+
+// Export использует только последний сверенный снимок и параметры,
+// известные к его началу. Хвост потока остаётся за пределами книги.
+func (r *Review) Export(market string, ref *Reference, lines LineReport) (Observation, error) {
+	var out Observation
+	if r.Matched == 0 || r.Recoveries != 0 || r.Incomplete != 0 || r.assembling != nil || ref == nil || ref.atSnapshot == nil || r.lastStatus != 17 || r.lastConnection != 100 {
+		return out, errors.New("для экспорта нужен сверенный снимок нормальных торгов с полным справочником")
+	}
+	d := ref.atSnapshot
+	stamp := fmt.Sprintf("%018d", r.lastTime)
+	at, err := time.Parse("060102150405.000000", stamp[:12]+"."+stamp[12:])
+	if err != nil {
+		return out, err
+	}
+	bids, asks := map[string]Level{}, map[string]Level{}
+	for _, e := range r.current {
+		if e.Status == "T" {
+			continue
+		}
+		if e.Status != "O" || !e.Price.Mod(d.Tick).IsZero() {
+			return out, errors.New("неизвестный статус заявки или неверный шаг цены")
+		}
+		side := bids
+		if e.Kind == "1" {
+			side = asks
+		}
+		k := e.Price.String()
+		side[k] = Level{e.Price, side[k].Quantity.Add(e.Quantity)}
+	}
+	out = Observation{
+		Profile: "asts-replay-v1", Source: "asts_fast_archive",
+		Market: market, Symbol: r.Symbol, Board: r.Board,
+		SnapshotAt: at, Report: r.LastReport, Status: r.lastStatus,
+		Lot: d.RoundLot, Divider: d.LotDivider, Tick: d.Tick,
+		Currency: d.Currency, SettlementCurrency: d.SettlementCurrency,
+		Bids: levels(bids, -1), Asks: levels(asks, 1),
+		Matched: r.Matched, Applied: r.Applied, Tail: r.Tail(), Missing: lines.Updates.Missing,
+	}
+	if len(out.Bids) == 0 || len(out.Asks) == 0 || !out.Bids[0].Price.LessThan(out.Asks[0].Price) {
+		return Observation{}, errors.New("нет двусторонней книги с положительным спредом")
+	}
+	return out, nil
+}
