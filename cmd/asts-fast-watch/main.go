@@ -91,7 +91,11 @@ func watch(ctx context.Context) error {
 	interval := flag.Duration("interval", time.Second, "период отчётов")
 	capture := flag.String("pcap", "", "путь к локальной записи Production2")
 	groups := flag.String("groups", "", "путь к JSON с назначениями восьми групп UDP")
+	metricsAddr := flag.String("metrics-listen", "", "HTTP /metrics для UDP, только loopback IP:порт")
 	flag.Parse()
+	if *metricsAddr != "" && *capture != "" {
+		return errors.New("метрики доступны только в режиме UDP")
+	}
 	if (*groups == "") == (*capture == "") || *interval <= 0 || *interval >= c.Silence || *interval >= c.MaxSnapshotAge || flag.NArg() != 0 {
 		return errors.New("выберите один из -pcap и -groups, укажите положительный период меньше сроков свежести")
 	}
@@ -123,7 +127,14 @@ func watch(ctx context.Context) error {
 	if dec.Decode(new(any)) != io.EOF {
 		return errors.New("данные после списка подписок")
 	}
-	return fast.Run(ctx, c, subs, *interval, send)
+	if *metricsAddr == "" {
+		return fast.Run(ctx, c, subs, *interval, send)
+	}
+	m := &monitor{interval: *interval}
+	c.Metrics = m
+	return serveMetrics(ctx, *metricsAddr, m, func(ctx context.Context) error {
+		return fast.Run(ctx, c, subs, *interval, func(v fast.View) error { m.update(v); return send(v) })
+	})
 }
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

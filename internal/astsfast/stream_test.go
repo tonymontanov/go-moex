@@ -199,3 +199,51 @@ func TestUnresolvedGapHidesBook(t *testing.T) {
 		})
 	}
 }
+
+func TestQueueDoesNotRefreshLine(t *testing.T) {
+	s, at := testStream(t)
+	dst := logical(t, "OLR", "B")
+	if err := s.FeedReceived(at.Add(150*time.Millisecond), at, dst, heartbeat(1, phaseClock)); err != nil {
+		t.Fatal(err)
+	}
+	v, err := s.Poll(at.Add(150 * time.Millisecond))
+	if err != nil || v.Pending != 0 || !v.Channels[0].UntilB.Equal(at.Add(time.Second)) {
+		t.Fatal(v, err)
+	}
+	v, err = s.Poll(at.Add(time.Second))
+	if err != nil || v.State != "stale" || v.Resets != 1 || v.Channels[0].B {
+		t.Fatal(v, err)
+	}
+	if err := s.FeedReceived(v.At, v.At.Add(-time.Millisecond), dst, heartbeat(2, phaseClock+999000)); err != nil {
+		t.Fatal(err)
+	}
+	v, err = s.Poll(v.At)
+	if err != nil || v.Channels[0].B || v.Pending != 0 {
+		t.Fatal(v, err)
+	}
+}
+
+func TestFirstPacketAfterSilence(t *testing.T) {
+	s, at := testStream(t)
+	dst := logical(t, "ISF", "B")
+	if err := s.Feed(at, dst, heartbeat(1, phaseClock)); err != nil {
+		t.Fatal(err)
+	}
+	received := at.Add(1100 * time.Millisecond)
+	now := received.Add(time.Millisecond)
+	if err := s.FeedReceived(now, received, dst, heartbeat(2, phaseClock+1100000)); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := s.Poll(now); err != nil || v.Resets != 1 || !v.Channels[3].B || v.Pending != 1 {
+		t.Fatal(v, err)
+	}
+}
+
+func TestBookExpiresBetweenPolls(t *testing.T) {
+	s, at := streamWithBook(t)
+	s.seen[updates][0] = at.Add(-time.Second + time.Millisecond)
+	v, err := s.Poll(at)
+	if err != nil || v.Book == nil || !v.Book.ValidUntil.Equal(at.Add(time.Millisecond)) {
+		t.Fatal(v, err)
+	}
+}

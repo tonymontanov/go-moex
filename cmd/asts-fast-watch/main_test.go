@@ -2,6 +2,7 @@ package main
 
 import (
 	"flag"
+	"io"
 	"net/netip"
 	"testing"
 	"time"
@@ -69,15 +70,25 @@ func TestPublishedStream(t *testing.T) {
 // В архиве только A. Дублируем пакеты в памяти на B. После первой
 // публикации убираем целевое обновление на A, затем на обеих линиях.
 func TestPublishedLoss(t *testing.T) {
-	if *currencyCapture == "" {
+	t.Run("GLDRUB_TOM", func(t *testing.T) { checkLoss(t, archiveConfig(), *currencyCapture) })
+	t.Run("MGNT", func(t *testing.T) {
+		c := archiveConfig()
+		c.Market, c.Board, c.Symbol = "equity", "TQBR", "MGNT"
+		checkLoss(t, c, *equityCapture)
+	})
+}
+
+func checkLoss(t *testing.T, c fast.Config, path string) {
+	if path == "" {
 		t.Skip("нет архива")
 	}
-	c := archiveConfig()
+	metrics := &monitor{interval: time.Second}
+	c.Metrics = metrics
 	s, err := fast.New(c)
 	if err != nil {
 		t.Fatal(err)
 	}
-	src, err := pcap.Open(*currencyCapture, "")
+	src, err := pcap.Open(path, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,9 +101,37 @@ func TestPublishedLoss(t *testing.T) {
 	olr, _ := fast.Destination(c.Market, "OLR", "A")
 	var next time.Time
 	var lost int64
-	stage := 0
+	const (
+		waitBook = iota
+		loseA
+		waitB
+		loseBoth
+		waitGap
+		waitBase
+		waitCheck
+	)
+	stage := waitBook
 	for {
 		p, err := src.Reader.Next()
+		// У MGNT в записи остался лишь один полный W и естественный
+		// пропуск OLR. Молчание после EOF прерывает незавершённую сверку.
+		if err == io.EOF && c.Market == "equity" && stage == waitCheck {
+			v, err := s.Poll(next.Add(c.Holdback))
+			if err != nil || v.Book != nil || v.State != "waiting" || v.RecoveringSince == nil || v.Channels[0].Missing != 2 {
+				t.Fatal(v, err)
+			}
+			for range 2 {
+				v, err = s.Poll(next.Add(c.Silence))
+				if err != nil || v.Book != nil || v.State != "stale" || v.RecoveringSince != nil || v.Resets != 1 {
+					t.Fatal(v, err)
+				}
+			}
+			if metrics.counters[`moex_asts_fast_recovery_aborts_total{market="equity"}`].read() != 1 || metrics.counters[`moex_asts_fast_recoveries_total{market="equity"}`].read() != 0 || metrics.counters[`moex_asts_fast_resets_total{market="equity"}`].read() != 1 {
+				t.Fatal(metrics.render(v.At))
+			}
+			t.Log("до конца записи подтверждения нет, по таймеру одно прерванное восстановление")
+			return
+		}
 		if err != nil {
 			t.Fatalf("этап %d: %v", stage, err)
 		}
@@ -103,11 +142,11 @@ func TestPublishedLoss(t *testing.T) {
 				t.Fatal(v, err)
 			}
 			switch stage {
-			case 0:
+			case waitBook:
 				if v.Book != nil {
 					stage++
 				}
-			case 2:
+			case waitB:
 				if v.Channels[0].Missing != 0 {
 					t.Fatal(v)
 				}
@@ -115,28 +154,47 @@ func TestPublishedLoss(t *testing.T) {
 					stage++
 					t.Log("принято с B", lost, v.At)
 				}
-			case 4:
+			case waitGap:
 				if v.Channels[0].Missing > 0 {
-					if v.Book != nil || v.State != "waiting" {
+					if v.Book != nil || v.State != "waiting" || v.RecoveringSince == nil {
 						t.Fatal(v)
 					}
 					stage++
 					t.Log("книга снята", v.At)
 				}
-			case 5:
+			case waitBase:
 				if v.Book != nil {
 					t.Fatal("пропущена новая база", v)
 				}
 				if v.State == "baseline" && v.Recoveries == 1 {
+					if v.RecoveringSince == nil {
+						t.Fatal("слишком раннее подтверждение")
+					}
 					stage++
 					t.Log("новая база", v.At)
 				}
-			case 6:
+			case waitCheck:
 				if v.Book != nil {
-					if v.Recoveries != 1 || v.Channels[0].Missing != 1 || v.Book.VerifiedReport <= lost {
+					if c.Market != "currency" || v.Recoveries != 1 || v.Channels[0].Missing != 1 || v.Book.VerifiedReport <= lost {
 						t.Fatal(v)
 					}
-					t.Log("повторная сверка", v.Book.VerifiedReport, v.At)
+					if v.RecoveringSince != nil {
+						t.Fatal(v)
+					}
+					for _, key := range []string{
+						`moex_asts_fast_gaps_total{channel="OLR",market="currency"}`,
+						`moex_asts_fast_missing_total{channel="OLR",market="currency"}`,
+						`moex_asts_fast_recoveries_total{market="currency"}`,
+					} {
+						if metrics.counters[key].read() != 1 {
+							t.Fatal(key)
+						}
+					}
+					seconds := metrics.counters[`moex_asts_fast_recovery_seconds_total{market="currency"}`].read()
+					if seconds < 59 || seconds > 60 {
+						t.Fatal(seconds)
+					}
+					t.Log("повторная сверка", v.Book.VerifiedReport, v.At, "длительность, с", seconds)
 					return
 				}
 			}
@@ -147,7 +205,7 @@ func TestPublishedLoss(t *testing.T) {
 			continue
 		}
 		drop := false
-		if a == olr && (stage == 1 || stage == 3) {
+		if a == olr && (stage == loseA || stage == loseBoth) {
 			m, err := astsfast.Decode(p.Payload)
 			if err != nil {
 				t.Fatal(err)
@@ -167,7 +225,7 @@ func TestPublishedLoss(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if !drop || stage != 4 {
+		if !drop || stage != waitGap {
 			if err := s.Feed(p.TS, b, p.Payload); err != nil {
 				t.Fatal(err)
 			}

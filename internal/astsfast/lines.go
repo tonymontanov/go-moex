@@ -131,6 +131,9 @@ func (l *Lines) Feed(ip [4]byte, port uint16, frame uint64, raw []byte) error {
 	if ip != [4]byte{239, 195, 1, byte(port - 18000 + offset)} {
 		return nil
 	}
+	if l.stream != nil {
+		l.stream.metrics.packets[channel][line-1].Inc()
+	}
 	m, err := Decode(raw)
 	if err != nil {
 		return fmt.Errorf("кадр %d: %w", frame, err)
@@ -165,7 +168,7 @@ func (l *Lines) Feed(ip [4]byte, port uint16, frame uint64, raw []byte) error {
 	}
 	p := &packet{key: key, raw: bytes.Clone(raw), msg: m, lines: line, frame: frame}
 	if l.stream != nil {
-		p.received = l.stream.now
+		p.received = l.stream.received
 	}
 	l.pending[key] = p
 	heap.Push(&l.queue, p)
@@ -223,7 +226,11 @@ func (l *Lines) emit() error {
 		if s.FirstMissing == 0 {
 			s.FirstMissing = s.last + 1
 		}
-		s.Missing += uint64(m.Sequence - s.last - 1)
+		lost := m.Sequence - s.last - 1
+		s.Missing += uint64(lost)
+		if l.stream != nil {
+			l.stream.metrics.gap(p.key.feed, lost, l.stream.now)
+		}
 		switch p.key.feed {
 		case definitions:
 			return fmt.Errorf("кадр %d: пропуск IDF %d", p.frame, s.FirstMissing)
@@ -303,7 +310,13 @@ func (l *Lines) emit() error {
 			}
 			l.stream.lastSnapshot = at
 		}
-		return l.Reference.Phase.snapshot(m, l.book, l.Reference, l.book.Matched > matched)
+		phase := &l.Reference.Phase
+		if err := phase.snapshot(m, l.book, l.Reference, l.book.Matched > matched); err != nil {
+			return err
+		}
+		if l.stream != nil && phase.State == verified && !phase.verifiedAt.IsZero() {
+			l.stream.metrics.finish(l.stream.now, true)
+		}
 	}
 	return nil
 }

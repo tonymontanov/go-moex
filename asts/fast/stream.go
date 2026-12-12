@@ -124,8 +124,9 @@ func run(parent context.Context, c Config, subs []Subscription, interval time.Du
 		readers = append(readers, r)
 	}
 	type datagram struct {
-		dst  netip.AddrPort
-		data []byte
+		received time.Time
+		dst      netip.AddrPort
+		data     []byte
 	}
 	input := make(chan datagram, 256)
 	failed := make(chan error, len(readers))
@@ -133,7 +134,7 @@ func run(parent context.Context, c Config, subs []Subscription, interval time.Du
 		wg.Go(func() {
 			err := r.Run(ctx, func(raw []byte) {
 				select {
-				case input <- datagram{dst[i], append([]byte(nil), raw...)}:
+				case input <- datagram{time.Now(), dst[i], append([]byte(nil), raw...)}:
 				case <-ctx.Done():
 				}
 			})
@@ -144,6 +145,7 @@ func run(parent context.Context, c Config, subs []Subscription, interval time.Du
 		})
 	}
 	fail := func(cause error) error {
+		s.Abort(cause)
 		v := View{At: time.Now().UTC(), Market: c.Market, Board: c.Board, Symbol: c.Symbol, State: "failed"}
 		return errors.Join(cause, emit(v))
 	}
@@ -159,7 +161,7 @@ func run(parent context.Context, c Config, subs []Subscription, interval time.Du
 			}
 			return fail(err)
 		case p := <-input:
-			if err := s.Feed(time.Now(), p.dst, p.data); err != nil {
+			if err := s.FeedReceived(time.Now(), p.received, p.dst, p.data); err != nil {
 				return fail(err)
 			}
 		case <-clock.C:

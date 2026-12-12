@@ -10,23 +10,30 @@ import (
 	"time"
 
 	"github.com/shopspring/decimal"
+	"github.com/tonymontanov/go-moex/internal/moexmet"
 )
 
 // StreamConfig задаёт политику наблюдателя. Интервалы выбирает оператор
 // по частоте потоков, циклу W и допустимому рассогласованию часов.
 type StreamConfig struct {
+	// Metrics принимает moex.CounterFactory. При nil счётчики отключены.
+	Metrics                                                moexmet.CounterFactory
 	Market, Board, Symbol                                  string
 	Holdback, Silence, MaxSnapshotAge, MaxDelay, MaxFuture time.Duration
 }
 
 type Channel struct {
-	Name    string `json:"name"`
-	A       bool   `json:"a"`
-	B       bool   `json:"b"`
-	Missing uint64 `json:"missing"`
+	// Сроки нужны для проверки живости между двумя вызовами Poll.
+	UntilA  time.Time `json:"-"`
+	UntilB  time.Time `json:"-"`
+	Name    string    `json:"name"`
+	A       bool      `json:"a"`
+	B       bool      `json:"b"`
+	Missing uint64    `json:"missing"`
 }
 
 type StreamBook struct {
+	ValidUntil         time.Time       `json:"valid_until"`
 	SnapshotAt         time.Time       `json:"snapshot_at"`
 	VerifiedAt         time.Time       `json:"verified_at"`
 	VerifiedReport     int64           `json:"verified_report"`
@@ -43,17 +50,18 @@ type StreamBook struct {
 // StreamView не является разрешением на торговлю. Report может опережать
 // VerifiedReport: это непрерывные обновления после последней сверки.
 type StreamView struct {
-	At             time.Time   `json:"at"`
-	Market         string      `json:"market"`
-	Board          string      `json:"board"`
-	Symbol         string      `json:"symbol"`
-	State          string      `json:"state"`
-	TradingEnabled bool        `json:"trading_enabled"`
-	Channels       [4]Channel  `json:"channels"`
-	Pending        int         `json:"pending"`
-	Resets         uint64      `json:"resets"`
-	Recoveries     uint64      `json:"recoveries"`
-	Book           *StreamBook `json:"book,omitempty"`
+	RecoveringSince *time.Time  `json:"recovering_since,omitempty"`
+	At              time.Time   `json:"at"`
+	Market          string      `json:"market"`
+	Board           string      `json:"board"`
+	Symbol          string      `json:"symbol"`
+	State           string      `json:"state"`
+	TradingEnabled  bool        `json:"trading_enabled"`
+	Channels        [4]Channel  `json:"channels"`
+	Pending         int         `json:"pending"`
+	Resets          uint64      `json:"resets"`
+	Recoveries      uint64      `json:"recoveries"`
+	Book            *StreamBook `json:"book,omitempty"`
 }
 
 var streams = [...]struct {
@@ -104,6 +112,8 @@ type emitted struct {
 // Stream использует одного последовательного владельца. После ошибки
 // требуется новый экземпляр. Poll обслуживает таймер без закрытия потока.
 type Stream struct {
+	received, resetAt         time.Time
+	metrics                   streamMetrics
 	lastSnapshot              time.Time
 	queuedBytes               int
 	cfg                       StreamConfig
@@ -126,6 +136,7 @@ func NewStream(cfg StreamConfig) (*Stream, error) {
 	if err := s.start(); err != nil {
 		return nil, err
 	}
+	s.metrics.init(cfg)
 	return s, nil
 }
 
@@ -164,7 +175,7 @@ func (s *Stream) accept(k packetKey, line byte, stamp uint64, raw []byte) (bool,
 			return false, fmt.Errorf("разные данные поздней копии пакета %d", k.seq)
 		}
 		if !late && prior.lines&line == 0 {
-			s.seen[k.feed][line-1] = s.now
+			s.seen[k.feed][line-1] = s.received
 			prior.lines |= line
 			s.recent[k] = prior
 		}
@@ -177,7 +188,7 @@ func (s *Stream) accept(k packetKey, line byte, stamp uint64, raw []byte) (bool,
 		return false, fmt.Errorf("время FAST вне допуска: пакет %d, возраст %s", k.seq, age)
 	}
 	if p := s.lines.pending[k]; p == nil || p.lines&line == 0 {
-		s.seen[k.feed][line-1] = s.now
+		s.seen[k.feed][line-1] = s.received
 	}
 	return false, nil
 }
@@ -203,6 +214,13 @@ func (s *Stream) advance(now time.Time) error {
 		if (!times[0].IsZero() || !times[1].IsZero()) && now.Sub(times[0]) >= s.cfg.Silence && now.Sub(times[1]) >= s.cfg.Silence {
 			// Молчание обеих линий означает потерю контекста, включая ISF.
 			// Один heartbeat после паузы не должен оживить старую книгу.
+			deadline := times[0]
+			if times[1].After(deadline) {
+				deadline = times[1]
+			}
+			s.resetAt = deadline.Add(s.cfg.Silence)
+			s.metrics.resets.Inc()
+			s.metrics.finish(now, false)
 			s.resets++
 			return s.start()
 		}
@@ -213,6 +231,7 @@ func (s *Stream) advance(now time.Time) error {
 		if now.Sub(at) >= s.cfg.MaxSnapshotAge {
 			l.Reference.Phase.State = waiting
 			l.Reference.Phase.verifiedAt = time.Time{}
+			s.metrics.expirations.Inc()
 			s.expired = true
 		}
 	}
@@ -239,17 +258,28 @@ func (s *Stream) trim() {
 
 // Feed принимает одну датаграмму. Посторонние адреса не влияют на живость.
 func (s *Stream) Feed(now time.Time, dst netip.AddrPort, raw []byte) error {
+	return s.FeedReceived(now, now, dst, raw)
+}
+
+// FeedReceived разделяет часы обработки и приёма в очереди UDP.
+// Ожидание в очереди не увеличивает срок жизни линии.
+func (s *Stream) FeedReceived(now, received time.Time, dst netip.AddrPort, raw []byte) error {
 	if err := s.advance(now); err != nil {
-		s.fatal = err
+		s.fail(err)
 		return err
 	}
-	if !dst.Addr().Is4() {
+	if received.IsZero() || received.After(now) {
+		s.fail(errors.New("неверное время приёма UDP"))
+		return s.fatal
+	}
+	s.received = received
+	if received.Before(s.resetAt) || now.Sub(received) >= s.cfg.Silence || !dst.Addr().Is4() {
 		s.trim()
 		return nil
 	}
 	s.frame++
 	if err := s.lines.Feed(dst.Addr().As4(), dst.Port(), s.frame, raw); err != nil {
-		s.fatal = err
+		s.fail(err)
 		return err
 	}
 	s.trim()
@@ -260,19 +290,24 @@ func (s *Stream) Feed(now time.Time, dst netip.AddrPort, raw []byte) error {
 func (s *Stream) Poll(now time.Time) (StreamView, error) {
 	v := StreamView{At: now.UTC(), Market: s.cfg.Market, Board: s.cfg.Board, Symbol: s.cfg.Symbol}
 	if err := s.advance(now); err != nil {
-		s.fatal = err
+		s.fail(err)
 		v.State = "failed"
 		return v, err
 	}
 	s.trim()
 	l := s.lines
 	ref, r := l.Reference, l.book
+	if !s.metrics.since.IsZero() {
+		since := s.metrics.since.UTC()
+		v.RecoveringSince = &since
+	}
 	v.Resets, v.Recoveries, v.Pending = s.resets, s.recoveries+uint64(r.Recoveries), len(l.queue)
 	complete := true
 	for i, ch := range streams {
 		t := s.seen[ch.channel]
-		a, b := now.Sub(t[0]) < s.cfg.Silence, now.Sub(t[1]) < s.cfg.Silence
-		v.Channels[i] = Channel{ch.name, a, b, l.stats(ch.channel).Missing}
+		untilA, untilB := t[0].Add(s.cfg.Silence), t[1].Add(s.cfg.Silence)
+		a, b := !t[0].IsZero() && now.Before(untilA), !t[1].IsZero() && now.Before(untilB)
+		v.Channels[i] = Channel{Name: ch.name, A: a, B: b, Missing: l.stats(ch.channel).Missing, UntilA: untilA, UntilB: untilB}
 		complete = complete && (a || b)
 	}
 	v.State = ref.Phase.State
@@ -326,7 +361,7 @@ func (s *Stream) Poll(now time.Time) (StreamView, error) {
 	}
 	at, err := sendingTime(r.lastTime)
 	if err != nil {
-		s.fatal = err
+		s.fail(err)
 		v.State = "failed"
 		return v, err
 	}
@@ -346,7 +381,7 @@ func (s *Stream) Poll(now time.Time) (StreamView, error) {
 			return v, nil
 		}
 		if err := orders.apply(e); err != nil {
-			s.fatal = err
+			s.fail(err)
 			v.State = "failed"
 			return v, err
 		}
@@ -361,7 +396,18 @@ func (s *Stream) Poll(now time.Time) (StreamView, error) {
 	if len(r.pending) > 0 {
 		v.State = "tracking"
 	}
+	until := at.Add(s.cfg.MaxSnapshotAge)
+	for _, ch := range v.Channels {
+		deadline := ch.UntilA
+		if ch.UntilB.After(deadline) {
+			deadline = ch.UntilB
+		}
+		if deadline.Before(until) {
+			until = deadline
+		}
+	}
 	v.Book = &StreamBook{
+		ValidUntil: until.UTC(),
 		SnapshotAt: at, VerifiedAt: ref.Phase.verifiedAt,
 		VerifiedReport: r.LastReport, Report: r.LastReport + int64(len(r.pending)),
 		Tick: d.Tick, Lot: d.RoundLot, Divider: d.LotDivider,
