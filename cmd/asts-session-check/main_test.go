@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"github.com/tonymontanov/go-moex/internal/fix"
 	"net"
 	"os"
 	"os/exec"
@@ -12,7 +11,10 @@ import (
 	"slices"
 	"strconv"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/tonymontanov/go-moex/internal/fix"
 )
 
 func TestSession(t *testing.T) {
@@ -258,5 +260,74 @@ func TestAdminFrameRequiresSendingTimeAndReplayOrigin(t *testing.T) {
 		if _, err := parseAdminFrame(raw); err == nil {
 			t.Fatal("принят неверный заголовок")
 		}
+	}
+}
+
+func TestAdminFrameTimeFormat(t *testing.T) {
+	const base = "20261210-01:00:00"
+	frame := func(sent, original string) []byte {
+		m := fix.NewMessage("0")
+		if original != "" {
+			m.SetStr(43, "Y").SetStr(122, original)
+		}
+		return fix.Encode("FROM", "TO", 1, sent, m)
+	}
+	for _, suffix := range []string{"", ".000", ".123456", ".123456789"} {
+		stamp := base + suffix
+		if _, err := parseAdminFrame(frame(stamp, stamp)); err != nil {
+			t.Errorf("отклонено корректное время %q: %v", stamp, err)
+		}
+	}
+	for _, stamp := range []string{
+		"20261210-1:00:00.0000", "20261210-1:00:00.1234567", "20261210-1:00:00.1234567890",
+		base + ",123", base + ".1", base + ".1234", base + ".1234567890", "20260229-01:00:00",
+	} {
+		if _, err := parseAdminFrame(frame(stamp, "")); err != badFrame {
+			t.Errorf("принят SendingTime %q", stamp)
+		}
+		if _, err := parseAdminFrame(frame("20261210-12:00:00", stamp)); err != badFrame {
+			t.Errorf("принят OrigSendingTime %q", stamp)
+		}
+	}
+}
+
+func TestInvalidSendingTimePreservesCursor(t *testing.T) {
+	// Дата курсора не должна меняться при переходе через полночь во время теста.
+	synctest.Test(t, checkInvalidSendingTime)
+}
+
+func checkInvalidSendingTime(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	c := credentials{Sender: "TEST", Password: "fixture"}
+	if r := equity.probe(dir, c, true, 7, 3, nil, nil); r.Reason != "initialized" {
+		t.Fatal(r)
+	}
+	client, server := net.Pipe()
+	defer server.Close()
+	server.SetDeadline(time.Now().Add(2 * time.Second))
+	done := make(chan result, 1)
+	go func() {
+		done <- equity.probe(dir, c, false, 0, 0, nil, func(string) (net.Conn, error) { return client, nil })
+	}()
+	if _, err := readFrame(bufio.NewReader(server)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := server.Write(fix.Encode(equity.peer, c.Sender, 7, "20261210-1:00:00.0000", fix.NewMessage("5"))); err != nil {
+		t.Fatal(err)
+	}
+	if r := <-done; r.Reason != "invalid_frame" || r.Received != 6 {
+		t.Fatal(r)
+	}
+	store, err := openCursor(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	cursor, err := store.read(equity.scope, c.Sender)
+	if err == nil || err.Error() != "sequence_reconciliation_required" || !cursor.Pending || cursor.NextIn != 7 || cursor.NextOut != 3 {
+		t.Fatal(cursor, err)
 	}
 }

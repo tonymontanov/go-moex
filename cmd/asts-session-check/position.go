@@ -175,13 +175,14 @@ func (r *positionReview) scan(input io.Reader, copySide bool) error {
 		}
 		id := v["37"]
 		prior, known := states[id]
-		if !valid(v["1"]) || !valid(v["55"]) || !valid(v["336"]) || !valid(v["party/1"]) {
+		if !validScopeIDs(v["1"], v["55"], v["336"], v["party/1"]) {
 			return errors.New("unscoped_report")
 		}
-		if p.Client != "" && v["party/3"] == "" && v["1"] == p.Account && v["party/1"] == p.Firm && v["55"] == p.Symbol && v["336"] == p.Board {
+		sameAccountAndInstrument := v["1"] == p.Account && v["party/1"] == p.Firm && v["55"] == p.Symbol && v["336"] == p.Board
+		if sameAccountAndInstrument && !validScopeIDs(v["party/3"]) {
 			return errors.New("unscoped_report")
 		}
-		if v["1"] != p.Account || v["party/1"] != p.Firm || v["party/3"] != p.Client || v["55"] != p.Symbol || v["336"] != p.Board {
+		if !sameAccountAndInstrument || v["party/3"] != p.Client {
 			if known {
 				return errors.New("order_scope_changed")
 			}
@@ -245,7 +246,8 @@ func (r *positionReview) compare(trade, dc io.Reader) string {
 		return "snapshot_scope_or_time_mismatch"
 	}
 	peer, _ := fillPeers(p.Market)
-	if !valid(p.TradeRecipient) || !valid(p.CopyRecipient) || peer == "" || !valid(p.Account) || !valid(p.Client) || !valid(p.Firm) || !valid(p.Symbol) || !valid(p.Board) || !valid(p.Unit) || !valid(p.Quote) || p.Unit == p.Quote || (p.Market == equity.name && p.Symbol != p.Unit) {
+	if peer == "" || !validScopeIDs(p.TradeRecipient, p.CopyRecipient, p.Account, p.Client, p.Firm, p.Symbol, p.Board, p.Unit, p.Quote) ||
+		p.Unit == p.Quote || (p.Market == equity.name && p.Symbol != p.Unit) {
 		return "invalid_scope"
 	}
 	if p.Market == currency.name && (len(p.Unit) != 3 || len(p.Quote) != 3 || !strings.HasPrefix(p.Symbol, p.Unit+p.Quote)) {

@@ -50,10 +50,15 @@ func TestReviewOrderFills(t *testing.T) {
 				}
 				if v, ok := edits[453]; ok {
 					m.SetStr(453, v)
+				} else if client == "" {
+					m.SetInt(453, 1)
 				} else {
 					m.SetInt(453, 2)
 				}
-				m.SetStr(448, "FIRM").SetStr(447, "D").SetInt(452, 1).SetStr(448, client).SetStr(447, "D").SetInt(452, 3)
+				m.SetStr(448, "FIRM").SetStr(447, "D").SetInt(452, 1)
+				if client != "" {
+					m.SetStr(448, client).SetStr(447, "D").SetInt(452, 3)
+				}
 				return fix.Encode(peer, target, seq, stamp, m)
 			}
 			t1 := frame(market.trade, 5, 1, false, nil)
@@ -98,8 +103,13 @@ func TestReviewOrderFills(t *testing.T) {
 				{"different_settlement_date", full, frame(market.dc, 90, 1, false, map[int]string{64: "20261214"}), "fill_mismatch", 0, 0},
 				{"unsupported_price_units", full, frame(market.dc, 90, 1, false, map[int]string{423: "9"}), "drop_copy_unsupported_order_event", 0, 0},
 				{"different_client", full, frame(market.dc, 90, 1, false, map[int]string{448: "OTHER"}), "fill_mismatch", 0, 0},
+				{"optional_client", frame(market.trade, 5, 1, false, map[int]string{448: ""}), frame(market.dc, 90, 1, false, map[int]string{448: ""}), "matching_partial_order", 1, 0},
+				{"blank_client", frame(market.trade, 5, 1, false, map[int]string{448: " "}), frame(market.dc, 90, 1, false, map[int]string{448: " "}), "trade_missing_order_scope", 0, 0},
+				{"padded_copy_client", t1, frame(market.dc, 90, 1, false, map[int]string{448: " CLIENT"}), "drop_copy_missing_order_scope", 0, 0},
 				{"invalid_parties", full, frame(market.dc, 90, 1, false, map[int]string{453: "1"}), "drop_copy_invalid_parties", 0, 0},
 				{"different_microseconds", full, frame(market.dc, 90, 1, false, map[int]string{9412: "15"}), "fill_mismatch", 0, 0},
+				{"invalid_execution_hour", full, frame(market.dc, 90, 1, false, map[int]string{60: "20261210-1:00:00.0000"}), "drop_copy_invalid_execution_time", 0, 0},
+				{"fractional_second", t1, frame(market.dc, 90, 1, false, map[int]string{60: "20261210-11:00:00.0000"}), "matching_partial_order", 1, 0},
 				{"copy_exec_id_refers_to_other_order", full, frame(market.dc, 90, 1, false, map[int]string{17: "8899|B|140000"}), "drop_copy_wrong_copy_order_id", 0, 0},
 				{"repeated_trade_number", join(t1, frame(market.trade, 6, 2, false, map[int]string{17: "99001|B|140000"})), copied, "trade_repeated_trade_number", 1, 0},
 				{"decimal_leading_zero", full, join(frame(market.dc, 90, 1, false, map[int]string{31: "0123.45", 32: "001"}), d2), "matched_filled_order", 2, 0},

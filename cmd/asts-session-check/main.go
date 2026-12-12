@@ -19,7 +19,10 @@ import (
 	"github.com/tonymontanov/go-moex/internal/fix"
 )
 
-const astsTimeLayout = "20060102-15:04:05.000000000"
+const (
+	astsSecondsLayout = "20060102-15:04:05"
+	astsTimeLayout    = astsSecondsLayout + ".000000000"
+)
 
 type marketProfile struct {
 	name, peer, endpoint, scope string
@@ -164,14 +167,25 @@ func parseAdminFrame(raw []byte) (*fix.Message, error) {
 }
 
 func adminTime(value string) (time.Time, bool) {
-	const layout = "20060102-15:04:05"
-	t, err := time.Parse(layout, value)
-	switch len(value) - len(layout) {
+	switch len(value) - len(astsSecondsLayout) {
 	case 0, 4, 7, 10:
-		return t, err == nil && !strings.Contains(value, ",")
+		return parseMFIXTime(value)
 	}
 	return time.Time{}, false
 }
+
+// time.Parse допускает однозначный час, запятую и усечение дроби.
+// Проверяем точное представление с исходной точностью, включая конечные нули.
+func parseMFIXTime(value string) (time.Time, bool) {
+	n := len(value)
+	if n < len(astsSecondsLayout) || n == len(astsSecondsLayout)+1 || n > len(astsTimeLayout) {
+		return time.Time{}, false
+	}
+	layout := astsTimeLayout[:n]
+	t, err := time.Parse(layout, value)
+	return t, err == nil && t.Format(layout) == value
+}
+
 func reason(e error) string {
 	var ne net.Error
 	switch {

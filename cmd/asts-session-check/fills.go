@@ -55,6 +55,17 @@ func fillDecimal(s string) (*big.Rat, bool) {
 	return new(big.Rat).SetString(s)
 }
 
+// Не исправляем идентификаторы обрезкой: неоднозначный код не подтверждает
+// ни принадлежность события клиенту, ни возможность его отфильтровать.
+func validScopeIDs(ids ...string) bool {
+	for _, id := range ids {
+		if !valid(id) || strings.TrimSpace(id) != id {
+			return false
+		}
+	}
+	return true
+}
+
 func selectedFillFields(raw []byte) (map[string]string, error) {
 	fields := make(map[string]string)
 	parts := strings.Split(string(raw[:len(raw)-1]), "\x01")
@@ -183,11 +194,15 @@ func (s *fillStream) checkFill(v map[string]string, date string) (orderFill, err
 	if (v["150"] == "F" && v["75"] == "" && v["9173"] == "") || v["75"] != "" && v["75"] != date || v["9173"] != "" && v["9173"] != date {
 		return fill, errors.New("trade_date_mismatch_or_missing")
 	}
-	if !valid(v["11"]) || !valid(v["party/1"]) || !valid(v["1"]) || !valid(v["336"]) || !valid(v["55"]) || (v["54"] != "1" && v["54"] != "2") {
+	if !valid(v["11"]) || !validScopeIDs(v["party/1"], v["1"], v["336"], v["55"]) || (v["54"] != "1" && v["54"] != "2") {
 		return fill, errors.New("missing_order_scope")
 	}
-	stamp, err := time.Parse("20060102-15:04:05", v["60"])
-	if err != nil || len(v["60"]) > len(astsTimeLayout) || strings.Contains(v["60"], ",") {
+	// Для сверки отдельной заявки роль клиента может отсутствовать.
+	if client, present := v["party/3"]; present && !validScopeIDs(client) {
+		return fill, errors.New("missing_order_scope")
+	}
+	stamp, ok := parseMFIXTime(v["60"])
+	if !ok {
 		return fill, errors.New("invalid_execution_time")
 	}
 	if v["9412"] != "" {

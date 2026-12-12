@@ -65,7 +65,11 @@ func TestPositionReview(t *testing.T) {
 						m.SetStr(tag, v[tag])
 					}
 				}
-				m.SetInt(453, 2).SetStr(448, scope.Firm).SetStr(447, "D").SetInt(452, 1).SetStr(448, scope.Client).SetStr(447, "D").SetInt(452, 3)
+				client := scope.Client
+				if value, ok := edits[448]; ok {
+					client = value
+				}
+				m.SetInt(453, 2).SetStr(448, scope.Firm).SetStr(447, "D").SetInt(452, 1).SetStr(448, client).SetStr(447, "D").SetInt(452, 3)
 				return fix.Encode(peer, target, seq, stamp, m)
 			}
 			join := func(f ...[]byte) []byte { return bytes.Join(f, nil) }
@@ -98,17 +102,38 @@ func TestPositionReview(t *testing.T) {
 					t.Fatal(res)
 				}
 			}
-			t.Run("missing_client", func(t *testing.T) {
-				original := a
-				defer func() { a = original }()
-				a.Client = ""
-				a.Orders = map[string]workingOrder{}
-				end := a
-				end.AsOf = b.AsOf
-				end.TradeSeq++
-				end.CopySeq++
-				check(t, end, frame(false, 5, "56", false, nil), frame(true, 82, "56", false, nil), "invalid_scope")
-			})
+			for name, code := range map[string]string{
+				"missing_client": "", "blank_client": " ", "leading_space": " CLIENT", "trailing_space": "CLIENT ",
+			} {
+				t.Run(name, func(t *testing.T) {
+					original := a
+					defer func() { a = original }()
+					a.Client = code
+					a.Orders = map[string]workingOrder{}
+					end := a
+					end.AsOf = b.AsOf
+					end.TradeSeq++
+					end.CopySeq++
+					check(t, end, frame(false, 5, "56", false, nil), frame(true, 82, "56", false, nil), "invalid_scope")
+				})
+			}
+			// Неизвестная заявка другого клиента отфильтровывается. Некорректный
+			// код нельзя считать доказательством, что заявка чужая.
+			for _, tc := range []struct{ name, tradeClient, copyClient, want string }{
+				{"foreign_client", "OTHER", "OTHER", "matched_position"},
+				{"blank_trade_client", " ", "OTHER", "trade_unscoped_report"},
+				{"blank_copy_client", "OTHER", " ", "drop_copy_unscoped_report"},
+				{"padded_client_both", "CLIENT ", "CLIENT ", "trade_unscoped_report"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					end := b
+					end.TradeSeq++
+					end.CopySeq++
+					tx := join(trade, frame(false, 8, "98", false, map[int]string{448: tc.tradeClient}))
+					copyData := join(dc, frame(true, 85, "98", false, map[int]string{448: tc.copyClient}))
+					check(t, end, tx, copyData, tc.want)
+				})
+			}
 			t.Run("two_orders_and_restart", func(t *testing.T) { check(t, b, trade, dc, "matched_position") })
 			for name, change := range map[string]func(*positionSnapshot){
 				"position_mismatch":               func(s *positionSnapshot) { s.Units = "109" },
