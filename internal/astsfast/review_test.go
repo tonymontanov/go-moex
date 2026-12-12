@@ -76,3 +76,16 @@ func TestReviewRejects(t *testing.T) {
 		})
 	}
 }
+
+func TestReviewTailGap(t *testing.T) {
+	r := Review{Board: "CETS", Symbol: "GLDRUB_TOM", AllowRecovery: true}
+	add := row(1, "0", 0, 10)
+	for _, m := range []Message{snap(0, Entry{Kind: "J"}), {Entries: []Entry{add}}, snap(1, add), {Entries: []Entry{row(3, "0", 1, 5)}}} {
+		if err := r.Feed(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := r.Finish(); err == nil || !strings.Contains(err.Error(), "пропуск RptSeq 2 после") {
+		t.Fatal(err)
+	}
+}

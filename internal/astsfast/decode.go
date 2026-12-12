@@ -1,4 +1,4 @@
-// Package astsfast разбирает журнал заявок ASTS по FIX50SP2-2025-Oct.
+// Package astsfast разбирает журнал заявок, справочник и статусы ASTS по FIX50SP2-2025-Oct.
 // Раскладка полей закреплена за конкретными шаблонами двух рынков.
 package astsfast
 
@@ -11,17 +11,23 @@ import (
 )
 
 const (
-	Heartbeat        = 2108
-	EquitySnapshot   = 2910
-	EquityUpdate     = 2920
-	CurrencySnapshot = 3700
-	CurrencyUpdate   = 3710
+	Heartbeat          = 2108
+	SecurityDefinition = 2915
+	SecurityStatus     = 2106
+	SessionStatus      = 2107
+	EquitySnapshot     = 2910
+	EquityUpdate       = 2920
+	CurrencySnapshot   = 3700
+	CurrencyUpdate     = 3710
 )
 
 var ErrInvalid = errors.New("ASTS FAST: неверный пакет")
 var ErrUnsupported = errors.New("ASTS FAST: другой шаблон")
 
 type Message struct {
+	Definition                    *Definition
+	Period                        string
+	Auction                       int64
 	Template, Sequence            uint32
 	SendingTime                   uint64
 	Snapshot                      bool
@@ -145,6 +151,10 @@ func (d *decoder) copyDecimal(value *decimal.Decimal) {
 	if !d.present() {
 		return
 	}
+	d.readDecimal(value)
+}
+
+func (d *decoder) readDecimal(value *decimal.Decimal) {
 	e := int64(d.number(true))
 	if e == 0 {
 		*value = decimal.Zero
@@ -231,7 +241,6 @@ func Decode(raw []byte) (Message, error) {
 	if !d.present() {
 		return m, ErrInvalid
 	}
-	d.endMap()
 	id := d.number(false)
 	if d.err != nil {
 		return m, d.err
@@ -239,7 +248,12 @@ func Decode(raw []byte) (Message, error) {
 	switch id {
 	case EquitySnapshot, CurrencySnapshot:
 		m.Snapshot = true
-	case EquityUpdate, CurrencyUpdate, Heartbeat:
+	case SecurityDefinition:
+		// Increment без значения из предыдущего сообщения недопустим.
+		if !d.present() {
+			return m, ErrInvalid
+		}
+	case EquityUpdate, CurrencyUpdate, Heartbeat, SecurityStatus, SessionStatus:
 	default:
 		return m, ErrUnsupported
 	}
@@ -254,8 +268,17 @@ func Decode(raw []byte) (Message, error) {
 	if d.err != nil || m.SendingTime == 0 {
 		return Message{}, ErrInvalid
 	}
-	if id == Heartbeat {
-		if len(d.data) != 0 {
+	if id == SecurityDefinition && d.present() && d.text() != "UTF-8" {
+		return Message{}, ErrInvalid
+	}
+	d.endMap()
+	if d.err != nil {
+		return Message{}, ErrInvalid
+	}
+	switch id {
+	case SecurityDefinition, SecurityStatus, SessionStatus, Heartbeat:
+		d.reference(&m)
+		if d.err != nil || len(d.data) != 0 {
 			return Message{}, ErrInvalid
 		}
 		return m, nil

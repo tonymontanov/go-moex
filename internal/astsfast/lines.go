@@ -24,10 +24,21 @@ type LineReport struct {
 	Heartbeats         uint64
 }
 
+type feed uint16
+
+const (
+	updates     feed = 0
+	snapshots   feed = 1
+	definitions feed = 8
+	statuses    feed = 9
+)
+
+func (f feed) cyclic() bool { return f == snapshots || f == definitions }
+
 type packetKey struct {
-	snapshot bool
-	seq      uint32
-	// Номер снимка повторяется в каждом цикле OLS.
+	feed feed
+	seq  uint32
+	// Номера OLS и IDF повторяются в каждом цикле.
 	stamp uint64
 }
 
@@ -48,8 +59,8 @@ func (q packets) Less(i, j int) bool {
 	if a.msg.SendingTime != b.msg.SendingTime {
 		return a.msg.SendingTime < b.msg.SendingTime
 	}
-	if a.key.snapshot != b.key.snapshot {
-		return !a.key.snapshot
+	if a.key.feed != b.key.feed {
+		return a.key.feed < b.key.feed
 	}
 	return a.key.seq < b.key.seq
 }
@@ -63,10 +74,12 @@ func (q *packets) Pop() any {
 	return p
 }
 
-// Lines собирает одну запись двух пар линий Production2. У потока
+// Lines объединяет линии Production2 в одном PCAP. У потока
 // обновлений и потока снимков собственные номера, включая heartbeat.
 // После любой ошибки обработку записи следует прекратить.
 type Lines struct {
+	Audit     *ReportAudit
+	Reference *Reference
 	LineReport
 	book             *Review
 	update, snapshot uint32
@@ -95,23 +108,38 @@ func NewLines(market string, book *Review) (*Lines, error) {
 func (l *Lines) Feed(ip [4]byte, port uint16, frame uint64, raw []byte) error {
 	line := byte(1)
 	offset := uint16(0)
-	if port == l.port+1000 || port == l.port+1001 {
+	if port >= 19000 && port < 20000 {
 		line, offset = 2, 128
 		port -= 1000
 	}
-	if (port != l.port && port != l.port+1) || ip != [4]byte{239, 195, 1, byte(port - 18000 + offset)} {
+	channel := feed(port - l.port)
+	switch channel {
+	case updates, snapshots:
+	case definitions, statuses:
+		if l.Reference == nil {
+			return nil
+		}
+	default:
+		return nil
+	}
+	if ip != [4]byte{239, 195, 1, byte(port - 18000 + offset)} {
 		return nil
 	}
 	m, err := Decode(raw)
 	if err != nil {
 		return fmt.Errorf("кадр %d: %w", frame, err)
 	}
-	snapshot := port == l.port+1
-	if m.Template != Heartbeat && ((snapshot && m.Template != l.snapshot) || (!snapshot && m.Template != l.update)) {
-		return fmt.Errorf("кадр %d: неожиданный шаблон %d", frame, m.Template)
+	if m.Template != Heartbeat {
+		valid := channel == updates && m.Template == l.update ||
+			channel == snapshots && m.Template == l.snapshot ||
+			channel == definitions && m.Template == SecurityDefinition ||
+			channel == statuses && (m.Template == SecurityStatus || m.Template == SessionStatus)
+		if !valid {
+			return fmt.Errorf("кадр %d: неожиданный шаблон %d", frame, m.Template)
+		}
 	}
-	key := packetKey{snapshot: snapshot, seq: m.Sequence}
-	if snapshot {
+	key := packetKey{feed: channel, seq: m.Sequence}
+	if channel.cyclic() {
 		key.stamp = m.SendingTime
 	}
 	if prev := l.pending[key]; prev != nil {
@@ -119,7 +147,7 @@ func (l *Lines) Feed(ip [4]byte, port uint16, frame uint64, raw []byte) error {
 			return fmt.Errorf("пакет %d: разные данные в кадрах %d и %d", key.seq, prev.frame, frame)
 		}
 		if prev.lines&line != 0 {
-			l.stats(snapshot).Repeats++
+			l.stats(channel).Repeats++
 		}
 		prev.lines |= line
 		return nil
@@ -132,11 +160,18 @@ func (l *Lines) Feed(ip [4]byte, port uint16, frame uint64, raw []byte) error {
 	}
 	return nil
 }
-func (l *Lines) stats(snapshot bool) *LineStats {
-	if snapshot {
+
+func (l *Lines) stats(channel feed) *LineStats {
+	switch channel {
+	case definitions:
+		return &l.Reference.Definitions
+	case statuses:
+		return &l.Reference.Statuses
+	case snapshots:
 		return &l.Snapshots
+	default:
+		return &l.Updates
 	}
-	return &l.Updates
 }
 
 func (l *Lines) emit() error {
@@ -147,7 +182,7 @@ func (l *Lines) emit() error {
 		return fmt.Errorf("кадр %d: пакет %d за пределами окна перестановки", p.frame, m.Sequence)
 	}
 	l.lastTime = m.SendingTime
-	s := l.stats(p.key.snapshot)
+	s := l.stats(p.key.feed)
 	switch p.lines {
 	case 1:
 		s.OnlyA++
@@ -158,7 +193,7 @@ func (l *Lines) emit() error {
 	}
 	switch {
 	case s.last == 0:
-	case p.key.snapshot && m.Sequence == 1 && s.last > 1:
+	case p.key.feed.cyclic() && m.Sequence == 1 && s.last > 1:
 		s.Restarts++
 	case m.Sequence <= s.last:
 		return fmt.Errorf("кадр %d: обратный переход %d → %d", p.frame, s.last, m.Sequence)
@@ -167,19 +202,50 @@ func (l *Lines) emit() error {
 			s.FirstMissing = s.last + 1
 		}
 		s.Missing += uint64(m.Sequence - s.last - 1)
-		if !p.key.snapshot {
+		switch p.key.feed {
+		case definitions:
+			return fmt.Errorf("кадр %d: пропуск IDF %d", p.frame, s.FirstMissing)
+		case statuses:
+			return fmt.Errorf("кадр %d: пропуск ISF %d", p.frame, s.FirstMissing)
+		case updates:
+			if l.Audit != nil {
+				l.Audit.lastMissing = m.Sequence - 1
+			}
 			if err := l.book.noteGap(s.last+1, m.Sequence-1); err != nil {
 				return err
 			}
 		}
 	}
 	s.last = m.Sequence
+	if p.key.feed == statuses || p.key.feed == definitions {
+		if err := l.Reference.feed(p.key.feed, m, l.book); err != nil {
+			return fmt.Errorf("кадр %d: %w", p.frame, err)
+		}
+		return nil
+	}
 	if m.Template == Heartbeat {
 		l.Heartbeats++
 		return nil
 	}
+	if l.Audit != nil && p.key.feed == updates {
+		if err := l.Audit.observe(m); err != nil {
+			return err
+		}
+	}
+	if l.Reference != nil {
+		if err := l.Reference.checkPrices(m, l.book); err != nil {
+			return fmt.Errorf("кадр %d: %w", p.frame, err)
+		}
+	}
+	before := l.book.Snapshots
 	if err := l.book.Feed(m); err != nil {
 		return fmt.Errorf("кадр %d: %w", p.frame, err)
+	}
+	if l.Reference != nil && before != l.book.Snapshots {
+		if l.Reference.SnapshotStatuses == nil {
+			l.Reference.SnapshotStatuses = make(map[int64]uint64)
+		}
+		l.Reference.SnapshotStatuses[m.SecurityStatus]++
 	}
 	return nil
 }
@@ -187,6 +253,11 @@ func (l *Lines) emit() error {
 func (l *Lines) Finish() error {
 	for l.queue.Len() > 0 {
 		if err := l.emit(); err != nil {
+			return err
+		}
+	}
+	if l.Reference != nil {
+		if err := l.Reference.finish(); err != nil {
 			return err
 		}
 	}

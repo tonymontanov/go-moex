@@ -14,6 +14,8 @@ import (
 )
 
 type result struct {
+	Audit     *astsfast.ReportAudit `json:",omitempty"`
+	Reference *astsfast.Reference   `json:",omitempty"`
 	astsfast.Review
 	Market                                  string
 	Decoded, OtherTemplates, UnverifiedTail int
@@ -28,6 +30,8 @@ func (r *result) run(path string) error {
 	if err != nil {
 		return err
 	}
+	lines.Reference = r.Reference
+	lines.Audit = r.Audit
 	s, err := pcap.Open(path, "")
 	if err != nil {
 		return err
@@ -65,8 +69,16 @@ func main() {
 	flag.StringVar(&r.Board, "board", "", "режим торгов")
 	flag.StringVar(&r.Symbol, "symbol", "", "код инструмента")
 	flag.BoolVar(&r.AllowRecovery, "recover", false, "при доказанном пропуске заново начать сверку с полного снимка")
-	strict := flag.Bool("strict-lines", false, "требовать обе линии OLR и OLS и отсутствие пропусков в объединённом потоке")
+	audit := flag.Bool("audit-reports", false, "найти пропуски RptSeq по всем инструментам OLR")
+	reference := flag.Bool("reference", false, "проверить полный цикл справочника IDF и события ISF")
+	strict := flag.Bool("strict-lines", false, "требовать совпадающие копии A/B и отсутствие разрывов в каждом выбранном потоке")
 	flag.Parse()
+	if *audit {
+		r.Audit = &astsfast.ReportAudit{}
+	}
+	if *reference {
+		r.Reference = &astsfast.Reference{}
+	}
 	if err := r.run(*path); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -75,7 +87,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	if *strict && !r.Lines.CompletePair() {
+	if *strict && (!r.Lines.CompletePair() || r.Reference != nil && !r.Reference.CompletePair()) {
 		fmt.Fprintln(os.Stderr, "нет парных пакетов A/B или есть пропуск в объединённом потоке")
 		os.Exit(1)
 	}

@@ -98,7 +98,7 @@ func (r *Review) Feed(m Message) error {
 		}
 		return nil
 	}
-	if r.assembling != nil && (m.First || m.Sequence != r.next || m.Board != r.Board || m.Symbol != r.Symbol || m.Report != r.start.Report || m.Watermark != r.start.Watermark) {
+	if r.assembling != nil && (m.First || m.Sequence != r.next || m.Board != r.Board || m.Symbol != r.Symbol || m.Report != r.start.Report || m.Watermark != r.start.Watermark || m.TradingStatus != r.start.TradingStatus || m.SecurityStatus != r.start.SecurityStatus) {
 		r.Incomplete++
 		r.assembling = nil
 	}
@@ -279,6 +279,14 @@ func (r *Review) Finish() error {
 	if r.Matched == 0 {
 		return errors.New("нужны два полных снимка с обновлениями между ними")
 	}
+	// Последний участок нельзя подтвердить по снимку, но уже известную
+	// потерю в нём нельзя скрывать за успешной предыдущей сверкой.
+	for n := r.LastReport + 1; n <= r.LastReport+int64(len(r.pending)); n++ {
+		if _, ok := r.pending[n]; !ok {
+			return fmt.Errorf("пропуск RptSeq %d после последнего полного снимка %d", n, r.LastReport)
+		}
+	}
 	return nil
 }
+
 func (r *Review) Tail() int { return len(r.pending) }
