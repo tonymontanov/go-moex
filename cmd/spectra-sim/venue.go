@@ -29,10 +29,10 @@ const symbol = "ED-6.27"
 // У всех операций одного процесса общий локальный счёт и номер жизни репликации.
 // Клиент выбирает этот номер в пути запроса до обращения к TWIME.
 func serveVenue(ctx context.Context, dir string, lose, fillOne bool, marketSession int32) error {
-	return runVenue(ctx, dir, lose, fillOne, marketSession, false)
+	return runVenue(ctx, dir, lose, fillOne, marketSession, false, false)
 }
 
-func runVenue(ctx context.Context, dir string, lose, fillOne bool, marketSession int32, handover bool) error {
+func runVenue(ctx context.Context, dir string, lose, fillOne bool, marketSession int32, handover, independent bool) error {
 	info, err := os.Lstat(dir)
 	if err != nil {
 		return err
@@ -98,7 +98,18 @@ func runVenue(ctx context.Context, dir string, lose, fillOne bool, marketSession
 	}
 	mux := http.NewServeMux()
 	prefix := "/runs/" + strconv.FormatInt(life, 10)
+	// Вход определяет пространство номеров. ID закрепляется при первом
+	// обращении и защищает от случайного подключения второго ядра к тому же
+	// входу. Граница доступа — права Unix-сокета, не заголовок клиента.
+	owner := func(r *http.Request) int32 {
+		if independent && r.Context().Value(http.LocalAddrContextKey).(net.Addr).String() == listeners[1].Addr().String() {
+			return 3
+		}
+		return 1 // диапазон 2 зарезервирован для посторонней заявки стенда.
+	}
+	bindings := map[int32]string{}
 	session := struct {
+		Owner          int32  `json:"owner,omitempty"`
 		ReadOnly       bool   `json:"read_only,omitempty"`
 		Life           int64  `json:"life"`
 		Account        string `json:"account"`
@@ -115,6 +126,19 @@ func runVenue(ctx context.Context, dir string, lose, fillOne bool, marketSession
 	mux.HandleFunc("GET /session", func(w http.ResponseWriter, r *http.Request) {
 		view := session
 		mu.Lock()
+		id := r.Header.Get("X-Simulator-Core-ID")
+		n := owner(r)
+		if (independent && id == "") || (id != "" && (len(id) > 128 || bindings[n] != "" && bindings[n] != id || independent && bindings[4-n] == id)) {
+			mu.Unlock()
+			http.Error(w, "simulator core mismatch", 403)
+			return
+		}
+		if id != "" {
+			bindings[n] = id
+		}
+		if independent {
+			view.Owner = n
+		}
 		view.ReadOnly = !sender(r)
 		mu.Unlock()
 		_ = json.NewEncoder(w).Encode(view)
@@ -166,7 +190,7 @@ func runVenue(ctx context.Context, dir string, lose, fillOne bool, marketSession
 	trade := func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
-		if !sender(r) {
+		if !sender(r) || independent && (bindings[owner(r)] == "" || bindings[owner(r)] != r.Header.Get("X-Simulator-Core-ID")) {
 			http.Error(w, "observer only", http.StatusForbidden)
 			return
 		}
@@ -209,6 +233,14 @@ func runVenue(ctx context.Context, dir string, lose, fillOne bool, marketSession
 		if d.Decode(request) != nil || d.Decode(new(any)) != io.EOF {
 			http.Error(w, "invalid order", 400)
 			return
+		}
+		if independent {
+			n := owner(r)
+			valid := func(link int32) bool { return link>>16 == n && link&0xffff != 0 }
+			if !(conditional && valid(expected.Link) || checked && valid(submission.Order.ClOrdLinkID) && submission.Order.ClientOrderID == strconv.FormatInt(int64(submission.Order.ClOrdLinkID), 10)) {
+				http.Error(w, "unverified simulator owner", 403)
+				return
+			}
 		}
 		if conditional {
 			side := types.SideBuy

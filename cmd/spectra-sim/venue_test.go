@@ -347,7 +347,7 @@ func TestOneWayHandover(t *testing.T) {
 	}
 	ctx, stop := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- runVenue(ctx, dir, false, false, 0, true) }()
+	go func() { done <- runVenue(ctx, dir, false, false, 0, true, false) }()
 	defer func() {
 		stop()
 		if err := <-done; err != nil {
@@ -405,4 +405,50 @@ func TestOneWayHandover(t *testing.T) {
 	cancel := types.CancelOrderRequest{ClientOrderID: "65538", OrderID: got.OrderID, Symbol: symbol, Side: types.SideBuy, Quantity: 2}
 	sendOrder(t, a, life, "cancel", cancel, 403)
 	sendOrder(t, b, life, "cancel", cancel, 200)
+}
+
+func TestIndependentSenderBinding(t *testing.T) {
+	dir, a := newVenueClient(t)
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- runVenue(ctx, dir, false, false, 0, true, true) }()
+	defer func() {
+		stop()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	session := func(c *http.Client, id string, want, owner int) {
+		for range 100 {
+			req, _ := http.NewRequestWithContext(ctx, "GET", "http://venue/session", nil)
+			req.Header.Set("X-Simulator-Core-ID", id)
+			r, err := c.Do(req)
+			if err != nil {
+				time.Sleep(10 * time.Millisecond)
+				continue
+			}
+			defer r.Body.Close()
+			if r.StatusCode != want {
+				t.Fatalf("status=%d want %d", r.StatusCode, want)
+			}
+			var v struct{ Owner int }
+			if want == 200 && (json.NewDecoder(r.Body).Decode(&v) != nil || v.Owner != owner) {
+				t.Fatalf("owner=%d", v.Owner)
+			}
+			return
+		}
+		t.Fatal("no session")
+	}
+	b := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", filepath.Join(dir, "standby.sock"))
+	}}}
+	defer b.CloseIdleConnections()
+	session(a, "", 403, 0)
+	session(a, "core-a", 200, 1)
+	session(a, "core-b", 403, 0)
+	session(b, "core-a", 403, 0)
+	session(b, "core-b", 200, 3)
 }
