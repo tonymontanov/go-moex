@@ -71,13 +71,14 @@ func serveVenue(ctx context.Context, dir string, lose, fillOne bool, marketSessi
 	mux := http.NewServeMux()
 	prefix := "/runs/" + strconv.FormatInt(life, 10)
 	session := struct {
-		Life          int64  `json:"life"`
-		Account       string `json:"account"`
-		Instrument    int32  `json:"instrument"`
-		ReplayVersion int    `json:"replay_version,omitempty"`
-		MarketSource  string `json:"market_source,omitempty"`
-		MarketSession int32  `json:"market_session,omitempty"`
-	}{Life: life, Account: account, Instrument: instrument}
+		Life           int64  `json:"life"`
+		Account        string `json:"account"`
+		Instrument     int32  `json:"instrument"`
+		WorkingVersion int    `json:"working_version"`
+		ReplayVersion  int    `json:"replay_version,omitempty"`
+		MarketSource   string `json:"market_source,omitempty"`
+		MarketSession  int32  `json:"market_session,omitempty"`
+	}{WorkingVersion: 1, Life: life, Account: account, Instrument: instrument}
 	if marketSession > 0 {
 		session.ReplayVersion = 1
 		session.MarketSource, session.MarketSession = "simba-t1", marketSession
@@ -118,6 +119,16 @@ func serveVenue(ctx context.Context, dir string, lose, fillOne bool, marketSessi
 		_ = json.NewEncoder(w).Encode(market)
 	})
 	mux.HandleFunc("GET "+prefix+"/snapshot", func(w http.ResponseWriter, r *http.Request) { _ = sim.WriteCapture(w) })
+	gateway := sim.(*twimetest.AccountGateway)
+	mux.HandleFunc("GET "+prefix+"/working/{id}", func(w http.ResponseWriter, r *http.Request) {
+		id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+		order, ok := gateway.Working(id)
+		if err != nil || !ok {
+			http.Error(w, "unverified order", 409)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(order)
+	})
 	// Один TWIME-клиент на запрос: потерянная сессия закрывается до следующей команды.
 	var mu sync.Mutex
 	trade := func(w http.ResponseWriter, r *http.Request) {
@@ -146,7 +157,12 @@ func serveVenue(ctx context.Context, dir string, lose, fillOne bool, marketSessi
 			MarketSession json.RawMessage          `json:"market_session"`
 			MarketVersion json.RawMessage          `json:"market_version"`
 		}
+		var expected twimetest.WorkingOrder
+		conditional := r.URL.Path == prefix+"/cancel-owned"
 		var request any = &cancelOrder
+		if conditional {
+			request = &expected
+		}
 		if checked {
 			request = &submission
 		} else if submitting {
@@ -157,6 +173,19 @@ func serveVenue(ctx context.Context, dir string, lose, fillOne bool, marketSessi
 		if d.Decode(request) != nil || d.Decode(new(any)) != io.EOF {
 			http.Error(w, "invalid order", 400)
 			return
+		}
+		if conditional {
+			side := types.SideBuy
+			if expected.Side == "sell" {
+				side = types.SideSell
+			}
+			// Отдельное пространство номеров для условной отмены.
+			id := uint64(1)<<63 | uint64(expected.OrderID)
+			if !gateway.RequireCancelPermit(id, expected) {
+				http.Error(w, "order changed", 409)
+				return
+			}
+			cancelOrder = types.CancelOrderRequest{ClientOrderID: strconv.FormatUint(id, 10), OrderID: expected.OrderID, Symbol: symbol, Side: side, Quantity: expected.Remaining}
 		}
 		var version string
 		if checked {
@@ -224,6 +253,7 @@ func serveVenue(ctx context.Context, dir string, lose, fillOne bool, marketSessi
 	}
 	mux.HandleFunc("POST "+prefix+"/submit-checked", trade)
 	mux.HandleFunc("POST "+prefix+"/cancel", trade)
+	mux.HandleFunc("POST "+prefix+"/cancel-owned", trade)
 	server := &http.Server{Handler: mux, ReadTimeout: 10 * time.Second, WriteTimeout: 12 * time.Second, BaseContext: func(net.Listener) context.Context { return ctx }}
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(ln) }()

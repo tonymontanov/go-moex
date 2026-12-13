@@ -25,6 +25,9 @@ type AccountGateway struct {
 	life       int64
 	mu         sync.Mutex
 	active     map[int64]plaza.Row
+	working    map[int64]WorkingOrder
+	links      map[int32]int64
+	cancels    map[uint64]WorkingOrder
 	used       map[uint64]bool
 	permits    map[uint64]orderPermit
 	rows       []plaza.Row
@@ -158,10 +161,15 @@ func (a *AccountGateway) handle(g *Gateway, f twime.Frame) bool {
 		if a.loseAck {
 			publish = g.Record
 		}
+		a.acceptWorking(ack)
 		publish(ack)
 		if a.fillOne && qty >= 2 {
 			a.fillOne = false
-			publish(a.executeOne(r, ack))
+			execution := a.executeOne(r, ack)
+			w := a.working[orderID]
+			w.Remaining = int64(execution.OrderQty)
+			a.working[orderID] = w
+			publish(execution)
 		}
 		if a.loseAck {
 			a.loseAck = false
@@ -176,6 +184,14 @@ func (a *AccountGateway) handle(g *Gateway, f twime.Frame) bool {
 		if !ok {
 			return reject()
 		}
+		if expected, checked := a.cancels[id]; checked {
+			delete(a.cancels, id)
+			current, valid := a.workingLocked(orderID)
+			if !valid || current != expected || r.Remaining != expected.Remaining || r.ExtID != expected.Link {
+				return reject()
+			}
+		}
+		delete(a.working, orderID)
 		qty := uint32(r.Remaining)
 		r.Action, r.Remaining = 0, 0
 		a.appendRow(r)

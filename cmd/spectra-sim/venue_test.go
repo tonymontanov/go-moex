@@ -14,6 +14,7 @@ import (
 
 	"github.com/shopspring/decimal"
 	"github.com/tonymontanov/go-moex/forts/plaza"
+	"github.com/tonymontanov/go-moex/forts/twimetest"
 	"github.com/tonymontanov/go-moex/forts/types"
 )
 
@@ -298,4 +299,43 @@ func TestLocalPartialFillAfterLostAck(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWorkingOrderConditionalCancel(t *testing.T) {
+	dir, c := newVenueClient(t)
+	life, _ := startVenue(t, dir, c, false, true, 0)
+	req := types.CreateOrderRequest{ClientOrderID: "65537", ClOrdLinkID: 65537, ExpectedSecurityID: instrument, Account: account, Symbol: symbol, Side: types.SideBuy, Price: decimal.New(14372, -4), Quantity: 2, TimeInForce: types.TimeInForceDay}
+	first := sendOrder(t, c, life, "submit", req, 200)
+	req.ClientOrderID = "131073"
+	req.ClOrdLinkID = 131073
+	second := sendOrder(t, c, life, "submit", req, 200)
+	lookup := func(id int64, want int) twimetest.WorkingOrder {
+		resp, err := c.Get(fmt.Sprintf("http://venue/runs/%d/working/%d", life, id))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var w twimetest.WorkingOrder
+		if resp.StatusCode != want || want == 200 && json.NewDecoder(resp.Body).Decode(&w) != nil {
+			t.Fatal(resp.Status)
+		}
+		return w
+	}
+	order := lookup(first.OrderID, 200)
+	if order.Quantity != 2 || order.Remaining != 1 || order.ClientID != "65537" || order.Life != life {
+		t.Fatal(order)
+	}
+	stale := order
+	stale.Remaining++
+	sendOrder(t, c, life, "cancel-owned", stale, 409)
+	stale = order
+	stale.OrderID = second.OrderID
+	sendOrder(t, c, life, "cancel-owned", stale, 409)
+	sendOrder(t, c, life, "cancel-owned", order, 200)
+	sendOrder(t, c, life, "cancel-owned", order, 409)
+	lookup(first.OrderID, 409)
+	lookup(second.OrderID, 200)
+	req.ClientOrderID = "131074"
+	sendOrder(t, c, life, "submit", req, 200)
+	lookup(second.OrderID, 409)
 }
