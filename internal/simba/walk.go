@@ -22,7 +22,6 @@ import (
 type templateShape struct {
 	groupDims []int // per repeating group: 3 for groupSize (uint16+uint8), 4 for groupSize2 (uint16+uint16).
 	varData   int   // number of trailing var-length fields (uint16 length prefix each).
-	unsizable bool  // shape has data nested inside a group; cannot be walked past.
 }
 
 // Template IDs of schema version 9 (simba_spectra-9.0.xml). Version 8

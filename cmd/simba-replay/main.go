@@ -55,6 +55,13 @@ func main() {
 		os.Exit(2)
 	}
 	var sub string = os.Args[1]
+	if sub == "fetch" {
+		if err := fetch(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	var fs *flag.FlagSet = flag.NewFlagSet(sub, flag.ExitOnError)
 	var pcapPath *string = fs.String("pcap", "", "capture file (.pcap or .zip)")
 	var entry *string = fs.String("entry", "", "zip entry name substring (if the archive holds several captures)")
@@ -144,5 +151,6 @@ type runOptions struct {
 }
 
 func usage() {
+	fmt.Fprintln(os.Stderr, "       simba-replay fetch -frames FILE -seq N -primary IP:PORT -secondary IP:PORT -out NEW_DIR")
 	fmt.Fprintln(os.Stderr, "usage: simba-replay {flows|stats|verify|session|extract} -pcap FILE [-inc GROUP:PORT] [-snap GROUP:PORT] [flags]")
 }

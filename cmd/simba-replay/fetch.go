@@ -1,0 +1,227 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"math"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/tonymontanov/go-moex/internal/simba"
+)
+
+// Границы одиночного пропуска в публичном архиве SPECTRA Т1, ORDERS-LOG A/B.
+type replayGap struct {
+	seq, session uint32
+	from, to     uint64
+}
+
+func fetch(args []string) error {
+	flags := flag.NewFlagSet("fetch", flag.ContinueOnError)
+	frames := flags.String("frames", "", "публичный frames.raw с исходными пакетами A/B")
+	seq := flags.Uint64("seq", 0, "один пропущенный номер ORDERS-LOG Incremental")
+	primary := flags.String("primary", "", "IP:порт первого ORDERS-LOG Historical Replay или его проброса")
+	secondary := flags.String("secondary", "", "IP:порт второго ORDERS-LOG Historical Replay или его проброса")
+	out := flags.String("out", "", "новый каталог доказательств")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if flags.NArg() != 0 || *seq <= 1 || *seq >= math.MaxUint32 || *out == "" || *frames == "" {
+		return errors.New("нужны frames, seq с двумя соседями, два endpoint и новый каталог out")
+	}
+	a, err := netip.ParseAddrPort(*primary)
+	if err != nil || a.Port() == 0 {
+		return errors.New("некорректный primary")
+	}
+	b, err := netip.ParseAddrPort(*secondary)
+	if err != nil || b.Port() == 0 || (a.Addr().Unmap() == b.Addr().Unmap() && a.Port() == b.Port()) {
+		return errors.New("требуется отдельный secondary")
+	}
+	if _, err := os.Lstat(*out); !errors.Is(err, os.ErrNotExist) {
+		return errors.New("out должен указывать на новый каталог")
+	}
+	f, err := os.Open(*frames)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() || st.Size() > 1<<30 {
+		return errors.New("ожидался обычный архив размером до 1 ГиБ")
+	}
+	gap, err := findReplayGap(bufio.NewReader(f), uint32(*seq))
+	if err != nil {
+		return err
+	}
+
+	p, perr := gap.request(a)
+	q, qerr := gap.request(b)
+	if err := errors.Join(perr, qerr); err != nil {
+		return err
+	}
+	if !bytes.Equal(p, q) {
+		return errors.New("серверы вернули разные пакеты")
+	}
+	now := time.Now().UTC()
+	if now.UnixNano() < int64(binary.LittleEndian.Uint64(p[8:])) {
+		return errors.New("время подтверждения раньше времени пакета")
+	}
+
+	stage, err := os.MkdirTemp(filepath.Dir(*out), ".simba-replay-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(stage)
+	for name, data := range map[string][]byte{"primary.packet": p, "secondary.packet": q, "verified-at": []byte(now.Format(time.RFC3339Nano) + "\n")} {
+		if err := os.WriteFile(filepath.Join(stage, name), data, 0600); err != nil {
+			return err
+		}
+	}
+	return os.Rename(stage, *out)
+}
+
+func findReplayGap(r io.Reader, seq uint32) (replayGap, error) {
+	// Запись t1-simba-capture: group uint8, leg byte, size uint16 LE, received_ns uint64 LE.
+	var header [12]byte
+	buf := make([]byte, math.MaxUint16)
+	var neighbors [2][2][]byte
+	var last [2]uint32
+	for {
+		_, err := io.ReadFull(r, header[:])
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return replayGap{}, err
+		}
+		n := binary.LittleEndian.Uint16(header[2:4])
+		leg := int(header[1]) - 'A'
+		if leg < 0 || leg > 1 || n < 24 || header[0] < 81 || header[0] > 84 {
+			return replayGap{}, errors.New("повреждён заголовок архивной записи")
+		}
+		packet := buf[:n]
+		if _, err := io.ReadFull(r, packet); err != nil {
+			return replayGap{}, err
+		}
+		if header[0] != 81 {
+			continue
+		}
+		num := binary.LittleEndian.Uint32(packet)
+		switch num {
+		case seq:
+			return replayGap{}, fmt.Errorf("пакет %d уже есть в архиве", seq)
+		case seq - 1, seq + 1:
+			index := 0
+			if num == seq+1 {
+				if last[leg] != seq-1 {
+					return replayGap{}, errors.New("пропуск не ограничен соседними номерами")
+				}
+				index = 1
+			}
+			if neighbors[leg][index] != nil {
+				return replayGap{}, errors.New("неоднозначный номер соседа")
+			}
+			neighbors[leg][index] = bytes.Clone(packet)
+		}
+		last[leg] = num
+	}
+	var stamps [2]uint64
+	var session uint32
+	for i, num := range []uint32{seq - 1, seq + 1} {
+		raw := neighbors[0][i]
+		if raw == nil || !bytes.Equal(raw, neighbors[1][i]) {
+			return replayGap{}, errors.New("нет совпадающих соседей на линиях A/B")
+		}
+		sid, stamp, err := orderLogIdentity(raw, num)
+		if err != nil {
+			return replayGap{}, err
+		}
+		if i == 1 && (session != sid || stamps[0] > stamp) {
+			return replayGap{}, errors.New("соседи относятся к разным сессиям или время убывает")
+		}
+		session, stamps[i] = sid, stamp
+	}
+	return replayGap{seq: seq, session: session, from: stamps[0], to: stamps[1]}, nil
+}
+
+func orderLogIdentity(raw []byte, seq uint32) (uint32, uint64, error) {
+	p, err := simba.ParsePacket(raw, simba.SchemaVersion10)
+	if err != nil {
+		return 0, 0, err
+	}
+	inc, ok := p.Incremental()
+	h := p.Header()
+	if !ok || inc.ExchangeTradingSessionID == 0 || inc.ExchangeTradingSessionID == simba.NullUint32 || h.MsgSeqNum != seq || h.SendingTime == 0 || h.SendingTime > math.MaxInt64 {
+		return 0, 0, errors.New("неподходящий номер, сессия или время инкрементального пакета")
+	}
+	for count := 0; ; count++ {
+		msg, has, err := p.Next()
+		if err != nil {
+			return 0, 0, err
+		}
+		if !has {
+			if count == 0 {
+				return 0, 0, errors.New("пакет не содержит сообщений")
+			}
+			return inc.ExchangeTradingSessionID, h.SendingTime, nil
+		}
+		if msg.Header.SchemaID != simba.SchemaID || msg.Header.Version != simba.SchemaVersion10 {
+			return 0, 0, simba.ErrSchemaVersion
+		}
+		size := int(msg.Header.BlockLength)
+		valid := false
+		switch msg.Kind {
+		case simba.KindHeartbeat:
+			valid = size == 0
+		case simba.KindSequenceReset, simba.KindEmptyBook:
+			valid = size == 4 && count == 0 && len(raw) == 40
+		case simba.KindBestPrices:
+			_, decoded := msg.BestPrices()
+			valid = size == 0 && decoded && binary.LittleEndian.Uint16(msg.Body()) == 36
+		case simba.KindOrderUpdate, simba.KindOrderExecution:
+			want := 50
+			if msg.Kind == simba.KindOrderExecution {
+				want = 74
+			}
+			body := msg.Body()
+			valid = size == want && body[size-2] <= 2 && (body[size-1] == '0' || body[size-1] == '1')
+		}
+		if !valid {
+			return 0, 0, errors.New("некорректное сообщение ORDERS-LOG v10")
+		}
+	}
+}
+
+func (gap replayGap) request(addr netip.AddrPort) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	client := simba.ReplayClient{Addr: addr.String(), Version: simba.SchemaVersion10}
+	var packet []byte
+	res, err := client.Replay(ctx, gap.seq, gap.seq, func(buf []byte) {
+		if packet == nil {
+			packet = bytes.Clone(buf)
+		}
+	})
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", addr, err)
+	}
+	if res.Packets != 1 || res.FirstSeq != gap.seq || res.LastSeq != gap.seq {
+		return nil, fmt.Errorf("%s: неверный диапазон ответа", addr)
+	}
+	sid, stamp, err := orderLogIdentity(packet, gap.seq)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", addr, err)
+	}
+	if sid != gap.session || stamp < gap.from || stamp > gap.to {
+		return nil, fmt.Errorf("%s: сессия или время вне архивного пропуска", addr)
+	}
+	return packet, nil
+}
