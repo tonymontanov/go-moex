@@ -339,3 +339,70 @@ func TestWorkingOrderConditionalCancel(t *testing.T) {
 	sendOrder(t, c, life, "submit", req, 200)
 	lookup(second.OrderID, 409)
 }
+
+func TestOneWayHandover(t *testing.T) {
+	dir, a := newVenueClient(t)
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- runVenue(ctx, dir, false, false, 0, true) }()
+	defer func() {
+		stop()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	dial := func(name string) *http.Client {
+		tr := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", filepath.Join(dir, name))
+		}}
+		t.Cleanup(tr.CloseIdleConnections)
+		return &http.Client{Transport: tr, Timeout: 3 * time.Second}
+	}
+	b, admin := dial("standby.sock"), dial("admin.sock")
+	session := func(c *http.Client, readonly bool) int64 {
+		for i := 0; i < 100; i++ {
+			r, err := c.Get("http://venue/session")
+			if err != nil {
+				time.Sleep(10 * time.Millisecond)
+				continue
+			}
+			defer r.Body.Close()
+			var v struct {
+				Life     int64
+				ReadOnly bool `json:"read_only"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&v); err != nil || v.Life <= 0 || v.ReadOnly != readonly {
+				t.Fatalf("%+v %v", v, err)
+			}
+			return v.Life
+		}
+		t.Fatal("no session")
+		return 0
+	}
+	life := session(a, false)
+	if session(b, true) != life {
+		t.Fatal("different life")
+	}
+	deny := func(c *http.Client) {
+		for _, op := range []string{"submit", "submit-checked", "cancel", "cancel-owned"} {
+			sendOrder(t, c, life, op, nil, 403)
+		}
+		sendOrder(t, c, life, "handover", nil, 404)
+	}
+	deny(b)
+	sendOrder(t, admin, life+1, "handover", nil, 404)
+	order := types.CreateOrderRequest{ClientOrderID: "65537", ClOrdLinkID: 65537, ExpectedSecurityID: instrument, Account: account, Symbol: symbol, Side: types.SideBuy, Price: decimal.New(14372, -4), Quantity: 2, TimeInForce: types.TimeInForceDay}
+	got := sendOrder(t, a, life, "submit", order, 200)
+	sendOrder(t, admin, life, "handover", nil, 204)
+	sendOrder(t, admin, life, "handover", nil, 409)
+	deny(a)
+	if session(a, true) != life || session(b, false) != life {
+		t.Fatal("life changed")
+	}
+	cancel := types.CancelOrderRequest{ClientOrderID: "65538", OrderID: got.OrderID, Symbol: symbol, Side: types.SideBuy, Quantity: 2}
+	sendOrder(t, a, life, "cancel", cancel, 403)
+	sendOrder(t, b, life, "cancel", cancel, 200)
+}

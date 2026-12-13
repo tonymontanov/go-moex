@@ -29,12 +29,19 @@ const symbol = "ED-6.27"
 // У всех операций одного процесса общий локальный счёт и номер жизни репликации.
 // Клиент выбирает этот номер в пути запроса до обращения к TWIME.
 func serveVenue(ctx context.Context, dir string, lose, fillOne bool, marketSession int32) error {
+	return runVenue(ctx, dir, lose, fillOne, marketSession, false)
+}
+
+func runVenue(ctx context.Context, dir string, lose, fillOne bool, marketSession int32, handover bool) error {
 	info, err := os.Lstat(dir)
 	if err != nil {
 		return err
 	}
 	mode := info.Mode()
 	shared := mode.Perm() == 0770 && mode&os.ModeSetgid != 0
+	if handover && shared {
+		return errors.New("handover requires a private simulator directory (0700)")
+	}
 	if !info.IsDir() || (mode.Perm() != 0700 && !shared) {
 		return errors.New("run-dir must be a private directory (0700 or managed 02770)")
 	}
@@ -68,9 +75,31 @@ func serveVenue(ctx context.Context, dir string, lose, fillOne bool, marketSessi
 	if err := os.Chmod(ln.Addr().String(), socketMode); err != nil {
 		return err
 	}
+	// Право задаёт сокет, к которому подключён процесс. Входы ядер
+	// пробрасываются отдельно. Каталог шлюза доступен только оператору.
+	listeners := []net.Listener{ln}
+	if handover {
+		for _, name := range []string{"standby.sock", "admin.sock"} {
+			socket, err := net.Listen("unix", filepath.Join(dir, name))
+			if err != nil {
+				return err
+			}
+			defer socket.Close()
+			if err := os.Chmod(socket.Addr().String(), 0600); err != nil {
+				return err
+			}
+			listeners = append(listeners, socket)
+		}
+	}
+	var mu sync.Mutex
+	active := ln.Addr().String()
+	sender := func(r *http.Request) bool {
+		return r.Context().Value(http.LocalAddrContextKey).(net.Addr).String() == active
+	}
 	mux := http.NewServeMux()
 	prefix := "/runs/" + strconv.FormatInt(life, 10)
 	session := struct {
+		ReadOnly       bool   `json:"read_only,omitempty"`
 		Life           int64  `json:"life"`
 		Account        string `json:"account"`
 		Instrument     int32  `json:"instrument"`
@@ -84,7 +113,11 @@ func serveVenue(ctx context.Context, dir string, lose, fillOne bool, marketSessi
 		session.MarketSource, session.MarketSession = "simba-t1", marketSession
 	}
 	mux.HandleFunc("GET /session", func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(session)
+		view := session
+		mu.Lock()
+		view.ReadOnly = !sender(r)
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(view)
 	})
 	// Модель раз в секунду публикует полный срез своего постоянного рынка.
 	// Чтение по HTTP само не обновляет время публикации.
@@ -130,10 +163,13 @@ func serveVenue(ctx context.Context, dir string, lose, fillOne bool, marketSessi
 		_ = json.NewEncoder(w).Encode(order)
 	})
 	// Один TWIME-клиент на запрос: потерянная сессия закрывается до следующей команды.
-	var mu sync.Mutex
 	trade := func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
+		if !sender(r) {
+			http.Error(w, "observer only", http.StatusForbidden)
+			return
+		}
 		actionCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 		defer cancel()
 		cfg := moex.DefaultConfig()
@@ -254,9 +290,34 @@ func serveVenue(ctx context.Context, dir string, lose, fillOne bool, marketSessi
 	mux.HandleFunc("POST "+prefix+"/submit-checked", trade)
 	mux.HandleFunc("POST "+prefix+"/cancel", trade)
 	mux.HandleFunc("POST "+prefix+"/cancel-owned", trade)
-	server := &http.Server{Handler: mux, ReadTimeout: 10 * time.Second, WriteTimeout: 12 * time.Second, BaseContext: func(net.Listener) context.Context { return ctx }}
-	done := make(chan error, 1)
-	go func() { done <- server.Serve(ln) }()
+	var handler http.Handler = mux
+	if handover {
+		admin := http.NewServeMux()
+		admin.HandleFunc("POST "+prefix+"/handover", func(w http.ResponseWriter, r *http.Request) {
+			// Смена после завершения принятой команды, даже при потере ответа.
+			mu.Lock()
+			defer mu.Unlock()
+			if active != ln.Addr().String() {
+				http.Error(w, "already transferred", 409)
+				return
+			}
+			active = listeners[1].Addr().String()
+			w.WriteHeader(http.StatusNoContent)
+		})
+		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Context().Value(http.LocalAddrContextKey).(net.Addr).String() == listeners[2].Addr().String() {
+				admin.ServeHTTP(w, r)
+				return
+			}
+			mux.ServeHTTP(w, r)
+		})
+	}
+	server := &http.Server{Handler: handler, ReadTimeout: 10 * time.Second, WriteTimeout: 12 * time.Second, BaseContext: func(net.Listener) context.Context { return ctx }}
+	defer server.Close()
+	done := make(chan error, len(listeners))
+	for _, socket := range listeners {
+		go func(l net.Listener) { done <- server.Serve(l) }(socket)
+	}
 	select {
 	case err := <-done:
 		return err
@@ -266,8 +327,10 @@ func serveVenue(ctx context.Context, dir string, lose, fillOne bool, marketSessi
 		if err := server.Shutdown(closing); err != nil {
 			return fmt.Errorf("shutdown: %w", err)
 		}
-		if err := <-done; !errors.Is(err, http.ErrServerClosed) {
-			return err
+		for range listeners {
+			if err := <-done; !errors.Is(err, http.ErrServerClosed) {
+				return err
+			}
 		}
 		return nil
 	}
