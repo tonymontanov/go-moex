@@ -235,6 +235,20 @@ func runVenue(ctx context.Context, dir string, lose, fillOne bool, marketSession
 			return
 		}
 		if independent {
+			// Обычная отмена приходит с номером заявки из приватной ленты.
+			// Привязываем её к проверенной записи шлюза до выдачи разрешения.
+			if !submitting && !conditional {
+				current, ok := gateway.Working(cancelOrder.OrderID)
+				side := types.SideBuy
+				if current.Side == "sell" {
+					side = types.SideSell
+				}
+				if !ok || cancelOrder.Symbol != symbol || cancelOrder.Side != side || cancelOrder.Quantity != current.Remaining {
+					http.Error(w, "unverified simulator remainder", 409)
+					return
+				}
+				expected, conditional = current, true
+			}
 			n := owner(r)
 			valid := func(link int32) bool { return link>>16 == n && link&0xffff != 0 }
 			if !(conditional && valid(expected.Link) || checked && valid(submission.Order.ClOrdLinkID) && submission.Order.ClientOrderID == strconv.FormatInt(int64(submission.Order.ClOrdLinkID), 10)) {
