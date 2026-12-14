@@ -56,8 +56,11 @@ func TestPositionReview(t *testing.T) {
 				}
 				m := fix.NewMessage("8")
 				stamp := sentTime
+				if edits[52] != "" {
+					stamp = edits[52]
+				}
 				if dup {
-					m.SetStr(43, "Y").SetStr(122, sentTime)
+					m.SetStr(43, "Y").SetStr(122, stamp)
 					stamp = replayTime
 				}
 				for _, tag := range []int{37, 40, 44, 11, 17, 150, 39, 1, 55, 336, 54, 31, 32, 38, 14, 151, 60, 75, 64, 6029} {
@@ -73,6 +76,18 @@ func TestPositionReview(t *testing.T) {
 				return fix.Encode(peer, target, seq, stamp, m)
 			}
 			join := func(f ...[]byte) []byte { return bytes.Join(f, nil) }
+			t.Run("archive_instrument", func(t *testing.T) {
+				original := scope
+				defer func() { scope = original }()
+				scope.Lot = "1"
+				scope.Symbol, scope.Unit = "MGNT", "MGNT"
+				price, cash := "3045", "16955"
+				if market == "currency" {
+					scope.Symbol, scope.Unit = "GLDRUB_TOM", "GLD"
+					price, cash = "10401.3", "9598.7"
+				}
+				checkArchivePosition(t, scope, price, cash, frame)
+			})
 			trade := join(frame(false, 5, "55", false, nil), frame(false, 6, "56", false, nil), frame(false, 7, "99", false, map[int]string{1: "OTHER"}))
 			dc := join(frame(true, 82, "56", false, nil), frame(true, 82, "56", true, nil), frame(true, 83, "55", false, nil), frame(true, 84, "99", false, map[int]string{1: "OTHER"}))
 			check := func(t *testing.T, end positionSnapshot, tx, copyData []byte, want string) {
@@ -209,4 +224,57 @@ func TestPositionReview(t *testing.T) {
 			})
 		})
 	}
+}
+
+// Две ленты синтетические. После восстановления из промежуточного
+// снимка снятие остатка не должно повторно менять деньги и позицию.
+func checkArchivePosition(t *testing.T, scope positionScope, price, cash string, frame func(bool, int64, string, bool, map[int]string) []byte) {
+	t.Helper()
+	other := workingOrder{Limit: price, Side: "1", Ref: "R99", Total: "2", Cum: "0"}
+	start := positionSnapshot{positionScope: scope, AsOf: time.Date(2026, 12, 10, 10, 59, 0, 0, time.UTC), TradeSeq: 4, CopySeq: 81, Units: "5", Cash: "20000", Orders: map[string]workingOrder{"99": other}}
+	mid := start
+	mid.AsOf = start.AsOf.Add(75 * time.Second)
+	mid.Units, mid.Cash = "6", cash
+	mid.TradeSeq, mid.CopySeq = 6, 83
+	mid.Orders = map[string]workingOrder{"99": other, "55": {Limit: price, Side: "1", Ref: "R55", Total: "2", Cum: "1"}}
+	end := mid
+	end.AsOf = start.AsOf.Add(2 * time.Minute)
+	end.TradeSeq, end.CopySeq = 7, 84
+	end.Orders = map[string]workingOrder{"99": other}
+	stream := func(dc bool) ([]byte, []byte) {
+		n := start.TradeSeq + 1
+		ref := "CXL-1"
+		if dc {
+			n = start.CopySeq + 1
+			ref = "N/A"
+		}
+		place := map[int]string{150: "0", 39: "0", 14: "0", 32: "", 31: "", 151: "2", 38: "2", 44: price, 17: "NEW"}
+		fill := map[int]string{14: "1", 32: "1", 31: price, 38: "2", 44: price}
+		cancel := map[int]string{150: "4", 39: "4", 14: "1", 32: "", 31: "", 151: "0", 38: "2", 44: price, 17: "CANCEL", 11: ref, 60: "20261210-11:00:20", 52: "20261210-11:00:20.123456789"}
+		first := bytes.Join([][]byte{frame(dc, n, "55", false, place), frame(dc, n+1, "55", false, fill)}, nil)
+		if dc {
+			first = append(first, frame(dc, n+1, "55", true, fill)...)
+		}
+		return first, frame(dc, n+2, "55", false, cancel)
+	}
+	tx, tc := stream(false)
+	dc, cc := stream(true)
+	check := func(from, to positionSnapshot, trade, copyData []byte, want string, fills int) {
+		t.Helper()
+		r := positionReview{before: from, after: to}
+		got := r.compare(bytes.NewReader(trade), bytes.NewReader(copyData))
+		if got != want || got == "matched_position" && (r.result.Fills != fills || r.result.Open != len(to.Orders)) {
+			t.Fatalf("%s: got %s %+v, want %s", scope.Symbol, got, r.result, want)
+		}
+	}
+	check(start, mid, tx, dc, "matched_position", 1)
+	check(mid, end, tc, cc, "matched_position", 0)
+	check(start, end, append(tx, tc...), append(dc, cc...), "matched_position", 1)
+	bad := mid
+	bad.Cash = start.Cash
+	check(start, bad, tx, dc, "gross_cash_mismatch", 0)
+	bad = mid
+	bad.Units = start.Units
+	check(start, bad, tx, dc, "position_mismatch", 0)
+	check(mid, end, tc, nil, "drop_copy_incomplete_interval", 0)
 }
