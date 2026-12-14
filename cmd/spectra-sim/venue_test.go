@@ -340,7 +340,8 @@ func TestWorkingOrderConditionalCancel(t *testing.T) {
 	lookup(second.OrderID, 409)
 }
 
-func TestOneWayHandover(t *testing.T) {
+func handoverVenue(t *testing.T) (*http.Client, *http.Client, *http.Client, int64, func(*http.Client, bool) int64) {
+	t.Helper()
 	dir, a := newVenueClient(t)
 	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)
@@ -348,12 +349,12 @@ func TestOneWayHandover(t *testing.T) {
 	ctx, stop := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- runVenue(ctx, dir, false, false, 0, true, false) }()
-	defer func() {
+	t.Cleanup(func() {
 		stop()
 		if err := <-done; err != nil {
 			t.Error(err)
 		}
-	}()
+	})
 	dial := func(name string) *http.Client {
 		tr := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, "unix", filepath.Join(dir, name))
@@ -386,6 +387,51 @@ func TestOneWayHandover(t *testing.T) {
 	if session(b, true) != life {
 		t.Fatal("different life")
 	}
+	return a, b, admin, life, session
+}
+
+func TestAdminFillBeforeCancel(t *testing.T) {
+	a, b, admin, life, _ := handoverVenue(t)
+	req := types.CreateOrderRequest{ClientOrderID: "65537", ClOrdLinkID: 65537, ExpectedSecurityID: instrument, Account: account, Symbol: symbol, Side: types.SideBuy, Price: decimal.New(14372, -4), Quantity: 2, TimeInForce: types.TimeInForceDay}
+	got := sendOrder(t, a, life, "submit", req, 200)
+	r, err := a.Get(fmt.Sprintf("http://venue/runs/%d/working/%d", life, got.OrderID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var expected twimetest.WorkingOrder
+	err = json.NewDecoder(r.Body).Decode(&expected)
+	r.Body.Close()
+	if err != nil || expected.Remaining != 2 {
+		t.Fatal(err, expected)
+	}
+	for _, c := range []*http.Client{a, b} {
+		sendOrder(t, c, life, "fill", expected, 404)
+	}
+	sendOrder(t, admin, life+1, "fill", expected, 404)
+	sendOrder(t, admin, life, "fill", map[string]string{"extra": "invalid"}, 400)
+	stale := expected
+	stale.Remaining--
+	sendOrder(t, admin, life, "fill", stale, 409)
+	sendOrder(t, admin, life, "fill", expected, 204)
+	sendOrder(t, admin, life, "fill", expected, 409)
+	sendOrder(t, a, life, "cancel-owned", expected, 409)
+	r, err = a.Get(fmt.Sprintf("http://venue/runs/%d/snapshot", life))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Body.Close()
+	v, err := plaza.Replay(r.Body, account)
+	if err != nil || !v.Complete() || len(v.Orders) != 0 || len(v.OrderLog) != 2 || len(v.Deals) != 1 || len(v.Positions) != 1 {
+		t.Fatal(err, v)
+	}
+	fill, deal := v.OrderLog[1], v.Deals[0]
+	if fill.Action != 2 || fill.Order != got.OrderID || fill.Remaining != 0 || deal.BuyOrder != got.OrderID || deal.Quantity != 2 || v.Positions[0].Quantity != 2 {
+		t.Fatal(v)
+	}
+}
+
+func TestOneWayHandover(t *testing.T) {
+	a, b, admin, life, session := handoverVenue(t)
 	deny := func(c *http.Client) {
 		for _, op := range []string{"submit", "submit-checked", "cancel", "cancel-owned"} {
 			sendOrder(t, c, life, op, nil, 403)

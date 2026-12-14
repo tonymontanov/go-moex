@@ -165,7 +165,7 @@ func (a *AccountGateway) handle(g *Gateway, f twime.Frame) bool {
 		publish(ack)
 		if a.fillOne && qty >= 2 {
 			a.fillOne = false
-			execution := a.executeOne(r, ack)
+			execution := a.execute(r, ack, 1)
 			w := a.working[orderID]
 			w.Remaining = int64(execution.OrderQty)
 			a.working[orderID] = w
@@ -203,25 +203,50 @@ func (a *AccountGateway) handle(g *Gateway, f twime.Frame) bool {
 	return true
 }
 
+// FillRemaining моделирует исполнение между запросами клиента. Снимок
+// имитатора поддерживает одну сделку, прежнюю сделку не перезаписываем.
+func (a *AccountGateway) FillRemaining(expected WorkingOrder) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	current, ok := a.workingLocked(expected.OrderID)
+	row, active := a.active[expected.OrderID]
+	if !ok || !active || current != expected || row.Remaining != current.Remaining || row.ExtID != current.Link || a.deal != nil || a.fillOne {
+		return false
+	}
+	price, err := decimal.NewFromString(row.Price)
+	if err != nil {
+		return false
+	}
+	// workingLocked подтвердил совпадение ClientID и положительной ссылки.
+	ack := twime.NewOrderSingleResponse{ClOrdID: uint64(row.ExtID), Price: price.Shift(5).IntPart(), Side: twime.Side(row.Side), Flags: twime.FlagDay}
+	a.Record(a.execute(row, ack, uint32(row.Remaining)))
+	return true
+}
+
 // Вызывается под блокировкой счёта. Номера ревизий независимы для каждой таблицы.
-func (a *AccountGateway) executeOne(order plaza.Row, ack twime.NewOrderSingleResponse) twime.ExecutionSingleReport {
+func (a *AccountGateway) execute(order plaza.Row, ack twime.NewOrderSingleResponse, qty uint32) twime.ExecutionSingleReport {
 	order.Action = 2
-	order.Remaining--
-	a.active[order.Order] = order
+	order.Remaining -= int64(qty)
+	if order.Remaining == 0 {
+		delete(a.active, order.Order)
+		delete(a.working, order.Order)
+	} else {
+		a.active[order.Order] = order
+	}
 	a.appendRow(order)
-	deal := plaza.Row{ID: 1, Rev: 1, Deal: 1, Session: order.Session, Instrument: order.Instrument, Price: order.Price, Quantity: 1}
+	deal := plaza.Row{ID: 1, Rev: 1, Deal: 1, Session: order.Session, Instrument: order.Instrument, Price: order.Price, Quantity: int64(qty)}
 	if ack.Side == twime.SideBuy {
 		deal.BuyOrder = order.Order
-		a.position.Quantity++
+		a.position.Quantity += int64(qty)
 	} else {
 		deal.SellOrder = order.Order
-		a.position.Quantity--
+		a.position.Quantity -= int64(qty)
 	}
 	a.deal = &deal
 	a.position.Rev++
 	return twime.ExecutionSingleReport{
 		ClOrdID: ack.ClOrdID, Timestamp: twime.TimestampOf(time.Now()), OrderID: order.Order, TrdMatchID: deal.Deal,
-		Flags: ack.Flags, LastPx: ack.Price, LastQty: 1, OrderQty: uint32(order.Remaining),
+		Flags: ack.Flags, LastPx: ack.Price, LastQty: qty, OrderQty: uint32(order.Remaining),
 		TradingSessionID: order.Session, ClOrdLinkID: order.ExtID, SecurityID: order.Instrument, Side: ack.Side,
 	}
 }

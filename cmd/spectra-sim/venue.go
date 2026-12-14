@@ -339,6 +339,23 @@ func runVenue(ctx context.Context, dir string, lose, fillOne bool, marketSession
 	var handler http.Handler = mux
 	if handover {
 		admin := http.NewServeMux()
+		// Только через закрытый сокет стенда. Ядру доступен лишь клиентский вход.
+		admin.HandleFunc("POST "+prefix+"/fill", func(w http.ResponseWriter, r *http.Request) {
+			var expected twimetest.WorkingOrder
+			d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192))
+			d.DisallowUnknownFields()
+			if d.Decode(&expected) != nil || d.Decode(new(any)) != io.EOF {
+				http.Error(w, "invalid order", http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if !gateway.FillRemaining(expected) {
+				http.Error(w, "cannot fill order", http.StatusConflict)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		})
 		admin.HandleFunc("POST "+prefix+"/handover", func(w http.ResponseWriter, r *http.Request) {
 			// Смена после завершения принятой команды, даже при потере ответа.
 			mu.Lock()
