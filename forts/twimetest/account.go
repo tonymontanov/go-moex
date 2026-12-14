@@ -166,9 +166,6 @@ func (a *AccountGateway) handle(g *Gateway, f twime.Frame) bool {
 		if a.fillOne && qty >= 2 {
 			a.fillOne = false
 			execution := a.execute(r, ack, 1)
-			w := a.working[orderID]
-			w.Remaining = int64(execution.OrderQty)
-			a.working[orderID] = w
 			publish(execution)
 		}
 		if a.loseAck {
@@ -206,11 +203,20 @@ func (a *AccountGateway) handle(g *Gateway, f twime.Frame) bool {
 // FillRemaining моделирует исполнение между запросами клиента. Снимок
 // имитатора поддерживает одну сделку, прежнюю сделку не перезаписываем.
 func (a *AccountGateway) FillRemaining(expected WorkingOrder) bool {
+	return a.fill(expected, expected.Remaining)
+}
+
+// FillOne оставляет как минимум один контракт для последующей отмены.
+func (a *AccountGateway) FillOne(expected WorkingOrder) bool {
+	return expected.Remaining > 1 && a.fill(expected, 1)
+}
+
+func (a *AccountGateway) fill(expected WorkingOrder, qty int64) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	current, ok := a.workingLocked(expected.OrderID)
 	row, active := a.active[expected.OrderID]
-	if !ok || !active || current != expected || row.Remaining != current.Remaining || row.ExtID != current.Link || a.deal != nil || a.fillOne {
+	if !ok || !active || qty <= 0 || qty > current.Remaining || current != expected || row.Remaining != current.Remaining || row.ExtID != current.Link || a.deal != nil || a.fillOne {
 		return false
 	}
 	price, err := decimal.NewFromString(row.Price)
@@ -219,7 +225,7 @@ func (a *AccountGateway) FillRemaining(expected WorkingOrder) bool {
 	}
 	// workingLocked подтвердил совпадение ClientID и положительной ссылки.
 	ack := twime.NewOrderSingleResponse{ClOrdID: uint64(row.ExtID), Price: price.Shift(5).IntPart(), Side: twime.Side(row.Side), Flags: twime.FlagDay}
-	a.Record(a.execute(row, ack, uint32(row.Remaining)))
+	a.Record(a.execute(row, ack, uint32(qty)))
 	return true
 }
 
@@ -232,6 +238,9 @@ func (a *AccountGateway) execute(order plaza.Row, ack twime.NewOrderSingleRespon
 		delete(a.working, order.Order)
 	} else {
 		a.active[order.Order] = order
+		w := a.working[order.Order]
+		w.Remaining = order.Remaining
+		a.working[order.Order] = w
 	}
 	a.appendRow(order)
 	deal := plaza.Row{ID: 1, Rev: 1, Deal: 1, Session: order.Session, Instrument: order.Instrument, Price: order.Price, Quantity: int64(qty)}

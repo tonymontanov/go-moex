@@ -391,6 +391,11 @@ func handoverVenue(t *testing.T) (*http.Client, *http.Client, *http.Client, int6
 }
 
 func TestAdminFillBeforeCancel(t *testing.T) {
+	t.Run("full", func(t *testing.T) { adminFillBeforeCancel(t, "fill", 2) })
+	t.Run("partial", func(t *testing.T) { adminFillBeforeCancel(t, "fill-one", 1) })
+}
+
+func adminFillBeforeCancel(t *testing.T, action string, quantity int64) {
 	a, b, admin, life, _ := handoverVenue(t)
 	req := types.CreateOrderRequest{ClientOrderID: "65537", ClOrdLinkID: 65537, ExpectedSecurityID: instrument, Account: account, Symbol: symbol, Side: types.SideBuy, Price: decimal.New(14372, -4), Quantity: 2, TimeInForce: types.TimeInForceDay}
 	got := sendOrder(t, a, life, "submit", req, 200)
@@ -405,28 +410,42 @@ func TestAdminFillBeforeCancel(t *testing.T) {
 		t.Fatal(err, expected)
 	}
 	for _, c := range []*http.Client{a, b} {
-		sendOrder(t, c, life, "fill", expected, 404)
+		sendOrder(t, c, life, action, expected, 404)
 	}
-	sendOrder(t, admin, life+1, "fill", expected, 404)
-	sendOrder(t, admin, life, "fill", map[string]string{"extra": "invalid"}, 400)
+	sendOrder(t, admin, life+1, action, expected, 404)
+	sendOrder(t, admin, life, action, map[string]string{"extra": "invalid"}, 400)
 	stale := expected
 	stale.Remaining--
-	sendOrder(t, admin, life, "fill", stale, 409)
-	sendOrder(t, admin, life, "fill", expected, 204)
-	sendOrder(t, admin, life, "fill", expected, 409)
+	sendOrder(t, admin, life, action, stale, 409)
+	sendOrder(t, admin, life, action, expected, 204)
+	sendOrder(t, admin, life, action, expected, 409)
 	sendOrder(t, a, life, "cancel-owned", expected, 409)
+	rows := 2
+	if quantity == 1 {
+		rows++
+		expected.Remaining = 1
+		sendOrder(t, admin, life, "fill", expected, 409)
+		sendOrder(t, a, life, "cancel-owned", expected, 200)
+		sendOrder(t, a, life, "cancel-owned", expected, 409)
+	}
 	r, err = a.Get(fmt.Sprintf("http://venue/runs/%d/snapshot", life))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer r.Body.Close()
 	v, err := plaza.Replay(r.Body, account)
-	if err != nil || !v.Complete() || len(v.Orders) != 0 || len(v.OrderLog) != 2 || len(v.Deals) != 1 || len(v.Positions) != 1 {
+	if err != nil || !v.Complete() || len(v.Orders) != 0 || len(v.OrderLog) != rows || len(v.Deals) != 1 || len(v.Positions) != 1 {
 		t.Fatal(err, v)
 	}
 	fill, deal := v.OrderLog[1], v.Deals[0]
-	if fill.Action != 2 || fill.Order != got.OrderID || fill.Remaining != 0 || deal.BuyOrder != got.OrderID || deal.Quantity != 2 || v.Positions[0].Quantity != 2 {
+	if fill.Action != 2 || fill.Order != got.OrderID || fill.Remaining != 2-quantity || deal.BuyOrder != got.OrderID || deal.Quantity != quantity || v.Positions[0].Quantity != quantity {
 		t.Fatal(v)
+	}
+	if rows == 3 {
+		cancel := v.OrderLog[2]
+		if cancel.Action != 0 || cancel.Remaining != 0 || cancel.Order != got.OrderID {
+			t.Fatal(cancel)
+		}
 	}
 }
 
