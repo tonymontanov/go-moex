@@ -347,6 +347,16 @@ func runVenue(ctx context.Context, dir string, lose, fillOne bool, marketSession
 				http.Error(w, "already transferred", 409)
 				return
 			}
+			if independent {
+				if bindings[1] == "" || bindings[3] == "" {
+					http.Error(w, "both independent senders must be bound", http.StatusConflict)
+					return
+				}
+				if !gateway.RetireSender(1) {
+					http.Error(w, "sender has working orders", http.StatusConflict)
+					return
+				}
+			}
 			active = listeners[1].Addr().String()
 			w.WriteHeader(http.StatusNoContent)
 		})

@@ -65,3 +65,25 @@ func (a *AccountGateway) RequireCancelPermit(id uint64, expected WorkingOrder) b
 	a.cancels[id] = expected
 	return true
 }
+
+// RetireSender проверяет весь диапазон отправителя, включая заявки
+// с потерянным подтверждением и неоднозначной ссылкой. Вызывающий
+// сериализует выдачу новых разрешений и смену входа на шлюзе.
+func (a *AccountGateway) RetireSender(owner int32) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, row := range a.active {
+		if row.ExtID>>16 == owner && row.Remaining > 0 {
+			return false
+		}
+	}
+	// После тайм-аута HTTP кадр TWIME мог ещё не попасть в handle.
+	// Простое удаление разрешения оставило бы путь без проверки ревизии.
+	for id := range a.permits {
+		if id>>16 == uint64(owner) {
+			a.used[id] = true
+			delete(a.permits, id)
+		}
+	}
+	return true
+}

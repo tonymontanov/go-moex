@@ -407,6 +407,17 @@ func TestOneWayHandover(t *testing.T) {
 	sendOrder(t, b, life, "cancel", cancel, 200)
 }
 
+type boundTransport struct {
+	http.RoundTripper
+	id string
+}
+
+func (b boundTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	r := req.Clone(req.Context())
+	r.Header.Set("X-Simulator-Core-ID", b.id)
+	return b.RoundTripper.RoundTrip(r)
+}
+
 func TestIndependentSenderBinding(t *testing.T) {
 	dir, a := newVenueClient(t)
 	if err := os.Chmod(dir, 0700); err != nil {
@@ -414,13 +425,14 @@ func TestIndependentSenderBinding(t *testing.T) {
 	}
 	ctx, stop := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { done <- runVenue(ctx, dir, false, false, 0, true, true) }()
+	go func() { done <- runVenue(ctx, dir, true, true, 0, true, true) }()
 	defer func() {
 		stop()
 		if err := <-done; err != nil {
 			t.Error(err)
 		}
 	}()
+	var life int64
 	session := func(c *http.Client, id string, want, owner int) {
 		for range 100 {
 			req, _ := http.NewRequestWithContext(ctx, "GET", "http://venue/session", nil)
@@ -434,9 +446,15 @@ func TestIndependentSenderBinding(t *testing.T) {
 			if r.StatusCode != want {
 				t.Fatalf("status=%d want %d", r.StatusCode, want)
 			}
-			var v struct{ Owner int }
+			var v struct {
+				Owner int
+				Life  int64
+			}
 			if want == 200 && (json.NewDecoder(r.Body).Decode(&v) != nil || v.Owner != owner) {
 				t.Fatalf("owner=%d", v.Owner)
+			}
+			if want == 200 {
+				life = v.Life
 			}
 			return
 		}
@@ -450,5 +468,23 @@ func TestIndependentSenderBinding(t *testing.T) {
 	session(a, "core-a", 200, 1)
 	session(a, "core-b", 403, 0)
 	session(b, "core-a", 403, 0)
+	admin := &http.Client{Timeout: 8 * time.Second, Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", filepath.Join(dir, "admin.sock"))
+	}}}
+	defer admin.CloseIdleConnections()
+	sendOrder(t, admin, life, "handover", nil, 409)
 	session(b, "core-b", 200, 3)
+	a.Transport = boundTransport{a.Transport, "core-a"}
+	b.Transport = boundTransport{b.Transport, "core-b"}
+	order := types.CreateOrderRequest{ClientOrderID: "65537", ClOrdLinkID: 65537, ExpectedSecurityID: instrument, Account: account, Symbol: symbol, Side: types.SideBuy, Price: decimal.New(14372, -4), Quantity: 2, TimeInForce: types.TimeInForceDay}
+	checked := map[string]any{"order": order, "order_log_revision": 0, "expires_at": time.Now().Add(time.Minute)}
+	// Шлюз принял заявку и исполнил одну штуку, подтверждение потеряно.
+	sendOrder(t, a, life, "submit-checked", checked, 502)
+	sendOrder(t, admin, life, "handover", nil, 409)
+	cancel := types.CancelOrderRequest{OrderID: 1, Symbol: symbol, Side: types.SideBuy, Quantity: 1}
+	sendOrder(t, b, life, "cancel", cancel, 403)
+	sendOrder(t, a, life, "cancel", cancel, 200)
+	sendOrder(t, admin, life, "handover", nil, 204)
+	sendOrder(t, a, life, "submit-checked", checked, 403)
+	sendOrder(t, admin, life, "handover", nil, 409)
 }
