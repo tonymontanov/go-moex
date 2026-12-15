@@ -4,6 +4,8 @@ package plaza
 
 import (
 	"encoding/binary"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -93,5 +95,42 @@ func TestClearingEventDecode(t *testing.T) {
 	data[108] = 13
 	if _, err := l.decode("sys_events", data); err == nil {
 		t.Fatal("invalid month accepted")
+	}
+}
+
+func TestFuturesRateLayout(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	ini := filepath.Join(dir, "repl.ini")
+	if err := os.WriteFile(ini, []byte("[p2syslog]\nlogfile=./repl.log\ntraceini=./repl.trace.ini\nlogtoconsole=0\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	closeEnv, err := openNativeEnv(ini)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeEnv()
+	l := listener{layout: map[string]map[string]field{"futures_rate": {
+		"replID": {0, 8, "i8"}, "replRev": {8, 8, "i8"}, "replAct": {16, 8, "i8"},
+		"isin_id": {24, 4, "i4"}, "sess_id": {28, 4, "i4"},
+		"exchange_fee": {48, 15, "d26.2"}, "clearing_fee": {80, 15, "d26.2"},
+	}}}
+	data := make([]byte, 128)
+	binary.LittleEndian.PutUint64(data, 101)
+	binary.LittleEndian.PutUint64(data[8:], 102)
+	binary.LittleEndian.PutUint32(data[24:], 4750368)
+	binary.LittleEndian.PutUint32(data[28:], 11763)
+	copy(data[48:], []byte{2, 26, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12, 34, 56})
+	copy(data[80:], []byte{2, 26, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 7})
+	r, err := l.decode("futures_rate", data)
+	if err != nil || r.rateExchange != "1234.56" || r.rateClearing != "1.07" || r.Instrument != 4750368 || r.Session != 11763 {
+		t.Fatal(err, r.rateExchange, r.rateClearing)
+	}
+	if _, err = l.decode("futures_rate", data[:94]); err == nil {
+		t.Fatal("truncated rate")
+	}
+	binary.LittleEndian.PutUint64(data[16:], 1)
+	if r, err = l.decode("futures_rate", data); err != nil || !r.Removed || r.rateExchange != "" || r.rateClearing != "" {
+		t.Fatal("deleted rate")
 	}
 }

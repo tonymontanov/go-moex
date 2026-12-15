@@ -69,8 +69,9 @@ type listener struct {
 }
 
 var nativeEnv sync.Mutex
-var schemas = map[Stream]string{Book: "userorderbook.ini", Trades: "trades.ini", Positions: "pos.ini", Participant: "part.ini", Profile: "refdata.ini", Clearing: "clr.ini"}
+var schemas = map[Stream]string{FeeRate: "feerate.ini", Book: "userorderbook.ini", Trades: "trades.ini", Positions: "pos.ini", Participant: "part.ini", Profile: "refdata.ini", Clearing: "clr.ini"}
 var fields = map[string]string{
+	"futures_rate":   "isin_id:i4 sess_id:i4 exchange_fee:d26.2 clearing_fee:d26.2",
 	"money_clearing": "client_code:c7 date_money_clearing:t go:d16.2 amount_end:d21.2 free:d22.2",
 	"user":           "client_code:c7 login:c20",
 	"part":           "client_code:c7",
@@ -136,23 +137,36 @@ func ReadClearing(ctx context.Context, account, dir, ini string, port int, emit 
 	return readStreams(ctx, account, dir, ini, port, emit, []Stream{Clearing, Participant}, "", true)
 }
 
+// Для преобразования десятичных полей требуется открытое окружение
+// CGate даже при автономной проверке записей без подключения к роутеру.
+func openNativeEnv(ini string) (func(), error) {
+	if !nativeEnv.TryLock() {
+		return nil, fmt.Errorf("CGate environment already in use")
+	}
+	runtime.LockOSThread()
+	release := func() { runtime.UnlockOSThread(); nativeEnv.Unlock() }
+	if err := checked("env_open", cstring("ini="+ini+";key=11111111", func(p *C.char) C.CG_RESULT { return C.cg_env_open(p) })); err != nil {
+		release()
+		return nil, err
+	}
+	return func() { C.cg_env_close(); release() }, nil
+}
+
 func readStreams(ctx context.Context, account, dir, ini string, port int, emit func(Event) error, subscriptions []Stream, login string, withFunds bool) error {
-	if len(account) != 7 || emit == nil || port < 1 || port > 65535 || dir == "" || ini == "" || strings.ContainsAny(dir+ini, ";|\x00") {
+	publicFees := len(subscriptions) == 1 && subscriptions[0] == FeeRate
+	if (!publicFees && len(account) != 7) || (publicFees && account != "") || emit == nil || port < 1 || port > 65535 || dir == "" || ini == "" || strings.ContainsAny(dir+ini, ";|\x00") {
 		return fmt.Errorf("invalid CGate reader configuration")
 	}
-	if !nativeEnv.TryLock() {
-		return fmt.Errorf("CGate environment already in use")
-	}
-	defer nativeEnv.Unlock()
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-	if err := checked("env_open", cstring("ini="+ini+";key=11111111", func(p *C.char) C.CG_RESULT { return C.cg_env_open(p) })); err != nil {
+	closeEnv, err := openNativeEnv(ini)
+	if err != nil {
 		return err
 	}
-	defer C.cg_env_close()
+	defer closeEnv()
 	var conn *C.cg_conn_t
 	app := "private_snapshot"
-	if len(subscriptions) == 1 {
+	if publicFees {
+		app = "futures_rate_snapshot"
+	} else if len(subscriptions) == 1 {
 		app = "participant_visibility"
 	}
 	rc := cstring("p2tcp://127.0.0.1:"+strconv.Itoa(port)+";app_name="+app, func(p *C.char) C.CG_RESULT { return C.cg_conn_new(p, &conn) })
@@ -385,6 +399,20 @@ func (l *listener) decode(name string, data []byte) (Row, error) {
 	if r.Removed {
 		return r, nil
 	}
+	if name == "futures_rate" {
+		r.Instrument = i32("isin_id")
+		r.Session = i32("sess_id")
+		var err error
+		r.rateExchange, err = readMoney(layout["exchange_fee"].kind, value("exchange_fee"))
+		if err != nil {
+			return Row{}, fmt.Errorf("futures_rate.exchange_fee: %w", err)
+		}
+		r.rateClearing, err = readMoney(layout["clearing_fee"].kind, value("clearing_fee"))
+		if err != nil {
+			return Row{}, fmt.Errorf("futures_rate.clearing_fee: %w", err)
+		}
+		return r, nil
+	}
 	if name == "user" {
 		r.Removed = !match("client_code") || string(bytes.TrimRight(value("login"), "\x00 ")) != l.login
 		return r, nil
@@ -493,4 +521,12 @@ func (l *listener) decode(name string, data []byte) (Row, error) {
 		r.Remaining = i64("private_amount_rest")
 	}
 	return r, nil
+}
+
+// ReadFuturesRate читает первый полный снимок ставок для анонимных сделок.
+// Для ограничения времени ожидания вызывающий задаёт срок через ctx.
+func ReadFuturesRate(ctx context.Context, dir, ini string, port int, session, instrument int32) (FuturesRate, error) {
+	return futuresRateSnapshot(ctx, session, instrument, func(emit func(Event) error) error {
+		return readStreams(ctx, "", dir, ini, port, emit, []Stream{FeeRate}, "", false)
+	})
 }

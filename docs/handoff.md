@@ -6,6 +6,10 @@ module addition, refactor) per project convention — see repository root
 "why is this weird" questions are answered here rather than re-litigated
 in code comments.
 
+## 15 декабря 2026 — снимок ставок FEERATE
+
+Добавлены ReadFuturesRate и отдельный клиент cmd/plaza-feerate с тегом cgate. Снимок привязан к инструменту и торговому дню. Порядок запуска и ограничения описаны в docs/plaza-private.md. Нативное декодирование d26.2 проверено на синтетических данных. Доступность подписки на полигоне ещё не проверена.
+
 ## 15 декабря 2026 — проверка денежных ревизий PART
 
 Replica проверяет монотонность и однозначность денежных ревизий выбранного раздела на commit. При конфликте чтение прекращается до получения новой реплики. Регрессия воспроизведена на искусственных событиях в TestFundsCommitConsistency. Подтверждения конфликта на биржевом потоке нет. Порядок восстановления описан в plaza-private.md.

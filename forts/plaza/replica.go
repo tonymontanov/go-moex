@@ -13,6 +13,7 @@ import (
 type Stream string
 
 const (
+	FeeRate     Stream = "FORTS_FEERATE_REPL"
 	Clearing    Stream = "FORTS_CLR_REPL"
 	Participant Stream = "FORTS_PART_REPL"
 	Profile     Stream = "FORTS_REFDATA_REPL"
@@ -33,26 +34,27 @@ type Row struct {
 	eventName      string
 	eventID        int64
 
-	funds       *ParticipantMoney
-	ID          int64  `json:"id"`
-	Rev         int64  `json:"rev"`
-	Removed     bool   `json:"removed,omitempty"`
-	Session     int32  `json:"session,omitempty"`
-	Instrument  int32  `json:"instrument,omitempty"`
-	Order       int64  `json:"order,omitempty"`
-	XStatus     uint64 `json:"xstatus,omitempty"`
-	ExtID       int32  `json:"ext_id,omitempty"`
-	Side        int8   `json:"side,omitempty"`
-	Price       string `json:"price,omitempty"`
-	Remaining   int64  `json:"remaining,omitempty"`
-	Action      int8   `json:"action,omitempty"`
-	Deal        int64  `json:"deal,omitempty"`
-	BuyOrder    int64  `json:"buy_order,omitempty"`
-	SellOrder   int64  `json:"sell_order,omitempty"`
-	Quantity    int64  `json:"quantity,omitempty"`
-	Publication int8   `json:"publication,omitempty"`
-	TradesRev   int64  `json:"trades_rev,omitempty"`
-	TradesLife  int64  `json:"trades_life,omitempty"`
+	rateExchange, rateClearing string
+	funds                      *ParticipantMoney
+	ID                         int64  `json:"id"`
+	Rev                        int64  `json:"rev"`
+	Removed                    bool   `json:"removed,omitempty"`
+	Session                    int32  `json:"session,omitempty"`
+	Instrument                 int32  `json:"instrument,omitempty"`
+	Order                      int64  `json:"order,omitempty"`
+	XStatus                    uint64 `json:"xstatus,omitempty"`
+	ExtID                      int32  `json:"ext_id,omitempty"`
+	Side                       int8   `json:"side,omitempty"`
+	Price                      string `json:"price,omitempty"`
+	Remaining                  int64  `json:"remaining,omitempty"`
+	Action                     int8   `json:"action,omitempty"`
+	Deal                       int64  `json:"deal,omitempty"`
+	BuyOrder                   int64  `json:"buy_order,omitempty"`
+	SellOrder                  int64  `json:"sell_order,omitempty"`
+	Quantity                   int64  `json:"quantity,omitempty"`
+	Publication                int8   `json:"publication,omitempty"`
+	TradesRev                  int64  `json:"trades_rev,omitempty"`
+	TradesLife                 int64  `json:"trades_life,omitempty"`
 }
 
 // Event — одно уведомление подписки. Потеря транспорта завершает поколение.
@@ -135,6 +137,8 @@ func observedTable(s Stream, name string, clearing bool) bool {
 
 func validTable(s Stream, name string) bool {
 	switch s {
+	case FeeRate:
+		return name == "futures_rate"
 	case Profile:
 		return name == "user"
 	case Participant:
