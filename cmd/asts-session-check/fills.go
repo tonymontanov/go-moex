@@ -101,7 +101,7 @@ func selectedFillFields(raw []byte) (map[string]string, error) {
 			}
 		case "448", "447", "452":
 			return nil, errors.New("invalid_parties")
-		case "1", "11", "14", "15", "17", "31", "32", "37", "38", "39", "40", "44", "54", "55", "60", "64", "75", "150", "151", "167", "336", "423", "6029", "9173", "9412", "9580":
+		case "1", "11", "14", "15", "17", "31", "32", "37", "38", "39", "40", "41", "44", "54", "55", "60", "64", "75", "150", "151", "167", "336", "423", "6029", "9173", "9412", "9580":
 			if _, exists := fields[tag]; exists {
 				return nil, errors.New("ambiguous_fill_field")
 			}
@@ -257,6 +257,9 @@ func (s *fillStream) checkFill(v map[string]string, date string) (orderFill, err
 	}
 	if v["150"] == "4" {
 		// В ответе на отмену ClOrdID может принадлежать запросу снятия.
+		if original, present := v["41"]; present && !(s.dropCopy && original == "N/A") && (!validScopeIDs(original) || original != priorScope.clientRef) {
+			return fill, errors.New("inconsistent_original_reference")
+		}
 		priorScope.clientRef = scope.clientRef
 		if (s.last.status != "1" && s.last.status != "0") || priorScope != scope || fill.status != "4" || fill.leaves != "0" || fill.cumulative != s.last.cumulative || stamp.Before(s.last.executed) {
 			return fill, errors.New("inconsistent_partial_cancel")
@@ -382,6 +385,10 @@ func compareFills(trade, copyStream *fillStream, order, date string) (out fillRe
 			out.Outcome = "fill_mismatch"
 		default:
 			if a.status != "4" {
+				// Уточняем отсутствующую ссылку только после совпадения исполнения.
+				if copyStream.last.clientRef == "N/A" {
+					copyStream.last.clientRef = a.clientRef
+				}
 				out.Matched++
 			}
 			continue

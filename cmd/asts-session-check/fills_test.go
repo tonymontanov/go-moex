@@ -39,10 +39,13 @@ func TestReviewOrderFills(t *testing.T) {
 					m.SetStr(43, "Y").SetStr(122, sentTime)
 					stamp = replayTime
 				}
-				for _, k := range []int{37, 11, 17, 150, 39, 40, 44, 1, 55, 336, 54, 31, 32, 38, 14, 151, 60, 64, 75, 9173, 9412, 167, 423, 6029, 9580} {
+				for _, k := range []int{37, 11, 41, 17, 150, 39, 40, 44, 1, 55, 336, 54, 31, 32, 38, 14, 151, 60, 64, 75, 9173, 9412, 167, 423, 6029, 9580} {
 					if v := fields[k]; v != "" {
 						m.SetStr(k, v)
 					}
+				}
+				if edits[-41] != "" {
+					m.SetStr(41, edits[-41])
 				}
 				client := "CLIENT"
 				if v, ok := edits[448]; ok {
@@ -67,6 +70,16 @@ func TestReviewOrderFills(t *testing.T) {
 			d2 := frame(market.dc, 91, 2, false, nil)
 			join := func(frames ...[]byte) []byte { return bytes.Join(frames, nil) }
 			cancel := map[int]string{150: "4", 39: "4", 151: "0", 32: "", 31: "", 17: "CANCEL", 11: "CXL-1", 75: ""}
+			linked := func(peer string, seq int64, ref string, duplicate bool) []byte {
+				fields := map[int]string{41: ref}
+				for k, v := range cancel {
+					fields[k] = v
+				}
+				if duplicate {
+					fields[-41] = ref
+				}
+				return frame(peer, seq, 1, false, fields)
+			}
 			tCancel := frame(market.trade, 6, 1, false, cancel)
 			dCancel := frame(market.dc, 91, 1, false, cancel)
 			ack := func(peer string, seq int64, account, ref string) []byte {
@@ -99,6 +112,11 @@ func TestReviewOrderFills(t *testing.T) {
 				{"missing_trade", t1, copied, "missing_trade_fill", 1, 0},
 				{"matching_prefix", t1, d1, "matching_partial_order", 1, 0},
 				{"partial_cancel", join(t1, tCancel), join(d1, dCancel), "matched_partial_cancel", 1, 0},
+				{"original", join(t1, linked(market.trade, 6, "LOCAL", false)), join(d1, linked(market.dc, 91, "LOCAL", false)), "matched_partial_cancel", 1, 0},
+				{"original_na", join(t1, tCancel), join(d1, linked(market.dc, 91, "N/A", false)), "matched_partial_cancel", 1, 0},
+				{"wrong_original", join(t1, linked(market.trade, 6, "OTHER", false)), join(d1, dCancel), "trade_inconsistent_original_reference", 1, 0},
+				{"wrong_original_copy", join(t1, tCancel), join(frame(market.dc, 90, 1, false, map[int]string{11: "N/A"}), linked(market.dc, 91, "OTHER", false)), "drop_copy_inconsistent_original_reference", 1, 0},
+				{"duplicate_original", join(t1, tCancel), join(d1, linked(market.dc, 91, "LOCAL", true)), "drop_copy_ambiguous_fill_field", 1, 0},
 				{"missing_cancel", join(t1, tCancel), d1, "missing_drop_copy_cancel", 1, 0},
 				{"cancel_changes_fills", join(t1, tCancel), join(d1, frame(market.dc, 91, 2, false, cancel)), "drop_copy_inconsistent_partial_cancel", 1, 0},
 				{"empty", nil, nil, "no_fills", 0, 0},
