@@ -1,0 +1,30 @@
+//go:build plazadiag
+
+package plaza
+
+import (
+	"testing"
+	"time"
+)
+
+func TestProbeTracksDelivery(t *testing.T) {
+	var p streamProbe
+	t0 := time.Unix(1, 0).UTC()
+	send := func(sec int, kind uint32, event string) {
+		p.record(kind, t0.Add(time.Duration(sec)*time.Second))
+		if event != "" {
+			p.delivered(event)
+		}
+	}
+	send(0, 1, "row")
+	send(1, 2, "online")
+	send(2, 1, "")
+	send(3, 3, "commit")
+	send(10, 1, "row")
+	send(11, 3, "commit")
+	send(12, 4, "life")
+	send(13, 1, "row")
+	if p.total[1].Received != 4 || p.total[1].Delivered != 3 || p.live[1].Received != 2 || p.live[1].Delivered != 1 || p.live[1].MaxGapNS != int64(8*time.Second) || p.live[2] != nil || p.live[3].MaxDeliveredGapNS != int64(8*time.Second) || p.live[1].MaxDeliveredGapNS != 0 || p.live[3].Delivered != 2 || p.online {
+		t.Fatal("incorrect raw and delivered counts")
+	}
+}

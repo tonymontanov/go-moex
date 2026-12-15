@@ -55,6 +55,7 @@ type field struct {
 	kind         string
 }
 type listener struct {
+	probe        streamProbe
 	withClearing bool
 	withFunds    bool
 	name         Stream
@@ -173,6 +174,7 @@ func readStreams(ctx context.Context, account, dir, ini string, port int, emit f
 		if err := checked("lsn_new "+string(name), rc); err != nil {
 			return err
 		}
+		defer l.probe.finish(name)
 		defer C.cg_lsn_destroy(l.native)
 		listeners = append(listeners, l)
 	}
@@ -276,6 +278,7 @@ func (l *listener) scheme(native *C.cg_listener_t) error {
 }
 
 func (l *listener) receive(native *C.cg_listener_t, m *C.struct_cg_msg_t) error {
+	l.probe.receive(uint32(m._type))
 	e := Event{Stream: l.name}
 	switch m._type {
 	case C.CG_MSG_OPEN:
@@ -331,7 +334,11 @@ func (l *listener) receive(native *C.cg_listener_t, m *C.struct_cg_msg_t) error 
 	default:
 		return nil
 	}
-	return l.emit(e)
+	if err := l.emit(e); err != nil {
+		return err
+	}
+	l.probe.delivered(e.Kind)
+	return nil
 }
 
 func exchangeTime(tm []byte) (string, error) {
