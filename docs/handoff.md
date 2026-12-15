@@ -6,6 +6,10 @@ module addition, refactor) per project convention — see repository root
 "why is this weird" questions are answered here rather than re-litigated
 in code comments.
 
+## 15 декабря 2026 — проверка денежных ревизий PART
+
+Replica проверяет монотонность и однозначность денежных ревизий выбранного раздела на commit. При конфликте чтение прекращается до получения новой реплики. Регрессия воспроизведена на искусственных событиях в TestFundsCommitConsistency. Подтверждения конфликта на биржевом потоке нет. Порядок восстановления описан в plaza-private.md.
+
 ## 12 декабря 2026 — восстановление SIMBA в forts.BookSession
 
 После перехода к следующему пропуску приёмник даёт линии B свой интервал

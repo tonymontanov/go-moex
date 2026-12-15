@@ -79,9 +79,11 @@ type streamState struct {
 }
 
 type Replica struct {
-	clearing bool
-	account  string
-	states   map[Stream]*streamState
+	fundsByLife map[int64]fundsRevision
+	fundsErr    error
+	clearing    bool
+	account     string
+	states      map[Stream]*streamState
 }
 
 func NewReplica(account string) *Replica {
@@ -102,6 +104,9 @@ func NewParticipantReplica(account string) *Replica {
 
 // ParticipantVisible требует подтверждённую строку в завершённой транзакции после ONLINE.
 func (r *Replica) ParticipantVisible() bool {
+	if r.fundsErr != nil {
+		return false
+	}
 	for _, source := range []struct {
 		stream Stream
 		table  string
@@ -147,6 +152,9 @@ func validTable(s Stream, name string) bool {
 // Apply принимает события последовательно. После ошибки вызывающий прекращает чтение
 // и открывает подписки с полным снимком. Пока транзакция открыта, срез недоступен.
 func (r *Replica) Apply(e Event) error {
+	if r.fundsErr != nil {
+		return r.fundsErr
+	}
 	s, ok := r.states[e.Stream]
 	if !ok {
 		return fmt.Errorf("unknown stream %q", e.Stream)
@@ -174,6 +182,12 @@ func (r *Replica) Apply(e Event) error {
 			return fmt.Errorf("%s: %s outside transaction", e.Stream, e.Kind)
 		}
 		if e.Kind == "commit" {
+			if e.Stream == Participant {
+				if err := r.checkFunds(s); err != nil {
+					r.fundsErr = err
+					return err
+				}
+			}
 			for _, change := range s.pending {
 				s.apply(change)
 			}
@@ -189,6 +203,10 @@ func (r *Replica) Apply(e Event) error {
 				return fmt.Errorf("%s: invalid data or transaction", e.Table)
 			}
 			row := *e.Row
+			if row.funds != nil {
+				funds := *row.funds
+				row.funds = &funds
+			}
 			e.Row = &row
 		} else if e.Table == "orders_log" && e.Value == math.MaxInt64 && s.online {
 			return fmt.Errorf("order log revision reset; reopen all snapshots")
@@ -281,6 +299,9 @@ const EmptyVisibility = "no private rows corroborate the selected account"
 // Snapshot совмещает опубликованный снимок orders с более поздними orders_log
 // только в том же номере жизни. Причина ожидания возвращается отдельно.
 func (r *Replica) Snapshot() (Snapshot, string) {
+	if r.fundsErr != nil {
+		return Snapshot{}, r.fundsErr.Error()
+	}
 	out := Snapshot{Account: r.account, Cursors: make(map[Stream]Cursor)}
 	for _, name := range streams {
 		s := r.states[name]
