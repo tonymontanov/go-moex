@@ -9,18 +9,8 @@ import (
 	"github.com/tonymontanov/go-moex/internal/twime"
 )
 
-// Certification steps of the exchange's sample scripts
-// (TWIME/Spectra/prod/samples/twime_certification.zip, cert_*.py): the
-// same messages with the same field values, replayed through a twime.Session
-// against the fake gateway. Steps 1.1 (heartbeat timeout) and 1.2
-// (reconnect after twime.Terminate) are exercised by TestSessionHeartbeat /
-// TestSessionTerminateHandshake; the table below covers the order-entry
-// steps so that the live certification run (after credentials arrive)
-// can reuse it verbatim against the real gateway.
-//
-// The sample scripts never assert on responses (they only print), so the
-// only checks here are that every step is encoded, admitted by the pacer
-// and framed correctly on the wire.
+// Исторические примеры cert_*.py проверяют только кодирование и отправку.
+// Значения полей и идентификаторы не предназначены для биржевого прогона.
 var certScenarios = []struct {
 	name  string
 	steps []twime.Marshaler
