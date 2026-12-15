@@ -33,7 +33,7 @@ type AccountGateway struct {
 	rows       []plaza.Row
 	loseAck    bool
 	fillOne    bool
-	deal       *plaza.Row
+	deals      []plaza.Row
 	position   plaza.Row
 }
 
@@ -203,20 +203,26 @@ func (a *AccountGateway) handle(g *Gateway, f twime.Frame) bool {
 // FillRemaining моделирует исполнение между запросами клиента. Снимок
 // имитатора поддерживает одну сделку, прежнюю сделку не перезаписываем.
 func (a *AccountGateway) FillRemaining(expected WorkingOrder) bool {
-	return a.fill(expected, expected.Remaining)
+	return a.fill(expected, expected.Remaining, false)
 }
 
 // FillOne оставляет как минимум один контракт для последующей отмены.
 func (a *AccountGateway) FillOne(expected WorkingOrder) bool {
-	return expected.Remaining > 1 && a.fill(expected, 1)
+	return expected.Remaining > 1 && a.fill(expected, 1, false)
 }
 
-func (a *AccountGateway) fill(expected WorkingOrder, qty int64) bool {
+// RecordEqualFillsAfterDrop записывает два частичных исполнения и повтор
+// первого только в историю TWIME. В Plaza остаются ровно две сделки.
+func (a *AccountGateway) RecordEqualFillsAfterDrop(expected WorkingOrder) bool {
+	return expected.Remaining == 3 && a.fill(expected, 1, true)
+}
+
+func (a *AccountGateway) fill(expected WorkingOrder, qty int64, repeatFirst bool) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	current, ok := a.workingLocked(expected.OrderID)
 	row, active := a.active[expected.OrderID]
-	if !ok || !active || qty <= 0 || qty > current.Remaining || current != expected || row.Remaining != current.Remaining || row.ExtID != current.Link || a.deal != nil || a.fillOne {
+	if !ok || !active || qty <= 0 || qty > current.Remaining || current != expected || row.Remaining != current.Remaining || row.ExtID != current.Link || len(a.deals) != 0 || a.fillOne {
 		return false
 	}
 	price, err := decimal.NewFromString(row.Price)
@@ -225,7 +231,12 @@ func (a *AccountGateway) fill(expected WorkingOrder, qty int64) bool {
 	}
 	// workingLocked подтвердил совпадение ClientID и положительной ссылки.
 	ack := twime.NewOrderSingleResponse{ClOrdID: uint64(row.ExtID), Price: price.Shift(5).IntPart(), Side: twime.Side(row.Side), Flags: twime.FlagDay}
-	a.Record(a.execute(row, ack, uint32(qty)))
+	first := a.execute(row, ack, uint32(qty))
+	a.Record(first)
+	if repeatFirst {
+		a.Record(a.execute(a.active[row.Order], ack, 1))
+		a.Record(first)
+	}
 	return true
 }
 
@@ -243,7 +254,8 @@ func (a *AccountGateway) execute(order plaza.Row, ack twime.NewOrderSingleRespon
 		a.working[order.Order] = w
 	}
 	a.appendRow(order)
-	deal := plaza.Row{ID: 1, Rev: 1, Deal: 1, Session: order.Session, Instrument: order.Instrument, Price: order.Price, Quantity: int64(qty)}
+	id := int64(len(a.deals)) + 1
+	deal := plaza.Row{ID: id, Rev: id, Deal: id, Session: order.Session, Instrument: order.Instrument, Price: order.Price, Quantity: int64(qty)}
 	if ack.Side == twime.SideBuy {
 		deal.BuyOrder = order.Order
 		a.position.Quantity += int64(qty)
@@ -251,7 +263,7 @@ func (a *AccountGateway) execute(order plaza.Row, ack twime.NewOrderSingleRespon
 		deal.SellOrder = order.Order
 		a.position.Quantity -= int64(qty)
 	}
-	a.deal = &deal
+	a.deals = append(a.deals, deal)
 	a.position.Rev++
 	return twime.ExecutionSingleReport{
 		ClOrdID: ack.ClOrdID, Timestamp: twime.TimestampOf(time.Now()), OrderID: order.Order, TrdMatchID: deal.Deal,
@@ -299,7 +311,7 @@ func (a *AccountGateway) RequireOrderPermitWithMarket(id uint64, revision int64,
 func (a *AccountGateway) WriteCapture(w io.Writer) error {
 	a.mu.Lock()
 	rows := append([]plaza.Row(nil), a.rows...)
-	deal, position := a.deal, a.position
+	deals, position := append([]plaza.Row(nil), a.deals...), a.position
 	a.mu.Unlock()
 	enc := json.NewEncoder(w)
 	if err := enc.Encode(plaza.RecordHeader{Version: 1, Account: a.account}); err != nil {
@@ -318,8 +330,8 @@ func (a *AccountGateway) WriteCapture(w io.Writer) error {
 			for _, r := range rows {
 				row("orders_log", r)
 			}
-			if deal != nil {
-				row("user_deal", *deal)
+			for _, deal := range deals {
+				row("user_deal", deal)
 			}
 		case plaza.Positions:
 			row("position", position)
