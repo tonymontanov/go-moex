@@ -151,6 +151,6 @@ type runOptions struct {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "       simba-replay fetch -frames FILE -seq N -primary IP:PORT -secondary IP:PORT -out NEW_DIR")
+	fmt.Fprintln(os.Stderr, "       simba-replay fetch [-verify-range] -frames FILE -seq N -primary IP:PORT -secondary IP:PORT -out NEW_DIR")
 	fmt.Fprintln(os.Stderr, "usage: simba-replay {flows|stats|verify|session|extract} -pcap FILE [-inc GROUP:PORT] [-snap GROUP:PORT] [flags]")
 }

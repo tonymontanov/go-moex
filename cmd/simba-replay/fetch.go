@@ -22,10 +22,12 @@ import (
 type replayGap struct {
 	seq, session uint32
 	from, to     uint64
+	boundaries   [2][]byte
 }
 
 func fetch(args []string) error {
 	flags := flag.NewFlagSet("fetch", flag.ContinueOnError)
+	verifyRange := flags.Bool("verify-range", false, "запросить также обоих соседей и сверить с непрерывной парой одной линии")
 	frames := flags.String("frames", "", "публичный frames.raw с исходными пакетами A/B")
 	seq := flags.Uint64("seq", 0, "один пропущенный номер ORDERS-LOG Incremental")
 	primary := flags.String("primary", "", "IP:порт первого ORDERS-LOG Historical Replay или его проброса")
@@ -57,7 +59,7 @@ func fetch(args []string) error {
 	if err != nil || !st.Mode().IsRegular() || st.Size() > 1<<30 {
 		return errors.New("ожидался обычный архив размером до 1 ГиБ")
 	}
-	gap, err := findReplayGap(bufio.NewReader(f), uint32(*seq))
+	gap, err := findReplayGap(bufio.NewReader(f), uint32(*seq), *verifyRange)
 	if err != nil {
 		return err
 	}
@@ -71,7 +73,7 @@ func fetch(args []string) error {
 		return errors.New("серверы вернули разные пакеты")
 	}
 	now := time.Now().UTC()
-	if now.UnixNano() < int64(binary.LittleEndian.Uint64(p[8:])) {
+	if now.UnixNano() < int64(binary.LittleEndian.Uint64(p[8:])) || (*verifyRange && now.UnixNano() < int64(gap.to)) {
 		return errors.New("время подтверждения раньше времени пакета")
 	}
 
@@ -80,7 +82,12 @@ func fetch(args []string) error {
 		return err
 	}
 	defer os.RemoveAll(stage)
-	for name, data := range map[string][]byte{"primary.packet": p, "secondary.packet": q, "verified-at": []byte(now.Format(time.RFC3339Nano) + "\n")} {
+	files := map[string][]byte{"primary.packet": p, "secondary.packet": q, "verified-at": []byte(now.Format(time.RFC3339Nano) + "\n")}
+	if *verifyRange {
+		files["before.packet"] = gap.boundaries[0]
+		files["after.packet"] = gap.boundaries[1]
+	}
+	for name, data := range files {
 		if err := os.WriteFile(filepath.Join(stage, name), data, 0600); err != nil {
 			return err
 		}
@@ -88,7 +95,7 @@ func fetch(args []string) error {
 	return os.Rename(stage, *out)
 }
 
-func findReplayGap(r io.Reader, seq uint32) (replayGap, error) {
+func findReplayGap(r io.Reader, seq uint32, verifyRange bool) (replayGap, error) {
 	// Запись t1-simba-capture: group uint8, leg byte, size uint16 LE, received_ns uint64 LE.
 	var header [12]byte
 	buf := make([]byte, math.MaxUint16)
@@ -121,25 +128,45 @@ func findReplayGap(r io.Reader, seq uint32) (replayGap, error) {
 		case seq - 1, seq + 1:
 			index := 0
 			if num == seq+1 {
-				if last[leg] != seq-1 {
+				if last[leg] != seq-1 && (!verifyRange || neighbors[leg][0] != nil || last[leg] >= seq-1) {
 					return replayGap{}, errors.New("пропуск не ограничен соседними номерами")
 				}
 				index = 1
 			}
-			if neighbors[leg][index] != nil {
+			if neighbors[leg][index] != nil || (index == 0 && neighbors[leg][1] != nil) {
 				return replayGap{}, errors.New("неоднозначный номер соседа")
 			}
 			neighbors[leg][index] = bytes.Clone(packet)
 		}
 		last[leg] = num
 	}
+	// Нужна полная пара хотя бы на одной линии. Каждая имеющаяся
+	// копия второго канала обязана совпасть с ней побайтно.
+	selected := neighbors[0]
+	var bounds [2][]byte
+	if verifyRange && (selected[0] == nil || selected[1] == nil) {
+		selected = neighbors[1]
+	}
+	if selected[0] == nil || selected[1] == nil {
+		return replayGap{}, errors.New("нет полной пары соседей в UDP")
+	}
+	for _, pair := range neighbors {
+		for i, p := range pair {
+			if verifyRange && p == nil {
+				continue
+			}
+			if !bytes.Equal(selected[i], p) {
+				return replayGap{}, errors.New("нет совпадающих соседей на линиях A/B")
+			}
+		}
+	}
+	if verifyRange {
+		bounds = selected
+	}
 	var stamps [2]uint64
 	var session uint32
 	for i, num := range []uint32{seq - 1, seq + 1} {
-		raw := neighbors[0][i]
-		if raw == nil || !bytes.Equal(raw, neighbors[1][i]) {
-			return replayGap{}, errors.New("нет совпадающих соседей на линиях A/B")
-		}
+		raw := selected[i]
 		sid, stamp, err := orderLogIdentity(raw, num)
 		if err != nil {
 			return replayGap{}, err
@@ -149,7 +176,7 @@ func findReplayGap(r io.Reader, seq uint32) (replayGap, error) {
 		}
 		session, stamps[i] = sid, stamp
 	}
-	return replayGap{seq: seq, session: session, from: stamps[0], to: stamps[1]}, nil
+	return replayGap{seq: seq, session: session, from: stamps[0], to: stamps[1], boundaries: bounds}, nil
 }
 
 func orderLogIdentity(raw []byte, seq uint32) (uint32, uint64, error) {
@@ -204,18 +231,27 @@ func (gap replayGap) request(addr netip.AddrPort) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	client := simba.ReplayClient{Addr: addr.String(), Version: simba.SchemaVersion10}
-	var packet []byte
-	res, err := client.Replay(ctx, gap.seq, gap.seq, func(buf []byte) {
-		if packet == nil {
-			packet = bytes.Clone(buf)
+	first, last := gap.seq, gap.seq
+	if gap.boundaries[0] != nil {
+		first--
+		last++
+	}
+	var packets [][]byte
+	res, err := client.Replay(ctx, first, last, func(buf []byte) {
+		if len(packets) < 3 {
+			packets = append(packets, bytes.Clone(buf))
 		}
 	})
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", addr, err)
 	}
-	if res.Packets != 1 || res.FirstSeq != gap.seq || res.LastSeq != gap.seq {
+	if res.Packets != int(last-first+1) || res.FirstSeq != first || res.LastSeq != last || len(packets) != res.Packets {
 		return nil, fmt.Errorf("%s: неверный диапазон ответа", addr)
 	}
+	if len(packets) == 3 && (!bytes.Equal(packets[0], gap.boundaries[0]) || !bytes.Equal(packets[2], gap.boundaries[1])) {
+		return nil, fmt.Errorf("%s: границы Replay не совпадают с UDP", addr)
+	}
+	packet := packets[gap.seq-first]
 	sid, stamp, err := orderLogIdentity(packet, gap.seq)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", addr, err)

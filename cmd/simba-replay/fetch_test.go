@@ -52,11 +52,19 @@ func replayArchive(before, after []byte) []byte {
 // Два независимых loopback-сервера проверяют именно запрошенный диапазон.
 func serveReplay(t *testing.T, packets ...[]byte) (string, <-chan error) {
 	t.Helper()
+	return serveReplayRange(t, 21, 21, packets...)
+}
+
+func serveReplayRange(t *testing.T, first, last uint32, packets ...[]byte) (string, <-chan error) {
+	t.Helper()
 	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { ln.Close() })
+	if err := ln.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
 	done := make(chan error, 1)
 	go func() {
 		err := func() error {
@@ -80,7 +88,7 @@ func serveReplay(t *testing.T, packets ...[]byte) (string, <-chan error) {
 			if _, err = io.ReadFull(conn, req); err != nil {
 				return err
 			}
-			if binary.LittleEndian.Uint16(req[18:]) != 1002 || binary.LittleEndian.Uint32(req[24:]) != 21 || binary.LittleEndian.Uint32(req[28:]) != 21 {
+			if binary.LittleEndian.Uint16(req[18:]) != 1002 || binary.LittleEndian.Uint32(req[24:]) != first || binary.LittleEndian.Uint32(req[28:]) != last {
 				return fmt.Errorf("wrong request %x", req)
 			}
 			for _, p := range packets {
@@ -175,8 +183,92 @@ func TestArchiveRequiresSingleUnambiguousGapOnBothLines(t *testing.T) {
 	left, right := replayWire(20, 99, 7, 1), replayWire(22, 102, 7, 1)
 	good := replayArchive(left, right)
 	for _, bad := range [][]byte{good[:len(good)-1], good[:len(good)/2], replayArchive(left, replayWire(22, 102, 8, 1)), replayArchive(left, replayWire(22, 98, 7, 1)), append(bytes.Clone(good), good...), replayArchive(left, replayWire(21, 100, 7, 1))} {
-		if _, err := findReplayGap(bytes.NewReader(bad), 21); err == nil {
+		if _, err := findReplayGap(bytes.NewReader(bad), 21, false); err == nil {
 			t.Fatal("accepted invalid archive")
 		}
+	}
+}
+
+func TestReplayRangeConfirmsBothUDPNeighbors(t *testing.T) {
+	left, mid, right := replayWire(20, 99, 7, 1), replayWire(21, 100, 7, 1), replayWire(22, 101, 7, 1)
+	all := replayArchive(left, right)
+	size := len(all) / 4
+	one := append(bytes.Clone(all[:size]), all[2*size:3*size]...)
+	if _, err := findReplayGap(bytes.NewReader(one), 21, false); err == nil {
+		t.Fatal("ordinary fetch accepted one line")
+	}
+	conflict := bytes.Clone(all)
+	conflict[size+12+8]++
+	for _, good := range [][]byte{all[:3*size], all[size:], append(bytes.Clone(one), all[3*size:]...)} {
+		if _, err := findReplayGap(bytes.NewReader(good), 21, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	split := append(bytes.Clone(all[:size]), all[3*size:]...)
+	for _, bad := range [][]byte{nil, conflict, conflict[:3*size], split, all[:2*size], append(bytes.Clone(one), one...)} {
+		if _, err := findReplayGap(bytes.NewReader(bad), 21, true); err == nil {
+			t.Fatal("invalid boundaries")
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		reply [][]byte
+		ok    bool
+	}{
+		{"valid", [][]byte{left, mid, right}, true},
+		{"wrong left", [][]byte{replayWire(20, 98, 7, 1), mid, right}, false},
+		{"wrong right", [][]byte{left, mid, replayWire(22, 102, 7, 1)}, false},
+		{"missing", [][]byte{left, right}, false},
+		{"conflict", [][]byte{left, replayWire(21, 101, 7, 1), right}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			input, out := filepath.Join(dir, "frames.raw"), filepath.Join(dir, "proof")
+			if err := os.WriteFile(input, one, 0600); err != nil {
+				t.Fatal(err)
+			}
+			a, doneA := serveReplayRange(t, 20, 22, left, mid, right)
+			b, doneB := serveReplayRange(t, 20, 22, tc.reply...)
+			err := fetch([]string{"-verify-range", "-primary", a, "-secondary", b, "-seq", "21", "-frames", input, "-out", out})
+			if e := <-doneA; e != nil {
+				t.Fatal(e)
+			}
+			if e := <-doneB; e != nil {
+				t.Fatal(e)
+			}
+			if (err == nil) != tc.ok {
+				t.Fatal("unexpected result", err)
+			}
+			if !tc.ok {
+				if _, err := os.Stat(out); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("partial proof")
+				}
+				return
+			}
+			for name, want := range map[string][]byte{"before": left, "after": right, "primary": mid, "secondary": mid} {
+				got, err := os.ReadFile(filepath.Join(out, name+".packet"))
+				if err != nil || !bytes.Equal(got, want) {
+					t.Fatal(name, err)
+				}
+			}
+		})
+	}
+}
+
+func TestRangeRejectsFutureBoundary(t *testing.T) {
+	left, mid, right := replayWire(20, 99, 7, 1), replayWire(21, 100, 7, 1), replayWire(22, uint64(time.Now().Add(time.Hour).UnixNano()), 7, 1)
+	dir := t.TempDir()
+	input, out := filepath.Join(dir, "frames.raw"), filepath.Join(dir, "proof")
+	if err := os.WriteFile(input, replayArchive(left, right), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a, one := serveReplayRange(t, 20, 22, left, mid, right)
+	b, two := serveReplayRange(t, 20, 22, left, mid, right)
+	err := fetch([]string{"-verify-range", "-primary", a, "-secondary", b, "-seq", "21", "-frames", input, "-out", out})
+	if err == nil || <-one != nil || <-two != nil {
+		t.Fatal("future boundary", err)
+	}
+	if _, err := os.Stat(out); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("premature proof")
 	}
 }
