@@ -651,11 +651,14 @@ func (s *Session) Close() error {
 // termination.
 func (s *Session) fail(err error) {
 	s.closeOnce.Do(func() {
+		_ = s.conn.Close()
+		s.recMu.Lock()
+		if err == nil && s.recActive {
+			err = ErrRecovery
+		}
 		s.errMu.Lock()
 		s.err = err
 		s.errMu.Unlock()
-		_ = s.conn.Close()
-		s.recMu.Lock()
 		if s.recActive {
 			// Сохранить первый ещё не обработанный номер для повторного входа.
 			s.nextSeq.Store(s.recFrom)

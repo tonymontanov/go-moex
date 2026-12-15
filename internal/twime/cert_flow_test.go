@@ -74,7 +74,9 @@ func TestCertificationOrderFlow(t *testing.T) {
 		}
 		return true
 	})
-	s, l := dialTest(t, g, twime.Config{KeepaliveInterval: time.Minute})
+	var wire, replay certWire
+	var expected []twime.Marshaler
+	s, l := dialTest(t, g, twime.Config{Dialer: wire.dial, KeepaliveInterval: time.Minute})
 	g.Expect(twime.TemplateEstablish, time.Second)
 	logLine := func(f twime.Frame, m twime.Marshaler) {
 		t.Helper()
@@ -82,7 +84,9 @@ func TestCertificationOrderFlow(t *testing.T) {
 		if err != nil || strings.Contains(line, "5000061") {
 			t.Fatal("unsafe or mismatched journal line", err)
 		}
-		t.Log(line)
+		if m.Template() != twime.TemplateRetransmitRequest {
+			expected = append(expected, m)
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -165,10 +169,12 @@ func TestCertificationOrderFlow(t *testing.T) {
 		t.Fatal(err)
 	}
 	g.Expect(twime.TemplateTerminate, time.Second)
+	wire.verify(t, expected)
+	expected = nil
 	// После переподключения запрашиваем последние пять ответов, включая
 	// замену и четыре массовых снятия. Отказ уровня сессии в этот диапазон не входит.
 	from := g.NextSeq() - 5
-	recovered, frames := dialTest(t, g, twime.Config{NextSeqNo: from, KeepaliveInterval: time.Minute})
+	recovered, frames := dialTest(t, g, twime.Config{Dialer: replay.dial, NextSeqNo: from, KeepaliveInterval: time.Minute})
 	g.Expect(twime.TemplateEstablish, time.Second)
 	request := g.Expect(twime.TemplateRetransmitRequest, time.Second)
 	logLine(request, twime.RetransmitRequest{Timestamp: binary.LittleEndian.Uint64(request.Body), FromSeqNo: from, Count: 5})
@@ -202,4 +208,8 @@ func TestCertificationOrderFlow(t *testing.T) {
 	if recovered.NextSeqNo() != g.NextSeq() {
 		t.Fatal("cursor mismatch after replay")
 	}
+	if err := recovered.Terminate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	replay.verify(t, expected)
 }

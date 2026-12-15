@@ -13,24 +13,25 @@ import (
 )
 
 // Репетиция 1-1 и 1-2 занимает настоящую минуту. Только локальный шлюз.
-// Записываем клиентские кадры, принятые имитатором, без реквизитов входа.
+// Проверяем оба направления TCP, без реквизитов входа.
 func TestCertificationMinuteReconnect(t *testing.T) {
 	g := twimetest.New(t)
 	g.SetKeepalive(15000)
 	cfg := twime.Config{KeepaliveInterval: 10 * time.Second}
-	logLine := func(f twime.Frame, m twime.Marshaler) {
+	checkClient := func(f twime.Frame, m twime.Marshaler) {
 		t.Helper()
-		line, err := twime.CertificationLine(f, m)
+		_, err := twime.CertificationLine(f, m)
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Log(line)
 	}
 	for cycle := 0; cycle < 2; cycle++ {
+		var wire certWire
+		cfg.Dialer = wire.dial
 		s, _ := dialTest(t, g, cfg)
 		start := time.Now()
 		f := g.Expect(twime.TemplateEstablish, time.Second)
-		logLine(f, twime.Establish{Timestamp: binary.LittleEndian.Uint64(f.Body), KeepaliveInterval: 10000, Credentials: "TEST"})
+		checkClient(f, twime.Establish{Timestamp: binary.LittleEndian.Uint64(f.Body), KeepaliveInterval: 10000, Credentials: "TEST"})
 		if s.NextSeqNo() != 1 || s.ServerKeepalive() != 15*time.Second {
 			t.Fatal("unexpected session state")
 		}
@@ -41,7 +42,7 @@ func TestCertificationMinuteReconnect(t *testing.T) {
 			for {
 				select {
 				case f := <-g.Inbound():
-					logLine(f, twime.Sequence{NextSeqNo: twime.NullUint64})
+					checkClient(f, twime.Sequence{NextSeqNo: twime.NullUint64})
 					beats++
 				case <-deadline.C:
 					break wait
@@ -58,9 +59,10 @@ func TestCertificationMinuteReconnect(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		logLine(g.Expect(twime.TemplateTerminate, time.Second), twime.Terminate{Code: twime.TerminationFinished})
+		checkClient(g.Expect(twime.TemplateTerminate, time.Second), twime.Terminate{Code: twime.TerminationFinished})
 		select {
 		case <-g.Closed():
+			wire.verify(t, nil)
 		case <-time.After(2 * time.Second):
 			t.Fatal("gateway still connected")
 		}
