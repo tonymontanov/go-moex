@@ -1,9 +1,15 @@
 package twime_test
 
 import (
+	"bytes"
 	"context"
+	"os"
+	"slices"
+
 	"encoding/binary"
 	"errors"
+	"github.com/shopspring/decimal"
+	"github.com/tonymontanov/go-moex/forts/plaza"
 	"testing"
 	"time"
 
@@ -11,17 +17,25 @@ import (
 	"github.com/tonymontanov/go-moex/internal/twime"
 )
 
-// 3-1 и 3-2. Отдельная сессия имитатора с заранее заданной историей.
+// 3-1 и 3-2. Отдельная сессия имитатора после записи пяти исполнений.
 func TestCertificationRecovery(t *testing.T) {
 	g := twimetest.New(t)
+	live, journal := dialTest(t, g, twime.Config{KeepaliveInterval: time.Minute})
+	g.Expect(twime.TemplateEstablish, time.Second)
+	var original, replay []twime.Frame
 	var history []twime.Marshaler
 	for i := 1; i <= 5; i++ {
 		m := twime.ExecutionSingleReport{ClOrdID: 101, OrderID: 201, TrdMatchID: int64(300 + i),
 			Timestamp: twime.TimestampOf(time.Date(2026, 12, 15, 12, 0, i, 0, time.UTC)),
 			LastQty:   1, OrderQty: uint32(5 - i), LastPx: 100000, SecurityID: 305203, TradingSessionID: 6543, Side: twime.SideBuy}
 		history = append(history, m)
-		g.Record(m)
+		g.Push(m)
+		original = append(original, journal.next(t, time.Second))
 	}
+	if err := live.Terminate(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	g.Expect(twime.TemplateTerminate, time.Second)
 	var wire certWire
 	s, l := dialTest(t, g, twime.Config{Dialer: wire.dial, KeepaliveInterval: time.Minute})
 	g.Expect(twime.TemplateEstablish, time.Second)
@@ -55,6 +69,7 @@ func TestCertificationRecovery(t *testing.T) {
 	}
 	for i, m := range history {
 		f := l.next(t, time.Second)
+		replay = append(replay, f)
 		if !f.Retransmitted || f.SeqNo != uint64(i+1) {
 			t.Fatal("wrong replay sequence")
 		}
@@ -74,4 +89,80 @@ func TestCertificationRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	wire.verify(t, history)
+	file, err := os.Open("testdata/recovery.ndjson")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	snap, err := plaza.Replay(file, "TEST001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !matchesRecovery(original, replay, snap.Deals) {
+		t.Fatal("Recovery не совпал с исходной сессией или Plaza")
+	}
+	t.Run("пропуск", func(t *testing.T) {
+		if matchesRecovery(original, replay[:4], snap.Deals) || matchesRecovery(original, replay, snap.Deals[:4]) {
+			t.Fatal("пропуск принят")
+		}
+	})
+	t.Run("дубль", func(t *testing.T) {
+		dup := slices.Clone(replay)
+		dup[2].Body = dup[1].Body
+		deals := slices.Clone(snap.Deals)
+		deals[2] = deals[1]
+		if matchesRecovery(original, dup, snap.Deals) || matchesRecovery(original, replay, deals) {
+			t.Fatal("дубль принят")
+		}
+	})
+	t.Run("изменение", func(t *testing.T) {
+		changed := slices.Clone(replay)
+		m, err := changed[2].ExecutionSingleReport()
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.LastPx++
+		f, err := twime.NewReader(bytes.NewReader(m.Append(nil))).ReadFrame()
+		if err != nil {
+			t.Fatal(err)
+		}
+		changed[2].Body = f.Body
+		deals := slices.Clone(snap.Deals)
+		deals[2].Price = "1.00001"
+		if matchesRecovery(original, changed, deals) || matchesRecovery(original, replay, deals) {
+			t.Fatal("изменение принято")
+		}
+	})
+}
+
+// Один клиент, одна покупка в одной сессии. Порядок репликации Plaza
+// независим от SeqNo, поэтому сопоставляем исполнения по номеру сделки.
+func matchesRecovery(original, replay []twime.Frame, deals []plaza.Row) bool {
+	if len(original) == 0 || len(original) != len(replay) || len(deals) != len(original) {
+		return false
+	}
+	pending := make(map[int64]plaza.Row)
+	for _, d := range deals {
+		if _, ok := pending[d.Deal]; ok {
+			return false
+		}
+		pending[d.Deal] = d
+	}
+	for i, f := range replay {
+		o := original[i]
+		if o.Retransmitted || !f.Retransmitted || o.SeqNo != uint64(i+1) || f.SeqNo != o.SeqNo || o.Header != f.Header || !bytes.Equal(o.Body, f.Body) {
+			return false
+		}
+		m, err := f.ExecutionSingleReport()
+		if err != nil {
+			return false
+		}
+		d, ok := pending[m.TrdMatchID]
+		px, err := decimal.NewFromString(d.Price)
+		if !ok || err != nil || !px.Equal(decimal.New(m.LastPx, -5)) || d.Session != m.TradingSessionID || d.Instrument != m.SecurityID || m.Side != twime.SideBuy || d.BuyOrder != m.OrderID || d.SellOrder != 0 || d.Quantity != int64(m.LastQty) {
+			return false
+		}
+		delete(pending, m.TrdMatchID)
+	}
+	return len(pending) == 0
 }
