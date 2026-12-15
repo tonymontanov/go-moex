@@ -76,7 +76,7 @@ func TestCertificationOrderFlow(t *testing.T) {
 	})
 	var wire, replay certWire
 	var expected []twime.Marshaler
-	s, l := dialTest(t, g, twime.Config{Dialer: wire.dial, KeepaliveInterval: time.Minute})
+	s, l := dialTest(t, g, wire.config(twime.Config{KeepaliveInterval: time.Minute}))
 	g.Expect(twime.TemplateEstablish, time.Second)
 	logLine := func(f twime.Frame, m twime.Marshaler) {
 		t.Helper()
@@ -174,7 +174,7 @@ func TestCertificationOrderFlow(t *testing.T) {
 	// После переподключения запрашиваем последние пять ответов, включая
 	// замену и четыре массовых снятия. Отказ уровня сессии в этот диапазон не входит.
 	from := g.NextSeq() - 5
-	recovered, frames := dialTest(t, g, twime.Config{Dialer: replay.dial, NextSeqNo: from, KeepaliveInterval: time.Minute})
+	recovered, frames := dialTest(t, g, replay.config(twime.Config{NextSeqNo: from, KeepaliveInterval: time.Minute}))
 	g.Expect(twime.TemplateEstablish, time.Second)
 	request := g.Expect(twime.TemplateRetransmitRequest, time.Second)
 	logLine(request, twime.RetransmitRequest{Timestamp: binary.LittleEndian.Uint64(request.Body), FromSeqNo: from, Count: 5})

@@ -1,9 +1,11 @@
 package twime_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -16,14 +18,23 @@ import (
 // включая ответы, которые Session обрабатывает без вызова Handler.
 type certWire struct {
 	net.Conn
-	mu      sync.Mutex
-	pending [2][]byte
-	frames  []certFrame
+	mu          sync.Mutex
+	pending     [2][]byte
+	frames      []certFrame
+	application bytes.Buffer
+	journal     *twime.Journal
 }
 
 type certFrame struct {
 	client bool
 	frame  twime.Frame
+}
+
+func (w *certWire) config(cfg twime.Config) twime.Config {
+	w.journal = twime.NewJournal(&w.application)
+	cfg.Dialer = w.dial
+	cfg.Journal = w.journal
+	return cfg
 }
 
 func (w *certWire) dial(ctx context.Context, addr string) (net.Conn, error) {
@@ -94,7 +105,7 @@ func (w *certWire) verify(t *testing.T, expected []twime.Marshaler) {
 			m = twime.Establish{Timestamp: start, KeepaliveInterval: le.Uint32(f.Body[8:]), Credentials: "TEST"}
 		case twime.TemplateEstablishmentAck:
 			ack, e := f.EstablishmentAck()
-			if i != 1 || e != nil || ack.RequestTimestamp != start || ack.NextSeqNo == 0 {
+			if i != 1 || e != nil || ack.RequestTimestamp != start || ack.NextSeqNo == 0 || ack.NextSeqNo == twime.NullUint64 {
 				t.Fatal("invalid ack")
 			}
 			m = ack
@@ -158,7 +169,47 @@ func (w *certWire) verify(t *testing.T, expected []twime.Marshaler) {
 	if len(expected) != 0 || remaining != 0 || request.Count != 0 {
 		t.Fatal("incomplete journal")
 	}
-	for _, line := range lines {
+	// Встречные heartbeat могут пересечься в сети. Сравниваем строгий
+	// порядок внутри каждого направления и каждое поле обезличенных строк.
+	stats, err := w.journal.Status()
+	if err != nil || stats.Established != 1 || stats.ClientEnds != 1 || stats.ServerEnds != 1 {
+		t.Fatal(stats, err)
+	}
+	var sent, received []string
+	for i, item := range w.frames {
+		if item.client {
+			sent = append(sent, lines[i])
+		} else {
+			received = append(received, lines[i])
+		}
+	}
+	if stats.Sent != uint64(len(sent)) || stats.Received != uint64(len(received)) {
+		t.Fatal("неполный журнал", stats)
+	}
+	// Порядок сообщений разных направлений не меняем, если нет одновременных Sequence.
+	actual := strings.Split(strings.TrimSuffix(w.application.String(), "\n"), "\n")
+	if !slices.Equal(actual, lines) {
+		withoutBeats := func(log []string) []string {
+			return slices.DeleteFunc(slices.Clone(log), func(line string) bool { return strings.HasPrefix(line, "Sequence (") })
+		}
+		if !slices.Equal(withoutBeats(lines), withoutBeats(actual)) {
+			t.Fatal("неверный порядок команд и ответов")
+		}
+		for _, line := range actual {
+			switch {
+			case len(sent) > 0 && sent[0] == line:
+				sent = sent[1:]
+			case len(received) > 0 && received[0] == line:
+				received = received[1:]
+			default:
+				t.Fatal("журнал приложения расходится с TCP")
+			}
+		}
+		if len(sent)+len(received) != 0 {
+			t.Fatal("пропуск в журнале приложения")
+		}
+	}
+	for _, line := range actual {
 		t.Log(line)
 	}
 }

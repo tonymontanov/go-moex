@@ -20,7 +20,8 @@ import (
 // 3-1 и 3-2. Отдельная сессия имитатора после записи пяти исполнений.
 func TestCertificationRecovery(t *testing.T) {
 	g := twimetest.New(t)
-	live, journal := dialTest(t, g, twime.Config{KeepaliveInterval: time.Minute})
+	var source certWire
+	live, journal := dialTest(t, g, source.config(twime.Config{KeepaliveInterval: time.Minute}))
 	g.Expect(twime.TemplateEstablish, time.Second)
 	var original, replay []twime.Frame
 	var history []twime.Marshaler
@@ -36,8 +37,9 @@ func TestCertificationRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	g.Expect(twime.TemplateTerminate, time.Second)
+	source.verify(t, history)
 	var wire certWire
-	s, l := dialTest(t, g, twime.Config{Dialer: wire.dial, KeepaliveInterval: time.Minute})
+	s, l := dialTest(t, g, wire.config(twime.Config{KeepaliveInterval: time.Minute}))
 	g.Expect(twime.TemplateEstablish, time.Second)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()

@@ -27,8 +27,7 @@ func TestCertificationMinuteReconnect(t *testing.T) {
 	}
 	for cycle := 0; cycle < 2; cycle++ {
 		var wire certWire
-		cfg.Dialer = wire.dial
-		s, _ := dialTest(t, g, cfg)
+		s, _ := dialTest(t, g, wire.config(cfg))
 		start := time.Now()
 		f := g.Expect(twime.TemplateEstablish, time.Second)
 		checkClient(f, twime.Establish{Timestamp: binary.LittleEndian.Uint64(f.Body), KeepaliveInterval: 10000, Credentials: "TEST"})
