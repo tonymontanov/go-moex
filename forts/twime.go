@@ -43,6 +43,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"time"
@@ -90,7 +92,18 @@ func (c *Client) connectTWIME(ctx context.Context) error {
 	}
 	tc := c.cfg.TWIME
 	leg := &twimeLeg{c: c, pending: make(map[uint64]twimePending)}
+	var dial func(context.Context, string) (net.Conn, error)
+	if tc.UnixSocket != "" {
+		if !filepath.IsAbs(tc.UnixSocket) {
+			return moex.NewError(moex.TransportTWIME, moex.ErrorKindInvalidRequest, "", "TWIME tunnel requires an absolute path", nil)
+		}
+		dial = func(ctx context.Context, _ string) (net.Conn, error) {
+			d := net.Dialer{Timeout: tc.DialTimeout}
+			return d.DialContext(ctx, "unix", tc.UnixSocket)
+		}
+	}
 	sess, err := twime.Dial(ctx, twime.Config{
+		Dialer:             dial,
 		Journal:            tc.Journal,
 		Addr:               tc.Addr,
 		Credentials:        tc.Credentials,
@@ -286,6 +299,9 @@ func (l *twimeLeg) takePending(id uint64) (twimePending, bool) {
 }
 
 func (l *twimeLeg) createOrder(ctx context.Context, req types.CreateOrderRequest) (*types.OrderInfo, error) {
+	if l.c.TWIMEFillConflict() {
+		return nil, moex.NewError(moex.TransportTWIME, moex.ErrorKindInvalidRequest, "", "TWIME execution conflict requires reconciliation", nil)
+	}
 	if req.ClOrdLinkID == twime.NullInt32 {
 		return nil, moex.NewError(moex.TransportTWIME, moex.ErrorKindInvalidRequest, "", "forts: reserved TWIME ClOrdLinkID", nil)
 	}
@@ -405,6 +421,9 @@ func (l *twimeLeg) cancelOrder(ctx context.Context, req types.CancelOrderRequest
 }
 
 func (l *twimeLeg) modifyOrder(ctx context.Context, req types.ModifyOrderRequest) (*types.OrderInfo, error) {
+	if l.c.TWIMEFillConflict() {
+		return nil, moex.NewError(moex.TransportTWIME, moex.ErrorKindInvalidRequest, "", "TWIME execution conflict requires reconciliation", nil)
+	}
 	if req.ClOrdLinkID == twime.NullInt32 {
 		return nil, moex.NewError(moex.TransportTWIME, moex.ErrorKindInvalidRequest, "", "forts: reserved TWIME ClOrdLinkID", nil)
 	}
@@ -565,11 +584,11 @@ func (l *twimeLeg) handleFrame(f twime.Frame) {
 		}
 	case twime.TemplateExecutionSingleReport:
 		if r, err := f.ExecutionSingleReport(); err == nil {
-			l.onFill(r.ClOrdID, r.OrderID, r.SecurityID, r.Side, r.LastPx, r.LastQty, r.OrderQty, r.Timestamp, r.ClOrdLinkID, r.TradingSessionID)
+			l.onFill(r.TrdMatchID, r.ClOrdID, r.OrderID, r.SecurityID, r.Side, r.LastPx, r.LastQty, r.OrderQty, r.Timestamp, r.ClOrdLinkID, r.TradingSessionID)
 		}
 	case twime.TemplateExecutionMultilegReport:
 		if r, err := f.ExecutionMultilegReport(); err == nil {
-			l.onFill(r.ClOrdID, r.OrderID, r.SecurityID, r.Side, r.LastPx, r.LastQty, r.OrderQty, r.Timestamp, r.ClOrdLinkID, r.TradingSessionID)
+			l.onFill(r.TrdMatchID, r.ClOrdID, r.OrderID, r.SecurityID, r.Side, r.LastPx, r.LastQty, r.OrderQty, r.Timestamp, r.ClOrdLinkID, r.TradingSessionID)
 		}
 	case twime.TemplateOrderCancelResponse:
 		if r, err := f.OrderCancelResponse(); err == nil {
@@ -674,10 +693,40 @@ func (l *twimeLeg) onNewOrder(r twime.NewOrderSingleResponse) {
 	l.c.fanOutOrder(&snapshot)
 }
 
-func (l *twimeLeg) onFill(clOrdID uint64, orderID int64, securityID int32, side twime.Side, lastPx int64, lastQty, left uint32, ts uint64, linkID, sessionID int32) {
+type twimeFillKey struct {
+	order, match      int64
+	session, security int32
+}
+type twimeFillValue struct {
+	price     int64
+	qty, left uint32
+	side      twime.Side
+}
+
+// TWIMEFillConflict требует внешней сверки. Отмена остаётся доступной.
+func (c *Client) TWIMEFillConflict() bool { return c.fillConflict.Load() }
+
+func (l *twimeLeg) onFill(matchID int64, clOrdID uint64, orderID int64, securityID int32, side twime.Side, lastPx int64, lastQty, left uint32, ts uint64, linkID, sessionID int32) {
 	px := decimalFromSIMBAMantissa(lastPx)
 	qty := int64(lastQty)
 	l.c.openOrdersMu.Lock()
+	// Повтор сделки при восстановлении не должен менять позицию второй раз.
+	// Без номера нельзя отличить повтор от двух одинаковых исполнений.
+	if matchID != 0 && matchID != twime.NullInt64 {
+		key := twimeFillKey{orderID, matchID, sessionID, securityID}
+		value := twimeFillValue{lastPx, lastQty, left, side}
+		if old, ok := l.c.twimeFills[key]; ok {
+			if old != value {
+				l.c.fillConflict.Store(true)
+			}
+			l.c.openOrdersMu.Unlock()
+			return
+		}
+		if l.c.twimeFills == nil {
+			l.c.twimeFills = make(map[twimeFillKey]twimeFillValue)
+		}
+		l.c.twimeFills[key] = value
+	}
 	info, ok := l.c.openOrders[orderID]
 	if !ok {
 		info = &types.OrderInfo{OrderID: orderID, Symbol: l.c.symbolFor(securityID), Side: sideFromTWIME(side)}
