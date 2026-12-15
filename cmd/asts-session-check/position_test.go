@@ -292,6 +292,29 @@ func TestPositionReview(t *testing.T) {
 				cancel[11] = "N/A"
 				check(t, end, tx, join(dc, frame(true, 85, "55", false, cancel)), "matched_position")
 			})
+			t.Run("cancel_reference", func(t *testing.T) {
+				end := b
+				end.Orders = map[string]workingOrder{}
+				end.TradeSeq = 9
+				end.CopySeq = 85
+				reject := fix.NewMessage("9").SetStr(37, "55").SetStr(11, "R60").SetStr(41, "R55").SetStr(39, "8").SetStr(434, "2").SetStr(58, "(900) rejected")
+				prefix := join(trade, fix.Encode(tradePeer, "TRADE", 8, sentTime, reject))
+				for _, ref := range []string{"R55", "CXL-1", "R56", "R60"} {
+					cancel := map[int]string{150: "4", 39: "4", 32: "", 31: "", 151: "0", 17: "CANCEL", 41: "R55", 11: ref}
+					want := "matched_position"
+					if ref == "R56" || ref == "R60" {
+						want = "trade_ambiguous_request_reference"
+					}
+					check(t, end, join(prefix, frame(false, 9, "55", false, cancel)), join(dc, frame(true, 85, "55", false, cancel)), want)
+				}
+			})
+			t.Run("duplicate_open_reference", func(t *testing.T) {
+				start := a
+				start.Orders = map[string]workingOrder{"55": a.Orders["55"], "57": a.Orders["55"]}
+				if _, err := start.baseline(); err == nil {
+					t.Fatal("один ClOrdID у двух активных заявок")
+				}
+			})
 			t.Run("new_order", func(t *testing.T) {
 				end := b
 				end.Orders = map[string]workingOrder{"55": b.Orders["55"], "57": {Limit: "11", Side: "1", Ref: "R57", Total: "4", Cum: "0"}}

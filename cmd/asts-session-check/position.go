@@ -60,7 +60,12 @@ func signedAmount(value string) (*big.Rat, bool) {
 
 func (p positionSnapshot) baseline() (map[string]orderFill, error) {
 	open := make(map[string]orderFill)
+	refs := make(map[string]bool, len(p.Orders))
 	for id, o := range p.Orders {
+		if refs[o.Ref] || o.Ref == "N/A" {
+			return nil, errors.New("ambiguous_request_reference")
+		}
+		refs[o.Ref] = true
 		limit, lok := fillDecimal(o.Limit)
 		total, tok := fillDecimal(o.Total)
 		cum, cok := fillDecimal(o.Cum)
@@ -300,7 +305,11 @@ func (r *positionReview) scan(input io.Reader, copySide bool) error {
 		if err = r.apply(id, fill, copySide); err != nil {
 			return err
 		}
-		if !copySide && fill.status == "0" {
+		// Биржа может вернуть ссылку самой заявки при снятии.
+		// Отдельный запрос отмены занимает собственный ClOrdID.
+		cancelRequest := fill.status == "4" && fill.clientRef != prior.clientRef && fill.clientRef != "N/A"
+		// Первым отчётом по новому номеру бывает сразу исполнение.
+		if !copySide && (!known || cancelRequest) {
 			if usedRefs[fill.clientRef] || fill.clientRef == "N/A" {
 				return errors.New("ambiguous_request_reference")
 			}
