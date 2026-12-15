@@ -315,13 +315,13 @@ func TestSessionRecoveryFreshStartAndReset(t *testing.T) {
 func TestSessionRecoveryGapOverLimit(t *testing.T) {
 	g := twimetest.New(t)
 	g.SetNextSeq(2000)
-	s, _ := dialTest(t, g, twime.Config{NextSeqNo: 1, MaxRecoverMessages: 100})
-	g.Expect(twime.TemplateEstablish, time.Second)
-	if s.Recovering() {
-		t.Fatal("gap over limit must not be recovered")
+	s, err := twime.Dial(context.Background(), twime.Config{Addr: g.Addr(), Credentials: "TEST", NextSeqNo: 1, MaxRecoverMessages: 100})
+	if s != nil {
+		s.Close()
+		t.Fatal("trading session opened despite incomplete recovery")
 	}
-	if err := s.Send(context.Background(), nos(1)); err != nil {
-		t.Fatal(err)
+	if !errors.Is(err, twime.ErrRecovery) {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }
 

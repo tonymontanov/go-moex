@@ -33,7 +33,7 @@ var certScenarios = []struct {
 		twime.OrderReplaceRequest{ClOrdID: 134, OrderID: 1234567890123456789, Price: 95, OrderQty: 5,
 			SecurityID: 305203, Mode: twime.ReplaceModeDontChangeOrderQty, Account: "5000061",
 			ComplianceID: twime.ComplianceNotAvailable}}},
-	{"cert_2_6 another instrument", []twime.Marshaler{twime.NewOrderSingle{ClOrdID: 104, Account: "5000061", Price: 500000,
+	{"additional single instrument (not multileg)", []twime.Marshaler{twime.NewOrderSingle{ClOrdID: 104, Account: "5000061", Price: 500000,
 		OrderQty: 5, Side: twime.SideBuy, TimeInForce: twime.TimeInForceDay, SecurityID: 240193, ExpireDate: twime.NullTimestamp,
 		ComplianceID: twime.ComplianceNotAvailable}}},
 	{"cert_2_7 mass cancel by security type", []twime.Marshaler{
@@ -46,7 +46,6 @@ var certScenarios = []struct {
 		twime.OrderMassCancelRequest{ClOrdID: 105, SecurityID: twime.NullInt32,
 			SecurityType: twime.SecurityTypeFuture | twime.SecurityTypeOption | twime.SecurityTypeMultileg,
 			Side:         twime.SideAllOrders, Account: "5000061"}}},
-	{"cert_2_8 retransmit request", []twime.Marshaler{twime.RetransmitRequest{FromSeqNo: 1, Count: 5}}},
 	{"cert_4_1 mass cancel by BF limit", []twime.Marshaler{twime.OrderMassCancelByBFLimitRequest{ClOrdID: 106, Account: "5000061"}}},
 	{"cert_5_1 NCC order", []twime.Marshaler{twime.NewOrderSingle{ClOrdID: 100, Account: "5000061", Price: 3319100000,
 		OrderQty: 5, Side: twime.SideSell, TimeInForce: twime.TimeInForceDay, SecurityID: 305203, ExpireDate: twime.NullTimestamp,

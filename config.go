@@ -184,6 +184,7 @@ type TWIMEConfig struct {
 	// MaxRecoverMessages — largest gap of missed server messages the SDK
 	// recovers through the transactional gateway on reconnect (10 per
 	// request, about one request per second). Default 1000.
+	// При превышении лимита сессия завершается до отправки новых заявок.
 	MaxRecoverMessages int
 }
 

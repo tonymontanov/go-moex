@@ -82,7 +82,7 @@ const (
 	MinHeartbeatSpacing = 600 * time.Millisecond
 	// DefaultMaxRecoverMessages — largest gap Dial recovers through the
 	// transactional gateway (10 messages per ~1 s round trip); larger gaps
-	// are logged and skipped — use the recovery gateway for those.
+	// require a separate recovery session before trading can resume.
 	DefaultMaxRecoverMessages = 1000
 )
 
@@ -95,6 +95,8 @@ var (
 	// ErrRecovering — TrySend refused because a retransmission is in
 	// progress (the spec forbids sending during recovery).
 	ErrRecovering = errors.New("twime: sequence recovery in progress")
+	// ErrRecovery — непрерывность ответов не подтверждена.
+	ErrRecovery = errors.New("twime: incomplete sequence recovery")
 	// ErrCredentialsTooLong — Credentials exceeds String20.
 	ErrCredentialsTooLong = errors.New("twime: credentials longer than 20 bytes")
 	// ErrKeepaliveOutOfRange — KeepaliveInterval outside 1..60 s.
@@ -143,6 +145,7 @@ func (e *BudgetError) Error() string {
 // unnumbered rejects (FloodReject, SessionReject, BusinessMessageReject)
 // in arrival order, on the session's read goroutine. Frame.Body aliases
 // the read buffer: decode or copy before returning, never retain.
+// Не ждать Send или Recovered в обработчике. Восстановление завершается после его возврата.
 type Handler func(Frame)
 
 // Config — session parameters.
@@ -229,6 +232,7 @@ type Session struct {
 	pacer *Pacer
 
 	writeMu  sync.Mutex
+	writeErr error
 	wbuf     []byte
 	lastSent atomic.Int64 // unix nanos
 	lastRecv atomic.Int64
@@ -240,8 +244,8 @@ type Session struct {
 	recActive    bool
 	recFrom      uint64 // next seq to request
 	recTo        uint64 // exclusive end of the gap
+	recRequest   RetransmitRequest
 	recRemaining uint32 // frames left in the current Retransmission block
-	recSeq       uint64 // seq of the next retransmitted frame
 	recovered    chan struct{}
 
 	terminating atomic.Bool
@@ -370,7 +374,7 @@ func (s *Session) planRecovery(serverNext uint64) error {
 		s.log.Warn("twime: missed messages not recovered (gap over limit)",
 			moexlog.Int("gap", int64(gap)), moexlog.Int("limit", int64(s.cfg.MaxRecoverMessages)))
 		s.met.seqMismatch.Inc()
-		return nil
+		return fmt.Errorf("%w: gap %d over limit", ErrRecovery, gap)
 	}
 	s.recMu.Lock()
 	s.startRecoveryLocked(want, serverNext)
@@ -402,11 +406,15 @@ func (s *Session) requestNextChunkLocked() error {
 		count = MaxRetransmitCount
 	}
 	s.met.retransmitRq.Inc()
-	return s.send(RetransmitRequest{
+	s.recRequest = RetransmitRequest{
 		Timestamp: TimestampOf(time.Now()),
 		FromSeqNo: s.recFrom,
 		Count:     uint32(count),
-	})
+	}
+	// recMu уже захвачен. Завершение сессии выполняет вызывающий после разблокировки.
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return s.writeLocked(s.recRequest)
 }
 
 func (s *Session) finishRecoveryLocked() {
@@ -426,7 +434,7 @@ func (s *Session) recoveredCh() <-chan struct{} {
 }
 
 // Recovered — closed when no sequence recovery is pending. Dial returns
-// before recovery completes; Send waits on this channel automatically.
+// before recovery completes. При разрыве канал тоже закрывается, проверяйте Err и Done.
 func (s *Session) Recovered() <-chan struct{} { return s.recoveredCh() }
 
 // Recovering — a retransmission is in progress.
@@ -463,17 +471,28 @@ func (s *Session) Err() error {
 // session-layer traffic and the establish handshake.
 func (s *Session) send(m Marshaler) error {
 	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	return s.writeLocked(m)
+	err := s.writeLocked(m)
+	s.writeMu.Unlock()
+	if err != nil {
+		s.fail(err)
+	}
+	return err
 }
 
 func (s *Session) writeLocked(msgs ...Marshaler) error {
+	if s.writeErr != nil {
+		return s.writeErr
+	}
 	s.wbuf = s.wbuf[:0]
 	for _, m := range msgs {
 		s.wbuf = m.Append(s.wbuf)
 	}
-	if _, err := s.conn.Write(s.wbuf); err != nil {
-		s.fail(err)
+	n, err := s.conn.Write(s.wbuf)
+	if err == nil && n != len(s.wbuf) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		s.writeErr = err
 		return err
 	}
 	s.lastSent.Store(time.Now().UnixNano())
@@ -498,6 +517,7 @@ func tradingCount(msgs []Marshaler) int {
 // recovery is pending and while the pacer or a FloodReject penalty
 // requires; ctx bounds the wait. A batch larger than the whole
 // per-second budget fails with ErrBatchTooLarge.
+// Если разрыв обнаружен за время ожидания лимита, вернётся ErrRecovering без отправки.
 func (s *Session) Send(ctx context.Context, msgs ...Marshaler) error {
 	if len(msgs) == 0 {
 		return nil
@@ -535,9 +555,7 @@ func (s *Session) Send(ctx context.Context, msgs ...Marshaler) error {
 			return ctx.Err()
 		}
 	}
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	return s.writeLocked(msgs...)
+	return s.writeApplication(msgs...)
 }
 
 // TrySend is Send without waiting: *BudgetError when the pacer would
@@ -562,9 +580,31 @@ func (s *Session) TrySend(msgs ...Marshaler) error {
 		s.met.pacerWaits.Inc()
 		return &BudgetError{Wait: w}
 	}
+	return s.writeApplication(msgs...)
+}
+
+// За время ожидания лимита могла начаться новая выдача повтора.
+// Порядок блокировок совпадает с requestNextChunkLocked.
+func (s *Session) writeApplication(msgs ...Marshaler) error {
+	s.recMu.Lock()
+	if s.recActive {
+		s.recMu.Unlock()
+		return ErrRecovering
+	}
 	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	return s.writeLocked(msgs...)
+	s.recMu.Unlock()
+	select {
+	case <-s.done:
+		s.writeMu.Unlock()
+		return s.closedErr()
+	default:
+	}
+	err := s.writeLocked(msgs...)
+	s.writeMu.Unlock()
+	if err != nil {
+		s.fail(err)
+	}
+	return err
 }
 
 func (s *Session) closedErr() error {
@@ -617,11 +657,13 @@ func (s *Session) fail(err error) {
 		_ = s.conn.Close()
 		s.recMu.Lock()
 		if s.recActive {
+			// Сохранить первый ещё не обработанный номер для повторного входа.
+			s.nextSeq.Store(s.recFrom)
 			s.recActive = false
 			close(s.recovered)
 		}
-		s.recMu.Unlock()
 		close(s.done)
+		s.recMu.Unlock()
 	})
 }
 
@@ -663,7 +705,10 @@ func (s *Session) dispatch(f Frame) bool {
 			s.fail(err)
 			return false
 		}
-		s.onServerSequence(seq.NextSeqNo)
+		if err := s.onServerSequence(seq.NextSeqNo); err != nil {
+			s.fail(err)
+			return false
+		}
 	case TemplateTerminate:
 		t, err := f.Terminate()
 		if err != nil {
@@ -686,7 +731,10 @@ func (s *Session) dispatch(f Frame) bool {
 			s.fail(err)
 			return false
 		}
-		s.onRetransmission(r)
+		if err := s.onRetransmission(r); err != nil {
+			s.fail(err)
+			return false
+		}
 	case TemplateFloodReject:
 		fr, err := f.FloodReject()
 		if err != nil {
@@ -716,89 +764,92 @@ func (s *Session) dispatch(f Frame) bool {
 			s.log.Warn("twime: unknown session-layer frame", moexlog.Int("template", int64(f.Template())))
 			return true
 		}
-		f.SeqNo, f.Retransmitted = s.assignSeq()
+		if !s.assignSeq(&f) {
+			return false
+		}
 		s.cfg.Handler(f)
+		if f.Retransmitted {
+			if err := s.deliveredReplay(); err != nil {
+				s.fail(err)
+				return false
+			}
+		}
 	}
 	return true
 }
 
 // assignSeq numbers an application frame: retransmitted frames take
 // the numbers announced by Retransmission, live frames advance nextSeq.
-func (s *Session) assignSeq() (uint64, bool) {
+func (s *Session) assignSeq(f *Frame) bool {
 	s.recMu.Lock()
 	defer s.recMu.Unlock()
-	if s.recActive && s.recRemaining > 0 {
-		seq := s.recSeq
-		s.recSeq++
-		s.recRemaining--
-		s.met.retransmitted.Inc()
-		if s.recRemaining == 0 {
-			s.recFrom = s.recSeq
-			if err := s.requestNextChunkLocked(); err != nil {
-				s.log.Warn("twime: retransmit request failed", moexlog.Err(err))
-			}
-		}
-		return seq, true
+	select {
+	case <-s.done:
+		return false
+	default:
 	}
-	return s.nextSeq.Add(1) - 1, false
+	if s.recActive && s.recRemaining > 0 {
+		f.SeqNo, f.Retransmitted = s.recFrom, true
+	} else {
+		f.SeqNo = s.nextSeq.Add(1) - 1
+	}
+	return true
 }
 
-func (s *Session) onRetransmission(r Retransmission) {
+// Разрешаем отправку только после возврата обработчика последнего ответа.
+func (s *Session) deliveredReplay() error {
 	s.recMu.Lock()
 	defer s.recMu.Unlock()
 	if !s.recActive {
-		s.log.Warn("twime: unsolicited Retransmission", moexlog.Int("next_seq_no", int64(r.NextSeqNo)),
-			moexlog.Int("count", int64(r.Count)))
-		return
+		return nil
 	}
-	if r.NextSeqNo != s.recFrom {
-		s.log.Warn("twime: Retransmission starts off the requested seq",
-			moexlog.Int("requested", int64(s.recFrom)), moexlog.Int("got", int64(r.NextSeqNo)))
+	s.recFrom++
+	s.recRemaining--
+	s.met.retransmitted.Inc()
+	if s.recRemaining == 0 {
+		return s.requestNextChunkLocked()
+	}
+	return nil
+}
+
+func (s *Session) onRetransmission(r Retransmission) error {
+	s.recMu.Lock()
+	defer s.recMu.Unlock()
+	q := s.recRequest
+	if !s.recActive || s.recRemaining != 0 || r.NextSeqNo != q.FromSeqNo || r.RequestTimestamp != q.Timestamp || r.Count != q.Count {
 		s.met.seqMismatch.Inc()
+		return fmt.Errorf("%w: unexpected retransmission header", ErrRecovery)
 	}
-	if r.Count == 0 {
-		// Nothing available for the range: stop asking, keep the live
-		// counter as announced in EstablishmentAck.
-		s.log.Warn("twime: empty Retransmission, giving up on the gap",
-			moexlog.Int("from", int64(s.recFrom)), moexlog.Int("to", int64(s.recTo)))
-		s.finishRecoveryLocked()
-		return
-	}
-	s.recSeq = r.NextSeqNo
 	s.recRemaining = r.Count
+	return nil
 }
 
 // onServerSequence checks the gateway's heartbeat counter against ours.
 // Over TCP a mismatch means messages were lost between sessions that
 // Dial did not recover, or a bug; the gateway is authoritative.
-func (s *Session) onServerSequence(serverNext uint64) {
+func (s *Session) onServerSequence(serverNext uint64) error {
 	cur := s.nextSeq.Load()
 	if serverNext == cur {
-		return
+		return nil
 	}
 	s.met.seqMismatch.Inc()
 	s.recMu.Lock()
 	defer s.recMu.Unlock()
-	if serverNext < cur {
-		s.log.Warn("twime: gateway heartbeat behind local counter, adopting",
-			moexlog.Int("local", int64(cur)), moexlog.Int("server", int64(serverNext)))
-		s.nextSeq.Store(serverNext)
-		return
+	select {
+	case <-s.done:
+		return ErrClosed
+	default:
 	}
-	if s.recActive {
-		return
+	if serverNext < cur || s.recActive {
+		return fmt.Errorf("%w: inconsistent server sequence", ErrRecovery)
 	}
 	gap := serverNext - cur
-	s.nextSeq.Store(serverNext)
 	if s.cfg.MaxRecoverMessages < 0 || gap > uint64(s.cfg.MaxRecoverMessages) {
-		s.log.Warn("twime: gateway heartbeat ahead of local counter, gap not recovered",
-			moexlog.Int("local", int64(cur)), moexlog.Int("server", int64(serverNext)))
-		return
+		return fmt.Errorf("%w: gap %d over limit", ErrRecovery, gap)
 	}
+	s.nextSeq.Store(serverNext)
 	s.startRecoveryLocked(cur, serverNext)
-	if err := s.requestNextChunkLocked(); err != nil {
-		s.log.Warn("twime: retransmit request failed", moexlog.Err(err))
-	}
+	return s.requestNextChunkLocked()
 }
 
 // keepaliveLoop sends a client heartbeat when nothing else has been sent
