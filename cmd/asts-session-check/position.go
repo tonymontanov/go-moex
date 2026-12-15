@@ -132,10 +132,12 @@ func readPosition(path string) (positionSnapshot, error) {
 }
 
 type positionResult struct {
-	Outcome string `json:"outcome"`
-	Fills   int    `json:"matched_fills"`
-	Orders  int    `json:"orders_with_events"`
-	Open    int    `json:"open_orders"`
+	Replacements   int    `json:"replacements,omitempty"`
+	ReplaceRejects int    `json:"replace_rejects,omitempty"`
+	Outcome        string `json:"outcome"`
+	Fills          int    `json:"matched_fills"`
+	Orders         int    `json:"orders_with_events"`
+	Open           int    `json:"open_orders"`
 }
 
 type orderEvent struct {
@@ -162,13 +164,13 @@ func (r *positionReview) apply(id string, fill orderFill, copySide bool) error {
 	if !exists {
 		return errors.New("missing_trade_event")
 	}
-	if fill.clientRef == "N/A" {
-		fill.clientRef = original.clientRef
-	}
 	if original != fill {
 		return errors.New("event_mismatch")
 	}
 	delete(r.events, key)
+	if fill.previousID != "" {
+		r.result.Replacements++
+	}
 	if fill.status == "4" || fill.status == "0" {
 		return nil
 	}
@@ -205,6 +207,11 @@ func (r *positionReview) scan(input io.Reader, copySide bool) error {
 		return err
 	}
 	changed := make(map[string]bool)
+	retired := make(map[string]bool)
+	usedRefs := make(map[string]bool)
+	for _, order := range states {
+		usedRefs[order.clientRef] = true
+	}
 	for {
 		v, err := stream.report()
 		if err == io.EOF {
@@ -215,6 +222,30 @@ func (r *positionReview) scan(input io.Reader, copySide bool) error {
 		}
 		id := v["37"]
 		prior, known := states[id]
+		if retired[id] {
+			return errors.New("retired_order_id")
+		}
+		if stream.previous.kind == "9" {
+			// Отказ не доказывает снятие остатка. Для изменения позиции
+			// нужен отдельный Execution Report и его копия.
+			if !known || (prior.status != "0" && prior.status != "1") ||
+				v["434"] != "2" || v["39"] != "8" || v["150"] != "" || v["84"] != "" || v["9945"] != "" || v["32"] != "" ||
+				(v["55"] != "" && v["55"] != p.Symbol) || (v["336"] != "" && v["336"] != p.Board) ||
+				(v["party/1"] != "" && v["party/1"] != p.Firm) || (v["party/3"] != "" && v["party/3"] != p.Client) ||
+				!validScopeIDs(v["11"]) || v["11"] == "N/A" || v["11"] == prior.clientRef ||
+				usedRefs[v["11"]] || (v["41"] != "" && v["41"] != prior.clientRef) ||
+				v["1"] != "" && v["1"] != p.Account {
+				return errors.New("unverified_replace_reject")
+			}
+			usedRefs[v["11"]] = true
+			r.result.ReplaceRejects++
+			continue
+		}
+		oldID := v["9945"]
+		previous, linked := states[oldID]
+		if v["150"] != "5" && oldID != "" || v["18181"] != "" && v["18181"] != "0" {
+			return errors.New("unsupported_order_event")
+		}
 		if !validScopeIDs(v["1"], v["55"], v["336"], v["party/1"]) {
 			return errors.New("unscoped_report")
 		}
@@ -223,7 +254,7 @@ func (r *positionReview) scan(input io.Reader, copySide bool) error {
 			return errors.New("unscoped_report")
 		}
 		if !sameAccountAndInstrument || v["party/3"] != p.Client {
-			if known {
+			if known || linked {
 				return errors.New("order_scope_changed")
 			}
 			continue
@@ -237,6 +268,16 @@ func (r *positionReview) scan(input io.Reader, copySide bool) error {
 		if copySide && v["11"] == "N/A" && known && v["150"] != "4" {
 			v["11"] = prior.clientRef
 		}
+		if v["150"] == "5" {
+			if !linked || known || previous.status != "0" || previous.side != v["54"] ||
+				previous.cumulative != "0" || v["40"] != "2" || (!copySide && usedRefs[v["11"]]) ||
+				!copySide && (v["41"] != previous.clientRef || v["11"] == "N/A" || v["11"] == previous.clientRef) ||
+				copySide && v["41"] != "" && v["41"] != "N/A" && v["41"] != previous.clientRef {
+				return errors.New("unverified_replacement")
+			}
+			// Проверяем новый номер как активную заявку без сделок.
+			v["150"] = "0"
+		}
 		stream.last = prior
 		fill, err := stream.checkFill(v, p.Date)
 		if err != nil {
@@ -245,8 +286,25 @@ func (r *positionReview) scan(input io.Reader, copySide bool) error {
 		if !fill.executed.After(p.AsOf) || fill.executed.After(r.after.AsOf) || fill.executed.Before(prior.executed) {
 			return errors.New("event_outside_interval")
 		}
+		if oldID != "" {
+			if fill.executed.Before(previous.executed) {
+				return errors.New("replacement_time_regressed")
+			}
+			fill.previousID = oldID
+			retired[oldID] = true
+			delete(states, oldID)
+		}
+		if copySide && fill.clientRef == "N/A" {
+			fill.clientRef = r.events[orderEvent{id, fill.status, fill.cumulative}].clientRef
+		}
 		if err = r.apply(id, fill, copySide); err != nil {
 			return err
+		}
+		if !copySide && fill.status == "0" {
+			if usedRefs[fill.clientRef] || fill.clientRef == "N/A" {
+				return errors.New("ambiguous_request_reference")
+			}
+			usedRefs[fill.clientRef] = true
 		}
 		states[strings.Clone(id)] = fill
 		changed[strings.Clone(id)] = true

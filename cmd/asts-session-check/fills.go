@@ -23,6 +23,7 @@ type orderScope struct {
 }
 
 type orderFill struct {
+	previousID string
 	orderScope
 	price, qty, cumulative, leaves, status       string
 	currency, settlementCurrency, settlementDate string
@@ -101,7 +102,7 @@ func selectedFillFields(raw []byte) (map[string]string, error) {
 			}
 		case "448", "447", "452":
 			return nil, errors.New("invalid_parties")
-		case "1", "11", "14", "15", "17", "31", "32", "37", "38", "39", "40", "41", "44", "54", "55", "60", "64", "75", "150", "151", "167", "336", "423", "6029", "9173", "9412", "9580":
+		case "1", "11", "14", "15", "17", "31", "32", "37", "38", "39", "40", "41", "44", "54", "55", "60", "64", "75", "150", "151", "167", "336", "423", "6029", "9173", "9412", "9580", "9945", "18181", "434", "84", "58":
 			if _, exists := fields[tag]; exists {
 				return nil, errors.New("ambiguous_fill_field")
 			}
@@ -149,6 +150,10 @@ func (s *fillStream) report() (map[string]string, error) {
 		case "0", "1":
 			continue
 		case "8":
+		case "9":
+			if !s.bounded || s.dropCopy {
+				return nil, errors.New("unsupported_frame")
+			}
 		default:
 			return nil, errors.New("unsupported_frame")
 		}

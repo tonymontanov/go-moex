@@ -63,7 +63,7 @@ func TestPositionReview(t *testing.T) {
 					m.SetStr(43, "Y").SetStr(122, stamp)
 					stamp = replayTime
 				}
-				for _, tag := range []int{37, 40, 44, 11, 17, 150, 39, 1, 55, 336, 54, 31, 32, 38, 14, 151, 60, 75, 64, 6029} {
+				for _, tag := range []int{37, 9945, 41, 18181, 40, 44, 11, 17, 150, 39, 1, 55, 336, 54, 31, 32, 38, 14, 151, 60, 75, 64, 6029} {
 					if v[tag] != "" {
 						m.SetStr(tag, v[tag])
 					}
@@ -76,6 +76,54 @@ func TestPositionReview(t *testing.T) {
 				return fix.Encode(peer, target, seq, stamp, m)
 			}
 			join := func(f ...[]byte) []byte { return bytes.Join(f, nil) }
+			t.Run("replacement", func(t *testing.T) {
+				before, after := a, b
+				before.Orders = map[string]workingOrder{"50": {Limit: "10", Side: "1", Ref: "R50", Total: "5", Cum: "0"}}
+				after.Units = "130"
+				after.Cash = "1692.50"
+				replace := func(dc bool, edit map[int]string) []byte {
+					data := map[int]string{150: "5", 39: "0", 31: "", 32: "", 14: "0", 151: "4", 9945: "50", 41: "R50"}
+					seq := int64(5)
+					if dc {
+						seq = 82
+						data[11] = "N/A"
+						data[41] = ""
+					}
+					for tag, v := range edit {
+						data[tag] = v
+					}
+					return frame(dc, seq, "55", false, data)
+				}
+				reject := func(ref string) []byte {
+					m := fix.NewMessage("9").SetStr(37, "55").SetStr(11, "R60").SetStr(41, ref).SetStr(39, "8").SetStr(434, "2").SetStr(58, "(900) rejected")
+					return fix.Encode(tradePeer, "TRADE", 7, sentTime, m)
+				}
+				run := func(tx, dc []byte, ref string) string {
+					r := positionReview{before: before, after: after}
+					outcome := r.compare(bytes.NewReader(join(tx, frame(false, 6, "55", false, map[int]string{32: "3"}), reject(ref))), bytes.NewReader(join(dc, frame(true, 83, "55", false, map[int]string{32: "3"}))))
+					if outcome == "matched_position" && (r.result.Fills != 1 || r.result.Replacements != 1 || r.result.ReplaceRejects != 1 || r.result.Open != 1) {
+						t.Fatal(r.result)
+					}
+					return outcome
+				}
+				after.CopySeq = 83
+				tx, dc := replace(false, nil), replace(true, nil)
+				if got := run(tx, dc, "R55"); got != "matched_position" {
+					t.Fatal(got)
+				}
+				for _, edit := range []map[int]string{{9945: ""}, {9945: "55"}, {9945: "51"}, {41: "bad"}, {39: "5"}, {18181: "1"}, {14: "1"}, {151: "5"}, {44: "12"}, {54: "2"}} {
+					if run(tx, replace(true, edit), "R55") == "matched_position" || run(replace(false, edit), dc, "R55") == "matched_position" {
+						t.Fatal(edit)
+					}
+				}
+				if run(tx, dc, "R50") == "matched_position" {
+					t.Fatal("устаревшая ссылка отказа")
+				}
+				before.Orders["50"] = workingOrder{Limit: "10", Side: "1", Ref: "R50", Total: "5", Cum: "1"}
+				if got := run(tx, dc, "R55"); got != "trade_unverified_replacement" {
+					t.Fatal(got)
+				}
+			})
 			t.Run("archive_instrument", func(t *testing.T) {
 				original := scope
 				defer func() { scope = original }()
