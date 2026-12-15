@@ -64,3 +64,20 @@ func TestClearingProgressReportsTransitionsOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestClearingTimeoutDiagnostics(t *testing.T) {
+	original := readClearing
+	defer func() { readClearing = original }()
+	readClearing = func(context.Context, string, string, string, int, func(plaza.Event) error) error {
+		return context.DeadlineExceeded
+	}
+	zone, err := time.LoadLocation("Europe/Moscow")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out, diagnostics bytes.Buffer
+	err = observeClearing(context.Background(), "TEST001", "", "", 1, time.Now().In(zone).Format(time.DateOnly), 501, 0, &out, &diagnostics)
+	if err == nil || out.Len() != 0 || strings.Contains(diagnostics.String(), "TEST001") || strings.Count(diagnostics.String(), "clearing diagnostics:") != 1 || !strings.Contains(diagnostics.String(), "CLRType3:0") {
+		t.Fatal("unsafe or missing timeout diagnostics")
+	}
+}

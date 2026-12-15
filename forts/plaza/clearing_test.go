@@ -119,3 +119,53 @@ func TestClearingEvidence(t *testing.T) {
 		})
 	}
 }
+
+func TestClearingDiagnostics(t *testing.T) {
+	o, err := NewClearingObservation("TEST001", clearingDay, 304, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	apply := func(events ...Event) {
+		t.Helper()
+		for _, e := range events {
+			if err := o.Apply(e); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	clr := func(n int64) Row { return mark(3, n, 304, "19:13", "clearing_data_ready") }
+	apply(Event{Stream: Clearing, Kind: "life", Value: 21}, Event{Stream: Participant, Kind: "life", Value: 44})
+	apply(clearTxn(Clearing, "sys_events", clr(1))...)
+	apply(Event{Stream: Clearing, Kind: "online"}, Event{Stream: Participant, Kind: "online"})
+	tx := clearTxn(Clearing, "sys_events", clr(2))
+	tx[2].Kind = "rollback"
+	apply(tx...)
+	if o.Diagnostics() != (ClearingDiagnostics{}) {
+		t.Fatal("snapshot or rollback counted")
+	}
+	apply(clearTxn(Participant, "sys_events", mark(1, 10, 305, "19:12", "session_data_ready"))...)
+	other := clr(3)
+	other.eventType = 18
+	apply(clearTxn(Clearing, "sys_events", other)...)
+	bad := clr(4)
+	bad.eventID = 0
+	bad.Session++
+	bad.eventName = "other"
+	bad.exchangeMoment = "2026-12-07T19:13:00.000"
+	apply(clearTxn(Clearing, "sys_events", bad)...)
+	apply(Event{Stream: Clearing, Kind: "begin"}, Event{Stream: Clearing, Kind: "commit"})
+	want := ClearingDiagnostics{CLREvents: 2, CLRType3: 1, InvalidID: 1, WrongName: 1, WrongSession: 1, WrongDate: 1, PARTType1: 1}
+	if got := o.Diagnostics(); got != want {
+		t.Fatalf("diagnostics %+v", got)
+	}
+	apply(clearTxn(Clearing, "sys_events", clr(5))...)
+	want.CLREvents++
+	want.CLRType3++
+	want.CLRReady = true
+	if got := o.Diagnostics(); got != want {
+		t.Fatalf("diagnostics %+v", got)
+	}
+	if _, ok := o.Proof(); ok {
+		t.Fatal("diagnostics granted readiness")
+	}
+}

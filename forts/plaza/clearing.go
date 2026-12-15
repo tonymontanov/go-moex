@@ -30,7 +30,25 @@ type ClearingEvent struct {
 	Time string `json:"server_time"`
 }
 
+// ClearingDiagnostics учитывает только подтверждённые события после ONLINE
+// обеих подписок. Одно событие может иметь несколько несовпадений.
+type ClearingDiagnostics struct {
+	CLREvents, CLRType3, InvalidID, WrongName, WrongSession, WrongDate uint64
+	PARTType1                                                          uint64
+	Started, CLRReady, MoneyCaptured, PARTReady                        bool
+}
+
+func (o *ClearingObservation) Diagnostics() ClearingDiagnostics {
+	d := o.diagnostics
+	d.Started = o.start.seq != 0
+	d.CLRReady = o.clrReady.seq != 0
+	d.MoneyCaptured = o.money.seq != 0
+	d.PARTReady = o.partReady.seq != 0
+	return d
+}
+
 type ClearingObservation struct {
+	diagnostics                       ClearingDiagnostics
 	replica                           *Replica
 	date                              string
 	closing, opening                  int32
@@ -90,6 +108,9 @@ func (o *ClearingObservation) apply(e Event) error {
 		if event.seq <= prev {
 			continue
 		}
+		if e.Stream == Clearing {
+			o.diagnostics.CLREvents++
+		}
 		// Соседний клиринг либо другой переход сессии разрывает цепочку.
 		// Встреченный до начала целевого клиринга архив не участвует.
 		switch {
@@ -101,6 +122,7 @@ func (o *ClearingObservation) apply(e Event) error {
 				o.start = event
 			}
 		case e.Stream == Participant && event.eventType == 1:
+			o.diagnostics.PARTType1++
 			if o.start.seq == 0 {
 				continue
 			}
@@ -114,6 +136,20 @@ func (o *ClearingObservation) apply(e Event) error {
 			}
 			o.partReady, o.part = event, funds
 		case e.Stream == Clearing && event.eventType == 3:
+			d := &o.diagnostics
+			d.CLRType3++
+			if event.eventID <= 0 {
+				d.InvalidID++
+			}
+			if event.eventName != "clearing_data_ready" {
+				d.WrongName++
+			}
+			if event.Session != o.closing {
+				d.WrongSession++
+			}
+			if !o.onDate(event) {
+				d.WrongDate++
+			}
 			previousMarker := o.lastCLRMarker
 			o.lastCLRMarker = event.seq
 			if o.clrReady.seq != 0 {

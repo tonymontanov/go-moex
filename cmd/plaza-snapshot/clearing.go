@@ -14,7 +14,7 @@ import (
 	"github.com/tonymontanov/go-moex/forts/plaza"
 )
 
-// Пишем в stderr только фиксированные статусы наблюдателя и время
+// Пишем в stderr только статусы, обезличенные счётчики и время
 // локального наблюдения. В stdout остаётся единственный итоговый JSON.
 func clearingProgress(w io.Writer, obs *plaza.ClearingObservation) func() {
 	previous := ""
@@ -28,6 +28,10 @@ func clearingProgress(w io.Writer, obs *plaza.ClearingObservation) func() {
 }
 
 func readClearingSnapshot(ctx context.Context, account, dir, ini string, port int, date string, closing, opening int64) error {
+	return observeClearing(ctx, account, dir, ini, port, date, closing, opening, os.Stdout, os.Stderr)
+}
+
+func observeClearing(ctx context.Context, account, dir, ini string, port int, date string, closing, opening int64, out, diagnostics io.Writer) error {
 	if closing <= 0 || opening < 0 || closing > math.MaxInt32 || opening > math.MaxInt32 {
 		return errors.New("invalid expected clearing or PART session")
 	}
@@ -46,7 +50,7 @@ func readClearingSnapshot(ctx context.Context, account, dir, ini string, port in
 	c, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	done := errors.New("clearing observed")
-	progress := clearingProgress(os.Stderr, obs)
+	progress := clearingProgress(diagnostics, obs)
 	progress()
 	var proof plaza.ClearingProof
 	err = readClearing(c, account, dir, ini, port, func(e plaza.Event) error {
@@ -71,10 +75,11 @@ func readClearingSnapshot(ctx context.Context, account, dir, ini string, port in
 		return nil
 	})
 	if context.Cause(c) != done || !errors.Is(err, context.Canceled) {
+		fmt.Fprintf(diagnostics, "clearing diagnostics: %+v\n", obs.Diagnostics())
 		return fmt.Errorf("clearing proof unavailable (%s): %v", obs.Status(), err)
 	}
 	if date != today() {
 		return errors.New("Moscow date changed during observation")
 	}
-	return json.NewEncoder(os.Stdout).Encode(proof)
+	return json.NewEncoder(out).Encode(proof)
 }
