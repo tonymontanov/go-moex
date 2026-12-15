@@ -91,6 +91,7 @@ func (c *Client) connectTWIME(ctx context.Context) error {
 	tc := c.cfg.TWIME
 	leg := &twimeLeg{c: c, pending: make(map[uint64]twimePending)}
 	sess, err := twime.Dial(ctx, twime.Config{
+		Journal:            tc.Journal,
 		Addr:               tc.Addr,
 		Credentials:        tc.Credentials,
 		KeepaliveInterval:  tc.KeepaliveInterval,
@@ -492,15 +493,41 @@ func (l *twimeLeg) cancelAll(ctx context.Context, symbol string, side types.Side
 	if err != nil {
 		return err
 	}
+	_, err = l.cancelGroup(ctx, symbol, side, account, sid, ts, twime.SecurityTypeFuture|twime.SecurityTypeOption|twime.SecurityTypeMultileg)
+	return err
+}
+
+// CancelFutures снимает все фьючерсные заявки обоих направлений на одном
+// явно указанном разделе TWIME. Число из ответа не заменяет сверку остатков.
+func (tc *TradingClient) CancelFutures(ctx context.Context, account string) (int64, error) {
+	leg := tc.c.twime()
+	if leg == nil || len(account) != twime.AccountLen || account != tc.c.cfg.TWIME.Account {
+		return 0, moex.NewError(moex.TransportTWIME, moex.ErrorKindInvalidRequest, "", "forts: explicit configured TWIME account required", nil)
+	}
+	for _, c := range []byte(account) {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z') {
+			return 0, moex.NewError(moex.TransportTWIME, moex.ErrorKindInvalidRequest, "", "forts: invalid TWIME account for futures cancellation", nil)
+		}
+	}
+	if leg.sess == nil {
+		return 0, leg.notConnected()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	return leg.cancelGroup(ctx, "", "", account, twime.NullInt32, twime.SideAllOrders, twime.SecurityTypeFuture)
+}
+
+func (l *twimeLeg) cancelGroup(ctx context.Context, symbol string, side types.Side, account string, sid int32, ts twime.Side, kind twime.SecurityType) (int64, error) {
 	clOrdID, err := l.nextClOrdID("")
 	if err != nil {
-		return err
+		return 0, err
 	}
 	msg := twime.OrderMassCancelRequest{
 		ClOrdID:      clOrdID,
 		ClOrdLinkID:  0,
 		SecurityID:   sid,
-		SecurityType: twime.SecurityTypeFuture | twime.SecurityTypeOption | twime.SecurityTypeMultileg,
+		SecurityType: kind,
 		Side:         ts,
 		Account:      account,
 	}
@@ -510,16 +537,19 @@ func (l *twimeLeg) cancelAll(ctx context.Context, symbol string, side types.Side
 	if err := l.sess.Send(ctx, msg); err != nil {
 		l.c.massCancelCorrelator.Resolve(key, massCancelResult{}, nil)
 		l.takePending(clOrdID)
-		return l.sendErr(err)
+		return 0, l.sendErr(err)
 	}
 	res, err := l.c.massCancelCorrelator.Wait(ctx, key, ch)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if !res.Accepted {
-		return moex.NewError(moex.TransportTWIME, moex.ErrorKindExchange, "", fmt.Sprintf("forts: Order Mass Cancel rejected: %s", res.RejectReasonText), nil)
+		return 0, moex.NewError(moex.TransportTWIME, moex.ErrorKindExchange, "", fmt.Sprintf("forts: Order Mass Cancel rejected: %s", res.RejectReasonText), nil)
 	}
-	return nil
+	if res.TotalAffectedOrders < 0 {
+		return 0, moex.NewError(moex.TransportTWIME, moex.ErrorKindExchange, "", "forts: invalid mass cancellation count", nil)
+	}
+	return res.TotalAffectedOrders, nil
 }
 
 // --- response side -------------------------------------------------------

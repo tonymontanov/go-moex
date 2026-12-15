@@ -156,6 +156,8 @@ const (
 // IP. A login is a single TCP session; a second Establish with the same
 // login terminates both.
 type TWIMEConfig struct {
+	// Journal включает двустороннюю запись для сертификации. По умолчанию отключена.
+	Journal *TWIMEJournal `json:"-" yaml:"-"`
 	// Addr — host:port of the transactional gateway. Empty = TWIME
 	// disabled, FIX Gate is used for order entry.
 	Addr string

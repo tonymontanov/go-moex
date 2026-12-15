@@ -150,6 +150,7 @@ type Handler func(Frame)
 
 // Config — session parameters.
 type Config struct {
+	Journal *Journal
 	// Addr — host:port of the transactional gateway.
 	Addr string
 	// Credentials — TWIME login (Establish.Credentials, String20). There
@@ -237,6 +238,7 @@ type Session struct {
 	lastSent atomic.Int64 // unix nanos
 	lastRecv atomic.Int64
 
+	initialNext     uint64 // неизменяемый курсор из EstablishmentAck
 	serverKeepalive time.Duration
 	nextSeq         atomic.Uint64 // next expected LIVE application seq
 
@@ -314,6 +316,9 @@ func (s *Session) establish(ctx context.Context) error {
 			return fmt.Errorf("twime: waiting for EstablishmentAck: %w", err)
 		}
 		s.lastRecv.Store(time.Now().UnixNano())
+		if j := s.cfg.Journal; j != nil {
+			j.received(f)
+		}
 		s.met.onReceived(f.Template())
 		switch f.Template() {
 		case TemplateEstablishmentAck:
@@ -321,6 +326,10 @@ func (s *Session) establish(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
+			if ack.RequestTimestamp != req.Timestamp {
+				return &ProtocolError{Template: f.Template(), Phase: "establish timestamp"}
+			}
+			s.initialNext = ack.NextSeqNo
 			s.serverKeepalive = time.Duration(ack.KeepaliveInterval) * time.Millisecond
 			if s.serverKeepalive <= 0 {
 				s.serverKeepalive = s.cfg.KeepaliveInterval
@@ -449,6 +458,9 @@ func (s *Session) Recovering() bool {
 // session of this login to recover what was missed while disconnected.
 func (s *Session) NextSeqNo() uint64 { return s.nextSeq.Load() }
 
+// InitialNextSeqNo возвращает курсор именно из ответа на вход.
+func (s *Session) InitialNextSeqNo() uint64 { return s.initialNext }
+
 // ServerKeepalive — interval promised by the gateway in EstablishmentAck.
 func (s *Session) ServerKeepalive() time.Duration { return s.serverKeepalive }
 
@@ -487,11 +499,24 @@ func (s *Session) writeLocked(msgs ...Marshaler) error {
 	for _, m := range msgs {
 		s.wbuf = m.Append(s.wbuf)
 	}
+	j := s.cfg.Journal
+	if j != nil {
+		// Фиксируем попытку до записи. Не удерживаем блокировку журнала
+		// на сетевом вызове. При неполной записи весь журнал непригоден.
+		j.mu.Lock()
+		j.sent(s.wbuf, msgs)
+		j.mu.Unlock()
+	}
 	n, err := s.conn.Write(s.wbuf)
 	if err == nil && n != len(s.wbuf) {
 		err = io.ErrShortWrite
 	}
 	if err != nil {
+		if j != nil {
+			j.mu.Lock()
+			j.err = errors.New("twime: incomplete transport write")
+			j.mu.Unlock()
+		}
 		s.writeErr = err
 		return err
 	}
@@ -692,6 +717,9 @@ func (s *Session) readLoop() {
 			return
 		}
 		s.lastRecv.Store(time.Now().UnixNano())
+		if j := s.cfg.Journal; j != nil {
+			j.received(f)
+		}
 		s.met.onReceived(f.Template())
 		if !s.dispatch(f) {
 			return

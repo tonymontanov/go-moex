@@ -19,7 +19,8 @@ func CertificationLine(f Frame, message Marshaler) (string, error) {
 		RetransmitRequest, Retransmission, FloodReject, SessionReject, BusinessMessageReject,
 		NewOrderSingle, OrderCancelRequest, OrderReplaceRequest, OrderMassCancelRequest,
 		NewOrderSingleResponse, OrderCancelResponse, OrderReplaceResponse, OrderMassCancelResponse,
-		ExecutionSingleReport:
+		ExecutionSingleReport, ExecutionMultilegReport, EmptyBook, SystemEvent, NewOrderIcebergResponse,
+		NewOrderIceberg, NewOrderIcebergX, OrderIcebergCancelRequest, OrderIcebergReplaceRequest, OrderMassCancelByBFLimitRequest:
 	default:
 		return "", errors.New("twime: unsupported certification message")
 	}
