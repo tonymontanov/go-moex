@@ -39,7 +39,7 @@ func TestReviewOrderFills(t *testing.T) {
 					m.SetStr(43, "Y").SetStr(122, sentTime)
 					stamp = replayTime
 				}
-				for _, k := range []int{37, 11, 17, 150, 39, 1, 55, 336, 54, 31, 32, 38, 14, 151, 60, 64, 75, 9173, 9412, 167, 423, 6029, 9580} {
+				for _, k := range []int{37, 11, 17, 150, 39, 40, 44, 1, 55, 336, 54, 31, 32, 38, 14, 151, 60, 64, 75, 9173, 9412, 167, 423, 6029, 9580} {
 					if v := fields[k]; v != "" {
 						m.SetStr(k, v)
 					}
@@ -69,6 +69,10 @@ func TestReviewOrderFills(t *testing.T) {
 			cancel := map[int]string{150: "4", 39: "4", 151: "0", 32: "", 31: "", 17: "CANCEL", 11: "CXL-1", 75: ""}
 			tCancel := frame(market.trade, 6, 1, false, cancel)
 			dCancel := frame(market.dc, 91, 1, false, cancel)
+			ack := func(peer string, seq int64, account, ref string) []byte {
+				return frame(peer, seq, 0, false, map[int]string{150: "0", 39: "0", 32: "", 31: "", 1: account, 11: ref})
+			}
+			first := ack(market.trade, 4, "ACCOUNT-FIXTURE", "LOCAL")
 			full := join(t1, t2)
 			copied := join(d1, d2)
 			// В совпадающих исполнениях OrderID, секунда, цена и количество одинаковы.
@@ -80,6 +84,16 @@ func TestReviewOrderFills(t *testing.T) {
 				outcome             string
 				matched, duplicates int
 			}{
+				{"ack_trade_only", join(first, full), copied, "matched_filled_order", 2, 0},
+				{"ack_na", full, join(ack(market.dc, 89, "ACCOUNT-FIXTURE", "N/A"), copied), "matched_filled_order", 2, 0},
+				{"ack_twice", join(ack(market.trade, 3, "ACCOUNT-FIXTURE", "LOCAL"), first, full), copied, "trade_invalid_new_order", 0, 0},
+				{"wrong_ack_account", join(ack(market.trade, 4, "OTHER", "LOCAL"), full), copied, "trade_order_changed", 0, 0},
+				{"wrong_ack_ref", full, join(ack(market.dc, 89, "ACCOUNT-FIXTURE", "OTHER"), copied), "drop_copy_order_changed", 0, 0},
+				{"blank_ref", frame(market.trade, 5, 1, false, map[int]string{11: " "}), d1, "trade_missing_order_scope", 0, 0},
+				{"blank_id", t1, frame(market.dc, 90, 1, false, map[int]string{37: " "}), "drop_copy_missing_order_id", 0, 0},
+				{"fractional_lots", frame(market.trade, 5, 1, false, map[int]string{14: "0.5", 32: "0.5", 151: "1.5"}), d1, "trade_fractional_lots", 0, 0},
+				{"buy_limit", frame(market.trade, 5, 1, false, map[int]string{40: "2", 44: "123.44"}), d1, "trade_price_outside_limit", 0, 0},
+				{"sell_limit", t1, frame(market.dc, 90, 1, false, map[int]string{40: "2", 44: "123.46", 54: "2", 17: order + "|S|140000"}), "drop_copy_price_outside_limit", 0, 0},
 				{"complete", full, join(d1, frame(market.dc, 90, 1, true, nil), d2), "matched_filled_order", 2, 1},
 				{"late_copy", full, d1, "missing_drop_copy_fill", 1, 0},
 				{"missing_trade", t1, copied, "missing_trade_fill", 1, 0},

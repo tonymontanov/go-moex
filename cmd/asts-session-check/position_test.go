@@ -174,6 +174,36 @@ func TestPositionReview(t *testing.T) {
 			t.Run("old_heartbeat", func(t *testing.T) {
 				check(t, b, trade, fix.Encode(dcPeer, "COPY", 82, "20261209-11:00:00.000000000", fix.NewMessage("0")), "drop_copy_event_outside_interval")
 			})
+			t.Run("ambiguous_snapshot", func(t *testing.T) {
+				raw, err := json.Marshal(a)
+				if err != nil {
+					t.Fatal(err)
+				}
+				file := filepath.Join(t.TempDir(), "snapshot")
+				for _, pair := range [][2]string{
+					{`"trade_seq":`, `"trade_seq":9,"trade_seq":`},
+					{`"trade_seq":`, `"TRADE_SEQ":9,"trade_seq":`},
+					{`"55":`, `"55":{},"55":`},
+					{`"ref":`, `"ref":"OTHER","ref":`},
+				} {
+					bad := bytes.Replace(raw, []byte(pair[0]), []byte(pair[1]), 1)
+					if err := os.WriteFile(file, bad, 0600); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := readPosition(file); err == nil {
+						t.Fatal(pair)
+					}
+				}
+				for _, ids := range [][2]string{{" ", "R55"}, {"55", " R55"}} {
+					bad := a
+					o := a.Orders["55"]
+					o.Ref = ids[1]
+					bad.Orders = map[string]workingOrder{ids[0]: o}
+					if _, err := bad.baseline(); err == nil {
+						t.Fatal("неоднозначный идентификатор")
+					}
+				}
+			})
 			t.Run("absent_cursor", func(t *testing.T) {
 				raw, _ := json.Marshal(a)
 				var fields map[string]any

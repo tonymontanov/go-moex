@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -63,7 +64,7 @@ func (p positionSnapshot) baseline() (map[string]orderFill, error) {
 		limit, lok := fillDecimal(o.Limit)
 		total, tok := fillDecimal(o.Total)
 		cum, cok := fillDecimal(o.Cum)
-		if !lok || limit.Sign() == 0 || !valid(id) || !valid(o.Ref) || (o.Side != "1" && o.Side != "2") || !tok || !cok || !total.IsInt() || !cum.IsInt() || total.Cmp(cum) <= 0 {
+		if !lok || limit.Sign() == 0 || !validScopeIDs(id, o.Ref) || (o.Side != "1" && o.Side != "2") || !tok || !cok || !total.IsInt() || !cum.IsInt() || total.Cmp(cum) <= 0 {
 			return nil, errors.New("invalid_open_order")
 		}
 		status := "1"
@@ -75,6 +76,35 @@ func (p positionSnapshot) baseline() (map[string]orderFill, error) {
 	return open, nil
 }
 
+// encoding/json при повторе ключа сохраняет последнее значение. До
+// декодирования в map проверяем единственность полей и номеров заявок.
+// Снимок содержит только три уровня объектов, без массивов.
+func uniquePositionFields(d *json.Decoder, depth int) bool {
+	if depth > 2 {
+		return false
+	}
+	seen := make(map[string]bool)
+	for d.More() {
+		key, err := d.Token()
+		name, ok := key.(string)
+		if err != nil || !ok || seen[name] || depth != 1 && strings.ToLower(name) != name {
+			return false
+		}
+		seen[name] = true
+		v, err := d.Token()
+		if err != nil || v == nil {
+			return false
+		}
+		if delim, ok := v.(json.Delim); ok {
+			if delim != '{' || !uniquePositionFields(d, depth+1) {
+				return false
+			}
+		}
+	}
+	end, err := d.Token()
+	return err == nil && end == json.Delim('}')
+}
+
 func readPosition(path string) (positionSnapshot, error) {
 	var p positionSnapshot
 	f, err := os.Open(path)
@@ -83,9 +113,19 @@ func readPosition(path string) (positionSnapshot, error) {
 	}
 	defer f.Close()
 	p.TradeSeq, p.CopySeq = -1, -1
-	dec := json.NewDecoder(f)
+	var raw json.RawMessage
+	input := json.NewDecoder(f)
+	if input.Decode(&raw) != nil || input.Decode(new(any)) != io.EOF {
+		return p, errors.New("invalid_snapshot")
+	}
+	tokens := json.NewDecoder(bytes.NewReader(raw))
+	first, err := tokens.Token()
+	if err != nil || first != json.Delim('{') || !uniquePositionFields(tokens, 0) {
+		return p, errors.New("invalid_snapshot")
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
-	if dec.Decode(&p) != nil || dec.Decode(new(any)) != io.EOF || p.Orders == nil || p.AsOf.IsZero() || p.TradeSeq < 0 || p.CopySeq < 0 || p.TradeSeq > 2147483647 || p.CopySeq > 2147483647 {
+	if dec.Decode(&p) != nil || p.Orders == nil || p.AsOf.IsZero() || p.TradeSeq < 0 || p.CopySeq < 0 || p.TradeSeq > 2147483647 || p.CopySeq > 2147483647 {
 		return p, errors.New("invalid_snapshot")
 	}
 	return p, nil

@@ -156,7 +156,7 @@ func (s *fillStream) report() (map[string]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		if !valid(v["37"]) {
+		if !validScopeIDs(v["37"]) {
 			return nil, errors.New("missing_order_id")
 		}
 		return v, nil
@@ -172,14 +172,22 @@ func (s *fillStream) next(order, date string) (orderFill, error) {
 		if v["37"] != order {
 			continue
 		}
-		if v["150"] == "0" && s.last.status == "" {
-			continue
+		// В копии ссылка может отсутствовать только в части сообщений.
+		if s.dropCopy && s.last.status != "" && v["150"] == "F" {
+			if v["11"] == "N/A" {
+				v["11"] = s.last.clientRef
+			} else if s.last.clientRef == "N/A" {
+				s.last.clientRef = v["11"]
+			}
 		}
 		fill, err := s.checkFill(v, date)
 		if err != nil {
 			return orderFill{}, err
 		}
 		s.last = fill
+		if v["150"] == "0" {
+			continue
+		}
 		return fill, nil
 	}
 }
@@ -194,7 +202,7 @@ func (s *fillStream) checkFill(v map[string]string, date string) (orderFill, err
 	if (v["150"] == "F" && v["75"] == "" && v["9173"] == "") || v["75"] != "" && v["75"] != date || v["9173"] != "" && v["9173"] != date {
 		return fill, errors.New("trade_date_mismatch_or_missing")
 	}
-	if !valid(v["11"]) || !validScopeIDs(v["party/1"], v["1"], v["336"], v["55"]) || (v["54"] != "1" && v["54"] != "2") {
+	if !validScopeIDs(v["11"]) || !validScopeIDs(v["party/1"], v["1"], v["336"], v["55"]) || (v["54"] != "1" && v["54"] != "2") {
 		return fill, errors.New("missing_order_scope")
 	}
 	// Для сверки отдельной заявки роль клиента может отсутствовать.
@@ -223,7 +231,7 @@ func (s *fillStream) checkFill(v map[string]string, date string) (orderFill, err
 		return fill, errors.New("invalid_fill_amount")
 	}
 	scope := orderScope{account: v["1"], clientRef: v["11"], firm: v["party/1"], client: v["party/3"], board: v["336"], symbol: v["55"], side: v["54"], total: total.RatString()}
-	if s.bounded {
+	if s.bounded || v["40"] == "2" || v["44"] != "" {
 		if v["150"] == "4" && v["44"] == "" && v["40"] != "1" {
 			scope.limit = s.last.limit
 		} else {
@@ -233,9 +241,11 @@ func (s *fillStream) checkFill(v map[string]string, date string) (orderFill, err
 			}
 			scope.limit = limit.RatString()
 		}
-		if !total.IsInt() || !cum.IsInt() || !leaves.IsInt() {
-			return fill, errors.New("fractional_lots")
-		}
+	} else if v["40"] == "" {
+		scope.limit = s.last.limit
+	}
+	if !total.IsInt() || !cum.IsInt() || !leaves.IsInt() {
+		return fill, errors.New("fractional_lots")
 	}
 	fill = orderFill{orderScope: scope, cumulative: cum.RatString(), leaves: leaves.RatString(), status: v["39"], executed: stamp}
 	priorScope := s.last.orderScope
@@ -264,7 +274,7 @@ func (s *fillStream) checkFill(v map[string]string, date string) (orderFill, err
 	if !qOK || !pOK || qty.Sign() == 0 || price.Sign() == 0 {
 		return fill, errors.New("invalid_fill_amount")
 	}
-	if s.bounded {
+	if scope.limit != "" {
 		limit, _ := new(big.Rat).SetString(scope.limit)
 		if scope.side == "1" && price.Cmp(limit) > 0 || scope.side == "2" && price.Cmp(limit) < 0 {
 			return fill, errors.New("price_outside_limit")
@@ -398,7 +408,7 @@ func fillsCommand(args []string, w io.Writer) int {
 	date := flags.String("date", "", "календарная дата исполнения YYYYMMDD")
 	trade := flags.String("trade", "", "входящие FIX-кадры MFIX Trade")
 	copyPath := flags.String("drop-copy", "", "входящие FIX-кадры MFIX Drop Copy")
-	if flags.Parse(args) != nil || flags.NArg() != 0 || !valid(*order) || *trade == "" || *copyPath == "" {
+	if flags.Parse(args) != nil || flags.NArg() != 0 || !validScopeIDs(*order) || *trade == "" || *copyPath == "" {
 		return 2
 	}
 	if _, err := time.Parse("20060102", *date); err != nil {
