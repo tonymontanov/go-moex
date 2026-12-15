@@ -5,12 +5,27 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"time"
+	_ "time/tzdata" // Минимальный образ CGate может не содержать /usr/share/zoneinfo.
 
 	"github.com/tonymontanov/go-moex/forts/plaza"
 )
+
+// Пишем в stderr только фиксированные статусы наблюдателя и время
+// локального наблюдения. В stdout остаётся единственный итоговый JSON.
+func clearingProgress(w io.Writer, obs *plaza.ClearingObservation) func() {
+	previous := ""
+	return func() {
+		status := obs.Status()
+		if status != previous {
+			fmt.Fprintf(w, "%s clearing: %s\n", time.Now().UTC().Format(time.RFC3339Nano), status)
+			previous = status
+		}
+	}
+}
 
 func readClearingSnapshot(ctx context.Context, account, dir, ini string, port int, date string, closing, opening int64) error {
 	if closing <= 0 || opening < 0 || closing > math.MaxInt32 || opening > math.MaxInt32 {
@@ -31,12 +46,18 @@ func readClearingSnapshot(ctx context.Context, account, dir, ini string, port in
 	c, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	done := errors.New("clearing observed")
+	progress := clearingProgress(os.Stderr, obs)
+	progress()
 	var proof plaza.ClearingProof
 	err = readClearing(c, account, dir, ini, port, func(e plaza.Event) error {
 		if c.Err() != nil {
 			return nil
 		}
-		if err := obs.Apply(e); err != nil {
+		err := obs.Apply(e)
+		if err != nil || e.Kind == "online" || e.Kind == "commit" || e.Kind == "rollback" {
+			progress()
+		}
+		if err != nil {
 			return err
 		}
 		if e.Kind != "commit" && e.Kind != "rollback" {
