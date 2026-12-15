@@ -186,10 +186,14 @@ func (g *Gateway) Write(b []byte) {
 	}
 }
 
-// Push sends an application message with the next sequence number and
-// records it for retransmission. Returns the number assigned.
+// Push сохраняет прикладное сообщение для повтора и возвращает его номер.
+// Сессионное сообщение отправляется без записи в историю и имеет номер 0.
 func (g *Gateway) Push(m twime.Marshaler) uint64 {
 	frame := m.Append(nil)
+	if twime.IsSessionTemplate(m.Template()) {
+		g.Write(frame)
+		return 0
+	}
 	g.mu.Lock()
 	seq := g.nextSeq
 	g.log[seq] = frame
@@ -202,9 +206,12 @@ func (g *Gateway) Push(m twime.Marshaler) uint64 {
 	return seq
 }
 
-// Record stores an application message in the retransmit log WITHOUT
-// sending it — the client "missed" it while disconnected.
+// Record имитирует недоставленный ответ. Сессионный отказ невозможно
+// получить при восстановлении, поэтому для него возвращаем 0.
 func (g *Gateway) Record(m twime.Marshaler) uint64 {
+	if twime.IsSessionTemplate(m.Template()) {
+		return 0
+	}
 	frame := m.Append(nil)
 	g.mu.Lock()
 	seq := g.nextSeq
@@ -248,6 +255,26 @@ func (g *Gateway) Expect(template uint16, timeout time.Duration) twime.Frame {
 // ClOrdID — the ClOrdID field of any client application frame (always
 // at offset 0 in the schema).
 func ClOrdID(f twime.Frame) uint64 { return binary.LittleEndian.Uint64(f.Body[0:8]) }
+
+// Формируем ответ целиком под одной блокировкой. Если в журнале нет
+// хотя бы одного сообщения, нельзя обещать клиенту полный Count.
+func (g *Gateway) retransmit(request twime.RetransmitRequest) []byte {
+	from, count := request.FromSeqNo, request.Count
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if from == 0 || count == 0 || count > twime.MaxRetransmitCount || from >= g.nextSeq || uint64(count) > g.nextSeq-from {
+		return nil
+	}
+	out := twime.Retransmission{NextSeqNo: from, RequestTimestamp: request.Timestamp, Count: count}.Append(nil)
+	for i := uint64(0); i < uint64(count); i++ {
+		msg := g.log[from+i]
+		if len(msg) == 0 {
+			return nil
+		}
+		out = append(out, msg...)
+	}
+	return out
+}
 
 func (g *Gateway) serve(c net.Conn) {
 	defer c.Close()
@@ -322,18 +349,15 @@ func (g *Gateway) serve(c net.Conn) {
 			}
 			g.Write(twime.Sequence{NextSeqNo: next}.Append(nil))
 		case twime.TemplateRetransmitRequest:
-			from := binary.LittleEndian.Uint64(f.Body[8:16])
-			count := binary.LittleEndian.Uint32(f.Body[16:20])
-			if count > twime.MaxRetransmitCount {
+			out := g.retransmit(twime.RetransmitRequest{
+				Timestamp: binary.LittleEndian.Uint64(f.Body),
+				FromSeqNo: binary.LittleEndian.Uint64(f.Body[8:16]),
+				Count:     binary.LittleEndian.Uint32(f.Body[16:20]),
+			})
+			if out == nil {
 				g.Write(twime.Terminate{Code: twime.TerminationReRequestOutOfBounds}.Append(nil))
 				return
 			}
-			g.mu.Lock()
-			out := twime.Retransmission{NextSeqNo: from, Count: count}.Append(nil)
-			for i := uint64(0); i < uint64(count); i++ {
-				out = append(out, g.log[from+i]...)
-			}
-			g.mu.Unlock()
 			g.Write(out)
 		case twime.TemplateTerminate:
 			g.Write(twime.Terminate{Code: twime.TerminationFinished}.Append(nil))

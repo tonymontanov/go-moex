@@ -67,7 +67,7 @@ func TestCertificationOrderFlow(t *testing.T) {
 		}
 		id := twimetest.ClOrdID(f)
 		if id == 108 {
-			g.Write(twime.BusinessMessageReject{ClOrdID: id, OrdRejReason: 42}.Append(nil))
+			g.Push(twime.BusinessMessageReject{ClOrdID: id, OrdRejReason: 42})
 		} else {
 			active[key{string(f.Body[21:28]), twime.SecurityTypeFuture}]--
 			g.Push(twime.OrderCancelResponse{ClOrdID: id, OrderID: int64(binary.LittleEndian.Uint64(f.Body[8:16])), OrderQty: 6, TradingSessionID: 6543})
