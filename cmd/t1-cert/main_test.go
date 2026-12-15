@@ -64,6 +64,7 @@ func TestRanges(t *testing.T) {
 		history      int
 		first, count uint64
 	}{
+		{"recovery", 1, 1, 1}, {"recovery", 1000, 1, 1000},
 		{"recovery", 15, 1, 15}, {"last-five", 15, 11, 5}, {"last-five", 5, 1, 5},
 	} {
 		r, log, err := simulate(t, tc.mode, tc.history, 0)
