@@ -85,3 +85,49 @@ func TestTWIMEUnixNoTCPFallback(t *testing.T) {
 		t.Fatal(ctx.Err())
 	}
 }
+
+func TestTWIMEImmediateFillOrder(t *testing.T) {
+	for _, before := range []bool{false, true} {
+		g := twimetest.New(t)
+		c := newTWIMEClient(t, g, nil)
+		updates := c.Trading().WatchOpenOrders(t.Context())
+		g.SetScript(func(g *twimetest.Gateway, f twime.Frame) bool {
+			if f.Template() != twime.TemplateNewOrderSingle {
+				return false
+			}
+			id := twimetest.ClOrdID(f)
+			a := twime.NewOrderSingleResponse{ClOrdID: id, OrderID: 111, OrderQty: 1, TradingSessionID: 12, Price: 100000, SecurityID: twSecurityID, Side: twime.SideBuy}
+			fill := twime.ExecutionSingleReport{ClOrdID: id, OrderID: 111, TrdMatchID: 78, TradingSessionID: 12, SecurityID: twSecurityID, Side: twime.SideBuy, LastPx: 99000, LastQty: 1, OrderQty: 1}
+			if before {
+				g.Push(fill)
+				g.Push(a)
+			} else {
+				g.Push(a)
+				g.Push(fill)
+			}
+			g.Push(fill)
+			fill.TrdMatchID++
+			fill.OrderQty = 0
+			fill.LastPx = 100000
+			g.Push(fill)
+			return true
+		})
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		req := types.CreateOrderRequest{Symbol: twSymbol, Quantity: 2, Side: types.SideBuy, Price: decimalFromSIMBAMantissa(100000)}
+		reply, err := c.Trading().CreateOrder(ctx, req)
+		cancel()
+		if err != nil || reply.Account != twAccount || reply.Quantity != 2 || reply.CumQty != 1 || !reply.Price.Equal(req.Price) {
+			t.Fatal(before, reply, err)
+		}
+		for range 2 {
+			a := nextUpdate(t, updates)
+			if a.Quantity != 2 || a.CumQty != 1 || a.LeavesQty != 1 {
+				t.Fatal(before, a)
+			}
+		}
+		a := nextUpdate(t, updates)
+		if a.Quantity != 2 || a.CumQty != 2 || a.LeavesQty != 0 || !a.AvgPx.Equal(decimalFromSIMBAMantissa(99500)) || c.Account().GetSymbolPosition(twSymbol).Quantity != 2 {
+			t.Fatal(before, a)
+		}
+	}
+}

@@ -676,12 +676,32 @@ func (l *twimeLeg) onNewOrder(r twime.NewOrderSingleResponse) {
 		info.Status = types.OrdStatusFilled
 	}
 	l.c.openOrdersMu.Lock()
-	if prev, ok := l.c.openOrders[r.OrderID]; ok && prev.CumQty > info.CumQty {
-		// Fills for this order were reported before its acceptance.
-		info.CumQty, info.AvgPx = prev.CumQty, prev.AvgPx
+	// Подтверждение и первый отчёт об исполнении могут приходить в любом
+	// порядке. В CumQty учитываем их пересечение ровно один раз.
+	var reported int64
+	if prev := l.c.openOrders[r.OrderID]; prev != nil && prev.TradingSessionID == r.TradingSessionID && prev.SecurityID == r.SecurityID {
+		reported = prev.CumQty - l.c.twimeUnpriced[r.OrderID]
+		info.AvgPx = prev.AvgPx
+		info.Quantity = max(info.Quantity, prev.Quantity)
+		info.CumQty = max(info.CumQty, prev.CumQty)
+		info.LeavesQty = info.Quantity - info.CumQty
+		if prev.Status == types.OrdStatusCanceled {
+			info.Status = prev.Status
+			info.LeavesQty = 0
+		}
+	}
+	if info.CumQty > reported {
+		if l.c.twimeUnpriced == nil {
+			l.c.twimeUnpriced = make(map[int64]int64)
+		}
+		l.c.twimeUnpriced[r.OrderID] = info.CumQty - reported
+	} else {
+		delete(l.c.twimeUnpriced, r.OrderID)
+	}
+	if info.Status != types.OrdStatusCanceled {
 		if info.LeavesQty == 0 {
 			info.Status = types.OrdStatusFilled
-		} else {
+		} else if info.CumQty > 0 {
 			info.Status = types.OrdStatusPartiallyFilled
 		}
 	}
@@ -709,6 +729,9 @@ func (c *Client) TWIMEFillConflict() bool { return c.fillConflict.Load() }
 func (l *twimeLeg) onFill(matchID int64, clOrdID uint64, orderID int64, securityID int32, side twime.Side, lastPx int64, lastQty, left uint32, ts uint64, linkID, sessionID int32) {
 	px := decimalFromSIMBAMantissa(lastPx)
 	qty := int64(lastQty)
+	l.pendingMu.Lock()
+	pending := l.pending[clOrdID]
+	l.pendingMu.Unlock()
 	l.c.openOrdersMu.Lock()
 	// Повтор сделки при восстановлении не должен менять позицию второй раз.
 	// Без номера нельзя отличить повтор от двух одинаковых исполнений.
@@ -730,6 +753,9 @@ func (l *twimeLeg) onFill(matchID int64, clOrdID uint64, orderID int64, security
 	info, ok := l.c.openOrders[orderID]
 	if !ok {
 		info = &types.OrderInfo{OrderID: orderID, Symbol: l.c.symbolFor(securityID), Side: sideFromTWIME(side)}
+		if pending.kind == twimeReqNew {
+			info.Account, info.Price, info.Quantity = pending.account, pending.price, pending.qty
+		}
 		if clOrdID != twime.NullUint64 {
 			info.ClientOrderID = clOrdKey(clOrdID)
 			l.c.clOrdToOrder[info.ClientOrderID] = orderID
@@ -741,12 +767,22 @@ func (l *twimeLeg) onFill(matchID int64, clOrdID uint64, orderID int64, security
 	if linkID != twime.NullInt32 {
 		info.ClOrdLinkID = linkID
 	}
-	newCum := info.CumQty + qty
-	if newCum > 0 {
-		info.AvgPx = info.AvgPx.Mul(decimal.NewFromInt(info.CumQty)).Add(px.Mul(decimal.NewFromInt(qty))).Div(decimal.NewFromInt(newCum))
+	unpriced := l.c.twimeUnpriced[orderID]
+	reported := info.CumQty - unpriced
+	if reported+qty > 0 {
+		info.AvgPx = info.AvgPx.Mul(decimal.NewFromInt(reported)).Add(px.Mul(decimal.NewFromInt(qty))).Div(decimal.NewFromInt(reported + qty))
 	}
-	info.CumQty = newCum
-	info.LeavesQty = int64(left)
+	info.CumQty = max(info.CumQty, reported+qty)
+	if unpriced > qty {
+		l.c.twimeUnpriced[orderID] = unpriced - qty
+	} else {
+		delete(l.c.twimeUnpriced, orderID)
+	}
+	if unpriced == 0 {
+		info.LeavesQty = int64(left)
+	} else {
+		info.LeavesQty = min(info.LeavesQty, int64(left))
+	}
 	if info.Quantity < info.CumQty+info.LeavesQty {
 		info.Quantity = info.CumQty + info.LeavesQty
 	}
