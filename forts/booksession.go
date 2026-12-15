@@ -609,13 +609,17 @@ func (s *BookSession) HandleSnapshotPacket(buf []byte) {
 
 	h := p.Header()
 	seq := h.MsgSeqNum
-	restart := seq == 1
+	// В отфильтрованных записях MsgSeqNum может быть сквозным.
+	// SequenceReset(1) отделяет циклы и при такой нумерации.
+	m, ok, err := p.Next()
+	reset, marker := m.SequenceReset()
+	restart := seq == 1 || err == nil && ok && marker && reset == 1
 	// Запоздалая копия начала цикла с другой линии не закрывает
 	// окно восстановления и не сбрасывает частично собранный снимок.
 	if s.snapHave && h.SendingTime != 0 && (h.SendingTime < s.snapStart || restart && h.SendingTime == s.snapStart) {
 		return
 	}
-	if s.snapHave && !restart {
+	if s.snapHave && seq != 1 {
 		if seq <= s.snapLast {
 			return // duplicate (A/B legs)
 		}
@@ -650,9 +654,6 @@ func (s *BookSession) HandleSnapshotPacket(buf []byte) {
 	}
 	s.snapHave, s.snapLast = true, seq
 
-	var m simba.Message
-	var ok bool
-	m, ok, err = p.Next()
 	if err != nil || !ok {
 		return
 	}
