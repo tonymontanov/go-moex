@@ -65,12 +65,13 @@ type Client struct {
 	massCancelCorrelator *correlator[massCancelResult]
 
 	// Под openOrdersMu, сохраняется между переподключениями того же клиента.
-	twimeFills    map[twimeFillKey]twimeFillValue
-	twimeUnpriced map[int64]int64 // Объём из подтверждения до прихода отчёта об исполнении.
-	fillConflict  atomic.Bool
-	openOrdersMu  sync.RWMutex
-	openOrders    map[int64]*types.OrderInfo
-	clOrdToOrder  map[string]int64 // ClOrdID -> OrderID, once known.
+	twimeReplacements map[uint64]replacementAck
+	twimeFills        map[twimeFillKey]twimeFillValue
+	twimeUnpriced     map[int64]int64 // Объём из подтверждения до прихода отчёта об исполнении.
+	fillConflict      atomic.Bool
+	openOrdersMu      sync.RWMutex
+	openOrders        map[int64]*types.OrderInfo
+	clOrdToOrder      map[string]int64 // ClOrdID -> OrderID, once known.
 
 	orderWatchMu  sync.Mutex
 	orderWatchers []chan *types.OrderInfo

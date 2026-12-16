@@ -122,3 +122,115 @@ func TestTWIMEFuturesScenario(t *testing.T) {
 	}
 	t.Log("\n" + log.String())
 }
+
+func TestTWIMEReplaceCorrelation(t *testing.T) {
+	for _, tc := range []string{"previous", "collision", "price", "quantity", "link", "zero"} {
+		t.Run(tc, func(t *testing.T) {
+			g := twimetest.New(t)
+			c := newTWIMEClient(t, g, nil)
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			tr := c.Trading()
+			create := func(id string) *types.OrderInfo {
+				a, err := tr.CreateOrder(ctx, types.CreateOrderRequest{ClientOrderID: id, Symbol: twSymbol, Side: types.SideBuy, Price: decimal.NewFromInt(100), Quantity: 1, TimeInForce: types.TimeInForceDay})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return a
+			}
+			a, b := create("101"), create("102")
+			g.SetScript(func(g *twimetest.Gateway, f twime.Frame) bool {
+				if f.Template() != twime.TemplateOrderReplaceRequest {
+					return false
+				}
+				r := twime.OrderReplaceResponse{ClOrdID: twimetest.ClOrdID(f), PrevOrderID: a.OrderID, OrderID: 9999, Price: 9900000, OrderQty: 1, ClOrdLinkID: 7, TradingSessionID: 6543}
+				switch tc {
+				case "previous":
+					r.PrevOrderID = b.OrderID
+				case "collision":
+					r.OrderID = b.OrderID
+				case "price":
+					r.Price++
+				case "quantity":
+					r.OrderQty++
+				case "link":
+					r.ClOrdLinkID++
+				case "zero":
+					r.OrderID = 0
+				}
+				g.Push(r)
+				return true
+			})
+			info, err := tr.ModifyOrder(ctx, types.ModifyOrderRequest{OrderID: a.OrderID, ClientOrderID: "103", NewPrice: decimal.NewFromInt(99), NewQuantity: 1, ClOrdLinkID: 7})
+			if info != nil || err == nil || ctx.Err() != nil {
+				t.Errorf("неверный результат замены %v %v", info, err)
+			}
+			c.openOrdersMu.Lock()
+			defer c.openOrdersMu.Unlock()
+			if len(c.openOrders) != 2 || c.openOrders[a.OrderID].LeavesQty != 1 || c.openOrders[b.OrderID].ClientOrderID != "102" || c.openOrders[b.OrderID].LeavesQty != 1 || c.clOrdToOrder["103"] != 0 {
+				t.Error("искажены заявки")
+			}
+		})
+	}
+}
+
+func TestTWIMEReplacePreserve(t *testing.T) {
+	g := twimetest.New(t)
+	c := newTWIMEClient(t, g, nil)
+	tr := c.Trading()
+	a, err := tr.CreateOrder(t.Context(), types.CreateOrderRequest{ClientOrderID: "111", Symbol: twSymbol, Side: types.SideBuy, Price: decimal.NewFromInt(100), Quantity: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := tr.ModifyOrder(t.Context(), types.ModifyOrderRequest{OrderID: a.OrderID, ClientOrderID: "112", NewPrice: decimal.NewFromInt(99)})
+	if err != nil || b.LeavesQty != 3 || b.CumQty != 0 {
+		t.Fatal("остаток после замены", b, err)
+	}
+	c.openOrdersMu.RLock()
+	ack, ok := c.twimeReplacements[112]
+	c.openOrdersMu.RUnlock()
+	if !ok {
+		t.Fatal("нет связи")
+	}
+	updates := tr.WatchOpenOrders(t.Context())
+	fill := twime.ExecutionSingleReport{ClOrdID: 112, OrderID: b.OrderID, TrdMatchID: 1, TradingSessionID: 6543, SecurityID: twSecurityID, Side: twime.SideBuy, LastPx: 9900000, LastQty: 1, OrderQty: 2}
+	g.Push(fill)
+	g.Push(ack)
+	fill.TrdMatchID++
+	fill.OrderQty--
+	g.Push(fill)
+	if nextUpdate(t, updates).CumQty != 1 || nextUpdate(t, updates).CumQty != 2 || c.TWIMEFillConflict() {
+		t.Fatal("повтор замены изменил исполнение")
+	}
+	ack.Price++
+	g.Push(ack)
+	fill.TrdMatchID++
+	fill.OrderQty--
+	g.Push(fill)
+	if nextUpdate(t, updates).CumQty != 3 || !c.TWIMEFillConflict() {
+		t.Fatal("расхождение при восстановлении")
+	}
+}
+
+func TestTWIMEWrongCancelTarget(t *testing.T) {
+	g := twimetest.New(t)
+	c := newTWIMEClient(t, g, nil)
+	tr := c.Trading()
+	a, err := tr.CreateOrder(t.Context(), types.CreateOrderRequest{ClientOrderID: "111", Symbol: twSymbol, Side: types.SideBuy, Price: decimal.NewFromInt(100), Quantity: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.SetScript(func(g *twimetest.Gateway, f twime.Frame) bool {
+		if f.Template() != twime.TemplateOrderCancelRequest {
+			return false
+		}
+		g.Push(twime.OrderCancelResponse{ClOrdID: twimetest.ClOrdID(f), OrderID: a.OrderID + 1, OrderQty: 3, TradingSessionID: 6543})
+		return true
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	b, err := tr.CancelOrder(ctx, types.CancelOrderRequest{OrderID: a.OrderID})
+	if err == nil || ctx.Err() != nil || b != nil || !c.TWIMEFillConflict() {
+		t.Fatal("подтверждена чужая отмена", b, err)
+	}
+}

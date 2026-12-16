@@ -80,13 +80,14 @@ const (
 )
 
 type twimePending struct {
-	kind    twimeReqKind
-	symbol  string
-	side    types.Side
-	account string
-	price   decimal.Decimal
-	qty     int64
-	orderID int64
+	kind               twimeReqKind
+	securityID, linkID int32
+	symbol             string
+	side               types.Side
+	account            string
+	price              decimal.Decimal
+	qty                int64
+	orderID            int64
 }
 
 func (c *Client) connectTWIME(ctx context.Context) error {
@@ -399,7 +400,11 @@ func (l *twimeLeg) orderByRequest(orderID int64, origClOrdID string) (*types.Ord
 	if orderID == 0 {
 		return nil, 0, moex.NewError(moex.TransportTWIME, moex.ErrorKindInvalidRequest, "", "forts: request requires OrderID or OrigClientOrderID", nil)
 	}
-	return l.c.openOrders[orderID], orderID, nil
+	if o := l.c.openOrders[orderID]; o != nil {
+		snapshot := *o
+		return &snapshot, orderID, nil
+	}
+	return nil, orderID, nil
 }
 
 func (l *twimeLeg) cancelOrder(ctx context.Context, req types.CancelOrderRequest) (*types.OrderInfo, error) {
@@ -471,6 +476,10 @@ func (l *twimeLeg) modifyOrder(ctx context.Context, req types.ModifyOrderRequest
 	if account, err = l.account(account); err != nil {
 		return nil, err
 	}
+	if orderID <= 0 || req.NewQuantity < 0 || !decimalFromSIMBAMantissa(mantissaFromDecimal(req.NewPrice)).Equal(req.NewPrice) ||
+		(known != nil && (known.LeavesQty <= 0 || known.Symbol != symbol || (known.SecurityID != 0 && known.SecurityID != sid) || (req.Side != "" && known.Side != req.Side))) {
+		return nil, moex.NewError(moex.TransportTWIME, moex.ErrorKindInvalidRequest, "", "forts: invalid replacement terms or target", nil)
+	}
 	if req.NewPrice.IsZero() {
 		return nil, moex.NewError(moex.TransportTWIME, moex.ErrorKindInvalidRequest, "", "forts: ModifyOrderRequest.NewPrice is required", nil)
 	}
@@ -499,7 +508,7 @@ func (l *twimeLeg) modifyOrder(ctx context.Context, req types.ModifyOrderRequest
 		Account:      account,
 	}
 	key := clOrdKey(clOrdID)
-	l.setPending(clOrdID, twimePending{kind: twimeReqReplace, symbol: symbol, side: req.Side, account: account, price: req.NewPrice, qty: req.NewQuantity, orderID: orderID})
+	l.setPending(clOrdID, twimePending{kind: twimeReqReplace, securityID: sid, linkID: req.ClOrdLinkID, symbol: symbol, side: req.Side, account: account, price: req.NewPrice, qty: req.NewQuantity, orderID: orderID})
 	ch := l.orderCorrelator.Register(key)
 	if err := l.sess.Send(ctx, msg); err != nil {
 		l.orderCorrelator.Resolve(key, nil, nil)
@@ -666,7 +675,11 @@ func twimeMs(ts uint64) int64 {
 
 func (l *twimeLeg) onNewOrder(r twime.NewOrderSingleResponse) {
 	key := clOrdKey(r.ClOrdID)
-	p, _ := l.takePending(r.ClOrdID)
+	p, ok := l.takePending(r.ClOrdID)
+	if ok && p.kind != twimeReqNew {
+		l.correlationFailure(key)
+		return
+	}
 	symbol := l.c.symbolFor(r.SecurityID)
 	if symbol == "" {
 		symbol = p.symbol
@@ -819,7 +832,7 @@ func (l *twimeLeg) onFill(matchID int64, clOrdID uint64, orderID int64, security
 	l.c.openOrdersMu.Unlock()
 
 	l.c.positions.ApplyFill(snapshot.Symbol, snapshot.Side, qty, px, snapshot.TransactTimeMs)
-	if clOrdID != twime.NullUint64 {
+	if clOrdID != twime.NullUint64 && pending.kind == twimeReqNew {
 		// A fill can precede NewOrderSingleResponse; whichever comes first
 		// answers CreateOrder.
 		l.orderCorrelator.Resolve(clOrdKey(clOrdID), &snapshot, nil)
@@ -832,7 +845,12 @@ func (l *twimeLeg) onCancel(r twime.OrderCancelResponse) {
 	var p twimePending
 	if !r.Unsolicited() {
 		key = clOrdKey(r.ClOrdID)
-		p, _ = l.takePending(r.ClOrdID)
+		var ok bool
+		p, ok = l.takePending(r.ClOrdID)
+		if ok && (p.kind != twimeReqCancel || p.orderID != r.OrderID) {
+			l.correlationFailure(key)
+			return
+		}
 	}
 	l.c.openOrdersMu.Lock()
 	info, ok := l.c.openOrders[r.OrderID]
@@ -868,11 +886,43 @@ func (l *twimeLeg) onCancel(r twime.OrderCancelResponse) {
 	l.c.fanOutOrder(&snapshot)
 }
 
+type replacementAck = twime.OrderReplaceResponse
+
+// Некоррелированное сообщение требует сверки, исход запроса неизвестен.
+func (l *twimeLeg) correlationFailure(key string) {
+	l.c.fillConflict.Store(true)
+	err := moex.NewError(moex.TransportTWIME, moex.ErrorKindProtocol, "", "forts: TWIME response requires reconciliation", nil)
+	l.orderCorrelator.Resolve(key, nil, err)
+	l.cancelCorrelator.Resolve(key, nil, err)
+	l.massCancelCorrelator.Resolve(key, massCancelResult{}, err)
+}
+
 func (l *twimeLeg) onReplace(r twime.OrderReplaceResponse) {
 	key := clOrdKey(r.ClOrdID)
-	p, _ := l.takePending(r.ClOrdID)
+	p, ok := l.takePending(r.ClOrdID)
 	l.c.openOrdersMu.Lock()
+	if prev, seen := l.c.twimeReplacements[r.ClOrdID]; seen && prev == r && !ok {
+		l.c.openOrdersMu.Unlock()
+		return
+	}
 	old := l.c.openOrders[r.PrevOrderID]
+	// При режиме сохранения количества используем остаток на момент ответа.
+	qty := p.qty
+	if qty == 0 && old != nil {
+		qty = old.LeavesQty
+	}
+	if !ok || p.kind != twimeReqReplace || p.orderID != r.PrevOrderID || r.OrderID <= 0 ||
+		r.OrderID == r.PrevOrderID || l.c.openOrders[r.OrderID] != nil || l.c.clOrdToOrder[key] != 0 ||
+		r.Price != mantissaFromDecimal(p.price) || r.ClOrdLinkID != p.linkID || r.OrderQty == twime.NullUint32 ||
+		(qty > 0 && int64(r.OrderQty) > qty) || (old != nil && (old.LeavesQty <= 0 || old.TradingSessionID != r.TradingSessionID || l.c.twimeUnpriced[r.PrevOrderID] != 0)) {
+		l.c.openOrdersMu.Unlock()
+		l.correlationFailure(key)
+		return
+	}
+	if l.c.twimeReplacements == nil {
+		l.c.twimeReplacements = make(map[uint64]replacementAck)
+	}
+	l.c.twimeReplacements[r.ClOrdID] = r
 	var oldSnap *types.OrderInfo
 	newInfo := &types.OrderInfo{
 		OrderID:        r.OrderID,
@@ -885,6 +935,7 @@ func (l *twimeLeg) onReplace(r twime.OrderReplaceResponse) {
 		TransactTimeMs: twimeMs(r.Timestamp),
 		Status:         types.OrdStatusNew,
 	}
+	newInfo.SecurityID = p.securityID
 	newInfo.TradingSessionID = r.TradingSessionID
 	if r.ClOrdLinkID != twime.NullInt32 {
 		newInfo.ClOrdLinkID = r.ClOrdLinkID
@@ -906,6 +957,15 @@ func (l *twimeLeg) onReplace(r twime.OrderReplaceResponse) {
 		old.RejectReasonText = "replaced by " + strconv.FormatInt(r.OrderID, 10)
 		s := *old
 		oldSnap = &s
+	}
+	if qty > newInfo.LeavesQty {
+		gap := qty - newInfo.LeavesQty
+		if l.c.twimeUnpriced == nil {
+			l.c.twimeUnpriced = make(map[int64]int64)
+		}
+		l.c.twimeUnpriced[r.OrderID] = gap
+		newInfo.CumQty += gap
+		newInfo.Status = types.OrdStatusPartiallyFilled
 	}
 	newInfo.Quantity = newInfo.CumQty + newInfo.LeavesQty
 	if newInfo.LeavesQty == 0 {

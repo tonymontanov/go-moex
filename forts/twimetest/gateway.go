@@ -55,6 +55,7 @@ type Gateway struct {
 	tradingN   int
 	script     Script
 	observeNew func(AcceptedOrder) bool
+	remaining  map[int64]uint32
 
 	inbound     chan twime.Frame
 	established chan struct{}
@@ -442,6 +443,10 @@ func (g *Gateway) defaultResponse(f twime.Frame, clOrdID uint64) {
 			ComplianceID:     twime.ComplianceID(b[36]),
 		}
 		g.mu.Lock()
+		if g.remaining == nil {
+			g.remaining = make(map[int64]uint32)
+		}
+		g.remaining[ack.OrderID] = ack.OrderQty
 		observe := g.observeNew
 		g.mu.Unlock()
 		if observe != nil && !observe(AcceptedOrder{Account: string(b[40:47]), ClientID: ack.ClOrdID, OrderID: ack.OrderID, LinkID: ack.ClOrdLinkID, SecurityID: ack.SecurityID, Side: uint8(ack.Side), PriceMantissa: ack.Price, Quantity: ack.OrderQty}) {
@@ -456,9 +461,20 @@ func (g *Gateway) defaultResponse(f twime.Frame, clOrdID uint64) {
 	case twime.TemplateOrderReplaceRequest:
 		b := f.Body
 		prev := int64(binary.LittleEndian.Uint64(b[8:16]))
+		qty := binary.LittleEndian.Uint32(b[24:28])
+		g.mu.Lock()
+		if twime.ReplaceMode(b[37]) == twime.ReplaceModeDontChangeOrderQty {
+			qty = g.remaining[prev]
+		}
+		if g.remaining == nil {
+			g.remaining = make(map[int64]uint32)
+		}
+		delete(g.remaining, prev)
+		g.remaining[prev+1] = qty
+		g.mu.Unlock()
 		g.Push(twime.OrderReplaceResponse{ClOrdID: clOrdID, Timestamp: now, OrderID: prev + 1, PrevOrderID: prev,
 			Flags: twime.FlagReplace, Price: int64(binary.LittleEndian.Uint64(b[16:24])),
-			OrderQty: binary.LittleEndian.Uint32(b[24:28]), TradingSessionID: 6543,
+			OrderQty: qty, TradingSessionID: 6543,
 			ClOrdLinkID:  int32(binary.LittleEndian.Uint32(b[28:32])),
 			ComplianceID: twime.ComplianceID(b[36])})
 	case twime.TemplateOrderMassCancelRequest:
