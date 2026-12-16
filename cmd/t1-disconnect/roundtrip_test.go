@@ -3,6 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
+	"os"
+	"reflect"
 	"testing"
 	"time"
 
@@ -27,6 +30,8 @@ func TestEntryExitLostAcknowledgments(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
 	before := snapshot()
+	dir := t.TempDir()
+	var attempt exitAttempt
 	for i, side := range []twime.Side{twime.SideBuy, twime.SideSell} {
 		id := uint64(111 + i)
 		req := request{Client: id, Link: int32(id), Price: 142000, Session: twimetest.AccountSession}
@@ -41,8 +46,29 @@ func TestEntryExitLostAcknowledgments(t *testing.T) {
 		}
 		from := s.InitialNextSeqNo()
 		order := twime.NewOrderSingle{ClOrdID: id, ExpireDate: twime.NullTimestamp, Price: req.Price, SecurityID: security, ClOrdLinkID: req.Link, OrderQty: 1, TimeInForce: twime.TimeInForceDay, Side: side, ComplianceID: twime.ComplianceAlgorithm, Account: account}
-		if err := s.Send(ctx, order); err != nil {
-			t.Fatal(err)
+		if side == twime.SideBuy {
+			if err := s.Send(ctx, order); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			req.From, req.Expires = from, time.Now().Add(4*time.Second).UnixNano()
+			attempt.Exit = req
+			admit := func(a exitAttempt) error {
+				if !reflect.DeepEqual(snapshot(), a.Open) {
+					return errors.New("изменился счёт")
+				}
+				return nil
+			}
+			blocked := func(exitAttempt) error { return errors.New("нет бюджета") }
+			if closeOnce(ctx, s, dir, attempt, blocked) == nil {
+				t.Fatal("нет риска")
+			}
+			if err := closeOnce(ctx, s, dir, attempt, admit); err != nil {
+				t.Fatal(err)
+			}
+			if err := closeOnce(ctx, s, dir, attempt, func(exitAttempt) error { return nil }); err == nil {
+				t.Fatal("повтор продажи")
+			}
 		}
 		select {
 		case <-s.Done():
@@ -100,6 +126,22 @@ func TestEntryExitLostAcknowledgments(t *testing.T) {
 		bad.Deals[len(bad.Deals)-1].Deal++
 		if verify(bad, fill) == nil {
 			t.Fatal("чужая сделка")
+		}
+		if side == twime.SideBuy {
+			attempt = exitAttempt{Entry: req, Ack: ack, Fill: fill, Initial: before, Open: after}
+		} else {
+			if err := verifyClosed(dir, after, ack, []message{fill, fill}); err != nil {
+				t.Fatal(err)
+			}
+			if verifyClosed(dir, outstanding, ack, []message{fill}) == nil {
+				t.Fatal("активный остаток")
+			}
+			if err := os.WriteFile(dir+"/exit-attempt.json", []byte("{"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if verifyClosed(dir, after, ack, []message{fill}) == nil {
+				t.Fatal("повреждённое намерение")
+			}
 		}
 		before = after
 	}
