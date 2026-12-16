@@ -230,10 +230,20 @@ func (a *AccountGateway) fill(expected WorkingOrder, qty int64, repeatFirst, pub
 	if !ok || !active || qty <= 0 || qty > current.Remaining || current != expected || row.Remaining != current.Remaining || row.ExtID != current.Link || a.fillOne {
 		return false
 	}
-	// Вторая сделка допустима только по отдельной закрывающей продаже
-	// одного контракта, когда нет других активных заявок.
-	if len(a.deals) > 0 && (repeatFirst || len(a.deals) != 1 || len(a.active) != 1 || a.position.Quantity != 1 || a.deals[0].BuyOrder <= 0 || a.deals[0].BuyOrder == row.Order || a.deals[0].Quantity != 1 || current.Side != "sell" || current.Quantity != 1 || qty != 1) {
-		return false
+	// Потоковая модель повторяет циклы только отдельными парами по одному
+	// контракту. В автономном сценарии сохраняется ограничение одним циклом.
+	if n := len(a.deals); n > 0 {
+		last := a.deals[n-1]
+		if repeatFirst || !publish && n != 1 || len(a.active) != 1 || last.Quantity != 1 || current.Quantity != 1 || qty != 1 {
+			return false
+		}
+		if n%2 == 1 {
+			if a.position.Quantity != 1 || last.BuyOrder <= 0 || last.BuyOrder == row.Order || current.Side != "sell" {
+				return false
+			}
+		} else if a.position.Quantity != 0 || last.SellOrder <= 0 || last.SellOrder == row.Order || current.Side != "buy" {
+			return false
+		}
 	}
 	price, err := decimal.NewFromString(row.Price)
 	if err != nil {
