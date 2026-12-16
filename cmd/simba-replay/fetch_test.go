@@ -272,3 +272,38 @@ func TestRangeRejectsFutureBoundary(t *testing.T) {
 		t.Fatal("premature proof")
 	}
 }
+
+func TestAdjacentLossAcrossLines(t *testing.T) {
+	a, b, c, d := replayWire(20, 99, 7, 1), replayWire(21, 100, 7, 1), replayWire(22, 101, 7, 1), replayWire(23, 103, 7, 1)
+	all := replayArchive(a, d)
+	size := len(all) / 4
+	input := filepath.Join(t.TempDir(), "frames")
+	if err := os.WriteFile(input, append(bytes.Clone(all[:size]), all[3*size:]...), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, second := range [][]byte{c, replayWire(22, 102, 7, 1), replayWire(22, 99, 7, 1), replayWire(22, 101, 8, 1)} {
+		out := filepath.Join(t.TempDir(), "proofs")
+		x, dx := serveReplayRange(t, 20, 23, a, b, c, d)
+		y, dy := serveReplayRange(t, 20, 23, a, b, second, d)
+		err := fetch([]string{"-frames", input, "-seq", "21", "-end-seq", "22", "-verify-range", "-primary", x, "-secondary", y, "-out", out})
+		if ex, ey := <-dx, <-dy; ex != nil || ey != nil {
+			t.Fatal(ex, ey)
+		}
+		if !bytes.Equal(second, c) {
+			if _, stat := os.Stat(out); err == nil || !os.IsNotExist(stat) {
+				t.Fatal("опубликован противоречивый интервал")
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		for n, want := range map[string][]byte{"21": b, "22": c} {
+			for _, file := range []string{"primary.packet", "secondary.packet"} {
+				if got, e := os.ReadFile(filepath.Join(out, n, file)); e != nil || !bytes.Equal(got, want) {
+					t.Fatal(n, file, e)
+				}
+			}
+		}
+	}
+}
