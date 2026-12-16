@@ -25,6 +25,10 @@ func TestHistoryUnixIsolation(t *testing.T) {
 		t.Helper()
 		g := twimetest.New(t)
 		for i := 1; i <= 12; i++ {
+			if i == 3 || i == 4 {
+				g.Record(twime.ExecutionSingleReport{ClOrdID: 65537, Timestamp: twime.TimestampOf(time.Now()), OrderID: 13, TrdMatchID: 22, LastPx: 123000, LastQty: 1, TradingSessionID: 11706, ClOrdLinkID: 65537, SecurityID: 987734, Side: twime.SideBuy})
+				continue
+			}
 			g.Record(twime.SystemEvent{EventID: int64(i), TradingSessionID: 11706, TradSesEvent: twime.TradSesEventSessionDataReady})
 		}
 		sock := filepath.Join(base, port)
@@ -48,7 +52,7 @@ func TestHistoryUnixIsolation(t *testing.T) {
 			_, _ = io.Copy(conn, u)
 		}()
 		var buf bytes.Buffer
-		cfg := moex.TWIMEConfig{Addr: "spectra-t0.moex.com:" + port, UnixSocket: sock, Credentials: "FIXTURE", Journal: moex.NewTWIMEJournal(&buf)}
+		cfg := moex.TWIMEConfig{Addr: "spectra-t0.moex.com:" + port, UnixSocket: sock, Credentials: "FIXTURE", Account: "FZ0002X", Journal: moex.NewGuardedTWIMEJournal(&buf)}
 		result, e := ReadTWIMEHistory(t.Context(), cfg, expected)
 		for len(g.Inbound()) > 0 {
 			f := <-g.Inbound()
@@ -72,7 +76,58 @@ func TestHistoryUnixIsolation(t *testing.T) {
 		t.Fatal(tail, e)
 	}
 	full, e := read("59001", 13)
-	if e != nil || full.First != 1 || full.Next != 13 || full.SystemEvents != 12 || len(full.Hashes) != 12 || !slices.Equal(full.Hashes[7:], tail.Hashes) {
+	if e != nil || full.First != 1 || full.Next != 13 || full.SystemEvents != 10 || len(full.Hashes) != 12 || !slices.Equal(full.Hashes[7:], tail.Hashes) {
 		t.Fatal(full, e)
+	}
+
+	cfg := moex.DefaultConfig()
+	var log bytes.Buffer
+	cfg.TWIME = moex.TWIMEConfig{Addr: "spectra-t0.moex.com:59000", UnixSocket: filepath.Join(base, "59000"), Credentials: "FIXTURE", Account: "FZ0002X", Journal: moex.NewGuardedTWIMEJournal(&log)}
+	client := func(cfg moex.Config) *Client {
+		root, e := moex.NewClient(cfg)
+		if e != nil {
+			t.Fatal(e)
+		}
+		t.Cleanup(func() { root.Close() })
+		c := root.Forts().(*Client)
+		c.SetSecurityID("CNYRUBF", 987734)
+		return c
+	}
+	c := client(cfg)
+	restore := func(c *Client, h TWIMEHistory) error { return c.RestoreTWIMEExecutions(h, "CNYRUBF", 11706) }
+	bad := full
+	bad.Hashes = slices.Clone(full.Hashes)
+	bad.Hashes[0][0] ^= 1
+	if restore(c, tail) == nil || restore(c, bad) == nil {
+		t.Fatal("неполная история")
+	}
+	other := cfg
+	other.TWIME.Account = "FZ0002Y"
+	if restore(client(other), full) == nil {
+		t.Fatal("чужой раздел")
+	}
+	other = cfg
+	other.TWIME.Credentials = "other"
+	if restore(client(other), full) == nil {
+		t.Fatal("чужой логин")
+	}
+	if e = restore(c, full); e != nil {
+		t.Fatal(e)
+	}
+	if restore(c, full) == nil {
+		t.Fatal("двойное восстановление")
+	}
+	v, ok := c.TWIMEExecution(11706, 987734, 13, 22)
+	if !ok || v.ClientID != 65537 || v.Quantity != 1 || c.Account().GetSymbolPosition("CNYRUBF").Quantity != 1 || len(c.Trading().GetOpenOrders("")) != 0 {
+		t.Fatal(v, ok)
+	}
+	leg := twimeLeg{c: c}
+	leg.onFill(22, 65537, 13, 987734, twime.SideBuy, 123000, 1, 0, 0, 65537, 11706)
+	if c.TWIMEFillConflict() || c.Account().GetSymbolPosition("CNYRUBF").Quantity != 1 {
+		t.Fatal("повтор живого исполнения")
+	}
+	leg.onFill(22, 65537, 13, 987734, twime.SideBuy, 124000, 1, 0, 0, 65537, 11706)
+	if !c.TWIMEFillConflict() {
+		t.Fatal("изменённый повтор")
 	}
 }

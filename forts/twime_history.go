@@ -2,15 +2,28 @@ package forts
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"net"
 	"path/filepath"
+	"slices"
 
 	moex "github.com/tonymontanov/go-moex"
 	"github.com/tonymontanov/go-moex/internal/twime"
 )
 
-type TWIMEHistory = twime.History
+type TWIMEHistory struct {
+	First, Next  uint64
+	SystemEvents int
+	Hashes       [][sha256.Size]byte
+	proof        *historyProof
+}
+type historyProof struct {
+	raw     twime.History
+	addr    string
+	login   [sha256.Size]byte
+	account string
+}
 
 // ReadTWIMEHistory читает историю тестовой сессии по назначенному Unix-туннелю.
 // На транзакционном порту запрашивает последние пять ответов, на Recovery
@@ -29,9 +42,72 @@ func ReadTWIMEHistory(ctx context.Context, cfg moex.TWIMEConfig, expected uint64
 	if expected <= 1 || expected == twime.NullUint64 || !filepath.IsAbs(cfg.UnixSocket) || filepath.Base(cfg.UnixSocket) != port {
 		return TWIMEHistory{}, errors.New("missing TWIME cursor or tunnel")
 	}
-	return twime.ReadHistory(ctx, twime.Config{Addr: cfg.Addr, Credentials: cfg.Credentials, Journal: cfg.Journal, KeepaliveInterval: cfg.KeepaliveInterval, DialTimeout: cfg.DialTimeout, EstablishTimeout: cfg.EstablishTimeout,
+	raw, err := twime.ReadHistory(ctx, twime.Config{Addr: cfg.Addr, Credentials: cfg.Credentials, Journal: cfg.Journal, KeepaliveInterval: cfg.KeepaliveInterval, DialTimeout: cfg.DialTimeout, EstablishTimeout: cfg.EstablishTimeout,
 		Dialer: func(ctx context.Context, _ string) (net.Conn, error) {
 			d := net.Dialer{Timeout: cfg.DialTimeout}
 			return d.DialContext(ctx, "unix", cfg.UnixSocket)
 		}}, expected, tail)
+	if err != nil {
+		return TWIMEHistory{}, err
+	}
+	result := TWIMEHistory{First: raw.First, Next: raw.Next, SystemEvents: raw.SystemEvents, Hashes: slices.Clone(raw.Hashes)}
+	if cfg.Journal.Guarded() && cfg.Account != "" {
+		result.proof = &historyProof{raw, cfg.Addr, sha256.Sum256([]byte(cfg.Credentials)), cfg.Account}
+	}
+	return result, nil
+}
+
+// RestoreTWIMEExecutions восстанавливает только отчёты и изменение позиции
+// от нулевого начального остатка. Вызывается до первого Connect. Начальный
+// остаток, принадлежность сделок и итог проверяются независимо по Plaza.
+// История не создаёт активных заявок и не уведомляет подписчиков.
+func (c *Client) RestoreTWIMEExecutions(h TWIMEHistory, symbol string, session int32) error {
+	invalid := errors.New("inconsistent TWIME execution history")
+	cfg := c.cfg.TWIME
+	p := h.proof
+	recovery := map[string]string{"spectra-t0.moex.com:59000": "spectra-t0.moex.com:59001", "spectra-t1.moex.com:9000": "spectra-t1.moex.com:9001"}
+	if p == nil || p.addr == "" || recovery[cfg.Addr] != p.addr || cfg.Account != p.account || !cfg.Journal.Guarded() || sha256.Sum256([]byte(cfg.Credentials)) != p.login || session <= 0 || symbol == "" || h.First != 1 || p.raw.First != 1 || h.Next != p.raw.Next || h.Next < 2 || !slices.Equal(h.Hashes, p.raw.Hashes) {
+		return invalid
+	}
+	security, ok := c.SecurityIDFor(symbol)
+	if !ok || security <= 0 {
+		return invalid
+	}
+	rows, ok := p.raw.SingleExecutions()
+	if !ok {
+		return invalid
+	}
+	fills := make(map[twimeFillKey]twimeFillValue)
+	positions := newPositionTracker()
+	for _, r := range rows {
+		if r.TradingSessionID != session || r.SecurityID != security {
+			continue
+		}
+		if r.OrderID <= 0 || r.TrdMatchID <= 0 || r.LastPx <= 0 || r.LastQty == 0 || r.LastQty == twime.NullUint32 || r.OrderQty == twime.NullUint32 || r.Side != twime.SideBuy && r.Side != twime.SideSell {
+			return invalid
+		}
+		k := twimeFillKey{r.OrderID, r.TrdMatchID, session, security}
+		v := twimeFillValue{r.ClOrdID, r.ClOrdLinkID, r.LastPx, r.LastQty, r.OrderQty, r.Side}
+		if prev, seen := fills[k]; seen {
+			if prev != v {
+				return invalid
+			}
+			continue
+		}
+		fills[k] = v
+		positions.ApplyFill(symbol, sideFromTWIME(r.Side), int64(r.LastQty), decimalFromSIMBAMantissa(r.LastPx), twimeMs(r.Timestamp))
+	}
+	c.twimeMu.Lock()
+	defer c.twimeMu.Unlock()
+	c.openOrdersMu.Lock()
+	defer c.openOrdersMu.Unlock()
+	c.positions.mu.Lock()
+	defer c.positions.mu.Unlock()
+	if c.twimeLeg != nil || c.twimeNextSeq != 0 || c.twimeRestored || len(c.twimeFills) != 0 || len(c.openOrders) != 0 || len(c.positions.positions) != 0 || c.fillConflict.Load() {
+		return invalid
+	}
+	c.twimeFills = fills
+	c.positions.positions = positions.positions
+	c.twimeRestored = true
+	return nil
 }

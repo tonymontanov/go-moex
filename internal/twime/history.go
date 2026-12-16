@@ -12,6 +12,8 @@ import (
 // History содержит отпечатки исходных SBE-сообщений в порядке выдачи.
 // Потребитель сравнивает пересечение каналов, не применяя повторы к заявкам.
 type History struct {
+	singles      []ExecutionSingleReport
+	unsupported  bool
 	First, Next  uint64
 	SystemEvents int
 	Hashes       [][sha256.Size]byte
@@ -40,7 +42,17 @@ func ReadHistory(ctx context.Context, cfg Config, expected uint64, tail bool) (H
 		}
 		raw := sbe.AppendHeader(nil, f.Header)
 		out.Hashes = append(out.Hashes, sha256.Sum256(append(raw, f.Body...)))
-		if f.Template() == TemplateSystemEvent {
+		switch f.Template() {
+		case TemplateExecutionSingleReport:
+			r, e := f.ExecutionSingleReport()
+			if e != nil {
+				bad = true
+				return
+			}
+			out.singles = append(out.singles, r)
+		case TemplateExecutionMultilegReport:
+			out.unsupported = true
+		case TemplateSystemEvent:
 			out.SystemEvents++
 		}
 	}
@@ -92,4 +104,9 @@ func ReadHistory(ctx context.Context, cfg Config, expected uint64, tail bool) (H
 		return empty, ErrRecovery
 	}
 	return out, nil
+}
+
+// SingleExecutions не предоставляет изменяемую ссылку на историю.
+func (h History) SingleExecutions() ([]ExecutionSingleReport, bool) {
+	return append([]ExecutionSingleReport(nil), h.singles...), !h.unsupported
 }
