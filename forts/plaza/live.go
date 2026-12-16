@@ -153,7 +153,20 @@ func openNativeEnv(ini string) (func(), error) {
 	return func() { C.cg_env_close(); release() }, nil
 }
 
-func readStreams(ctx context.Context, account, dir, ini string, port int, emit func(Event) error, subscriptions []Stream, login string, withFunds bool) error {
+// AccountCheck запрашивает независимые снимки на том же соединении.
+// Confirm выполняется синхронно между циклами cg_conn_process.
+// Done должен быть буферизованным и принадлежать одному запросу.
+type AccountCheck struct {
+	Context context.Context
+	Confirm func(Snapshot, string, FundsSnapshot, time.Time) error
+	Done    chan error
+}
+
+func ReadAccountWithChecks(ctx context.Context, account, dir, ini string, port int, emit func(Event) error, checks <-chan AccountCheck) error {
+	return readStreams(ctx, account, dir, ini, port, emit, []Stream{Book, Trades, Positions, Participant}, "", true, checks)
+}
+
+func readStreams(ctx context.Context, account, dir, ini string, port int, emit func(Event) error, subscriptions []Stream, login string, withFunds bool, requests ...<-chan AccountCheck) error {
 	publicFees := len(subscriptions) == 1 && subscriptions[0] == FeeRate
 	if (!publicFees && len(account) != 7) || (publicFees && account != "") || emit == nil || port < 1 || port > 65535 || dir == "" || ini == "" || strings.ContainsAny(dir+ini, ";|\x00") {
 		return fmt.Errorf("invalid CGate reader configuration")
@@ -193,6 +206,16 @@ func readStreams(ctx context.Context, account, dir, ini string, port int, emit f
 		defer C.cg_lsn_destroy(l.native)
 		listeners = append(listeners, l)
 	}
+	var checks <-chan AccountCheck
+	if len(requests) > 0 {
+		checks = requests[0]
+	}
+	var secondary *accountCheckReader
+	defer func() {
+		if secondary != nil {
+			secondary.close()
+		}
+	}()
 	var opened bool
 	for ctx.Err() == nil {
 		var state C.uint32_t
@@ -219,6 +242,29 @@ func readStreams(ctx context.Context, account, dir, ini string, port int, emit f
 			}
 			opened = true
 		}
+		if secondary == nil && checks != nil {
+			select {
+			case request, ok := <-checks:
+				if !ok {
+					checks = nil
+					break
+				}
+				if request.Context == nil || request.Confirm == nil || cap(request.Done) != 1 || len(request.Done) != 0 {
+					return fmt.Errorf("invalid account check")
+				}
+				if request.Context.Err() != nil {
+					request.Done <- request.Context.Err()
+					break
+				}
+				secondary = &accountCheckReader{request: request, start: time.Now().UTC(), replica: NewParticipantReplica(account)}
+				if err := secondary.open(conn, account, dir); err != nil {
+					secondary.close()
+					secondary = nil
+					request.Done <- err
+				}
+			default:
+			}
+		}
 		rc := C.process_events(conn)
 		for _, l := range listeners {
 			if l.err != nil {
@@ -236,6 +282,15 @@ func readStreams(ctx context.Context, account, dir, ini string, port int, emit f
 				return err
 			}
 		}
+		if secondary != nil {
+			if done, err := secondary.poll(); done {
+				request := secondary.request
+				secondary.close()
+				secondary = nil
+				request.Done <- err
+			}
+		}
+
 	}
 	return ctx.Err()
 }
@@ -547,4 +602,66 @@ func ReadFuturesRate(ctx context.Context, dir, ini string, port int, session, in
 	return futuresRateSnapshot(ctx, session, instrument, func(emit func(Event) error) error {
 		return readStreams(ctx, "", dir, ini, port, emit, []Stream{FeeRate}, "", false)
 	})
+}
+
+// Дополнительные слушатели получают свой начальный снимок и переходят
+// ONLINE. Первичные подписки обрабатываются всё это время и не закрываются.
+type accountCheckReader struct {
+	request   AccountCheck
+	replica   *Replica
+	start     time.Time
+	listeners []*listener
+	handles   []cgo.Handle
+}
+
+func (a *accountCheckReader) open(conn *C.cg_conn_t, account, dir string) error {
+	for _, name := range []Stream{Book, Trades, Positions, Participant} {
+		l := &listener{name: name, account: account, withFunds: name == Participant, emit: a.replica.Apply}
+		h := cgo.NewHandle(l)
+		a.handles = append(a.handles, h)
+		url := "p2repl://" + string(name) + ";scheme=|FILE|" + filepath.Join(dir, schemas[name]) + "|CustReplScheme"
+		if err := checked("check_new "+string(name), cstring(url, func(p *C.char) C.CG_RESULT { return C.listen_stream(conn, p, C.uintptr_t(h), &l.native) })); err != nil {
+			return err
+		}
+		a.listeners = append(a.listeners, l)
+		if err := checked("check_open "+string(name), cstring("mode=snapshot+online", func(p *C.char) C.CG_RESULT { return C.cg_lsn_open(l.native, p) })); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+func (a *accountCheckReader) close() {
+	for _, l := range a.listeners {
+		C.cg_lsn_close(l.native)
+		C.cg_lsn_destroy(l.native)
+	}
+	for _, h := range a.handles {
+		h.Delete()
+	}
+}
+func (a *accountCheckReader) poll() (bool, error) {
+	if e := a.request.Context.Err(); e != nil {
+		return true, e
+	}
+	for _, l := range a.listeners {
+		if l.err != nil {
+			return true, l.err
+		}
+		var state C.uint32_t
+		if err := checked("check_state", C.cg_lsn_getstate(l.native, &state)); err != nil {
+			return true, err
+		}
+		if state == C.CG_STATE_ERROR || state == C.CG_STATE_CLOSED {
+			return true, fmt.Errorf("check listener lost %s", l.name)
+		}
+	}
+	funds, ok := a.replica.ParticipantFunds()
+	if !ok {
+		return false, nil
+	}
+	s, why := a.replica.Snapshot()
+	if why != "" && why != EmptyVisibility {
+		return false, nil
+	}
+	return true, a.request.Confirm(s, why, funds, a.start)
 }
