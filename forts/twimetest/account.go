@@ -107,6 +107,7 @@ func listenAccount(t testing.TB, account string, instrument int32, life int64, f
 	a := &AccountGateway{Gateway: g, account: account, instrument: instrument, life: life, active: make(map[int64]plaza.Row), used: make(map[uint64]bool), permits: make(map[uint64]orderPermit)}
 	a.fillOne = fillOne
 	a.position = plaza.Row{ID: 1, Rev: 1, Instrument: instrument}
+	g.periodic = true
 	a.SetScript(a.handle)
 	go g.acceptLoop()
 	return a, nil

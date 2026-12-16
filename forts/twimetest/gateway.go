@@ -42,6 +42,8 @@ type Gateway struct {
 	stopping bool
 	done     chan struct{}
 
+	wire       sync.Mutex
+	periodic   bool
 	mu         sync.Mutex
 	conn       net.Conn
 	nextSeq    uint64
@@ -194,6 +196,8 @@ func (g *Gateway) Push(m twime.Marshaler) uint64 {
 		g.Write(frame)
 		return 0
 	}
+	g.wire.Lock()
+	defer g.wire.Unlock()
 	g.mu.Lock()
 	seq := g.nextSeq
 	g.log[seq] = frame
@@ -213,6 +217,8 @@ func (g *Gateway) Record(m twime.Marshaler) uint64 {
 		return 0
 	}
 	frame := m.Append(nil)
+	g.wire.Lock()
+	defer g.wire.Unlock()
 	g.mu.Lock()
 	seq := g.nextSeq
 	g.log[seq] = frame
@@ -276,7 +282,31 @@ func (g *Gateway) retransmit(request twime.RetransmitRequest) []byte {
 	return out
 }
 
+// Курсор и запись Sequence образуют одну операцию относительно Push.
+// Сокет относится к конкретному входу, поздний тик не попадёт в новый сеанс.
+func (g *Gateway) sequence(c net.Conn, stop <-chan struct{}) {
+	g.wire.Lock()
+	defer g.wire.Unlock()
+	select {
+	case <-stop:
+		return
+	default:
+	}
+	g.mu.Lock()
+	silent, next := g.silent, g.nextSeq
+	g.mu.Unlock()
+	if !silent {
+		_, _ = c.Write(twime.Sequence{NextSeqNo: next}.Append(nil))
+	}
+}
+
 func (g *Gateway) serve(c net.Conn) {
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	stop := make(chan struct{})
+	end := sync.OnceFunc(func() { close(stop) })
+	defer end()
+	started := false
 	defer c.Close()
 	rd := twime.NewReader(c)
 	for {
@@ -335,19 +365,29 @@ func (g *Gateway) serve(c net.Conn) {
 				return
 			}
 			g.Write(twime.EstablishmentAck{RequestTimestamp: ts, KeepaliveInterval: ka, NextSeqNo: next}.Append(nil))
+			if g.periodic && !started && ka > 0 {
+				started = true
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					tick := time.NewTicker(time.Duration(ka) * time.Millisecond / 2)
+					defer tick.Stop()
+					for {
+						select {
+						case <-stop:
+							return
+						case <-tick.C:
+							g.sequence(c, stop)
+						}
+					}
+				}()
+			}
 			select {
 			case g.established <- struct{}{}:
 			default:
 			}
 		case twime.TemplateSequence:
-			g.mu.Lock()
-			silent := g.silent
-			next := g.nextSeq
-			g.mu.Unlock()
-			if silent {
-				continue
-			}
-			g.Write(twime.Sequence{NextSeqNo: next}.Append(nil))
+			g.sequence(c, stop)
 		case twime.TemplateRetransmitRequest:
 			out := g.retransmit(twime.RetransmitRequest{
 				Timestamp: binary.LittleEndian.Uint64(f.Body),
@@ -360,6 +400,8 @@ func (g *Gateway) serve(c net.Conn) {
 			}
 			g.Write(out)
 		case twime.TemplateTerminate:
+			end()
+			wg.Wait()
 			g.Write(twime.Terminate{Code: twime.TerminationFinished}.Append(nil))
 			return
 		default:
