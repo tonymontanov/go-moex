@@ -107,13 +107,23 @@ func run() error {
 		if *profile {
 			reader = readProfile
 		}
-		matched := false
+		matched, online := false, false
+		rows := 0
 		err := reader(c, *account, *scheme, *ini, *port, func(e plaza.Event) error {
 			if c.Err() != nil {
 				return nil
 			}
 			if err := replica.Apply(e); err != nil {
 				return err
+			}
+			switch e.Kind {
+			case "life", "close":
+				online = false
+				rows = 0
+			case "online":
+				online = true
+			case "row":
+				rows++
 			}
 			if replica.ParticipantVisible() {
 				matched = true
@@ -122,7 +132,8 @@ func run() error {
 			return nil
 		})
 		if !matched || !errors.Is(err, context.Canceled) {
-			return errors.New("current account visibility not corroborated by selected source")
+			failure := plaza.DescribeFailure(err)
+			return fmt.Errorf("current account visibility not corroborated by selected source: profile=%t stage=%s code=%d online=%t rows=%d", *profile, failure.Stage, failure.Code, online, rows)
 		}
 		return json.NewEncoder(os.Stdout).Encode(map[string]any{"account": *account, "visible": true})
 	}

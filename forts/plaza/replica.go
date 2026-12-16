@@ -32,6 +32,7 @@ var streams = []Stream{Book, Trades, Positions}
 // Row содержит выбранные поля таблиц, без логинов, комментариев и чужих клиентских кодов.
 // Price — точное десятичное значение. В user_deal сохраняются только стороны своего раздела.
 type Row struct {
+	directory *directoryRow
 	// Только для наблюдателя клиринга. Не входят в обычный JSON-журнал.
 	seq            uint64
 	exchangeMoment string
@@ -147,6 +148,8 @@ func observedTable(s Stream, name string, clearing bool) bool {
 
 func validTable(s Stream, name string) bool {
 	switch s {
+	case directory:
+		return name == "fut_sess_contents" || name == "fut_vcb"
 	case FeeRate:
 		return name == "futures_rate"
 	case Profile:
@@ -223,6 +226,10 @@ func (r *Replica) Apply(e Event) error {
 				return fmt.Errorf("%s: invalid data or transaction", e.Table)
 			}
 			row := *e.Row
+			if row.directory != nil {
+				copy := *row.directory
+				row.directory = &copy
+			}
 			if row.funds != nil {
 				funds := *row.funds
 				row.funds = &funds

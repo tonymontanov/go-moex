@@ -71,17 +71,19 @@ type listener struct {
 var nativeEnv sync.Mutex
 var schemas = map[Stream]string{FeeRate: "feerate.ini", Book: "userorderbook.ini", Trades: "trades.ini", Positions: "pos.ini", Participant: "part.ini", Profile: "refdata.ini", Clearing: "clr.ini"}
 var fields = map[string]string{
-	"futures_rate":   "isin_id:i4 sess_id:i4 exchange_fee:d26.2 clearing_fee:d26.2",
-	"fut_pos":        "client_code:c7 account_type:i1 isin_id:i4 sess_id:i4 xpos_beg:i8 xpos_end:i8 date_money_clearing:t",
-	"money_clearing": "client_code:c7 date_money_clearing:t go:d16.2 amount_end:d21.2 free:d22.2",
-	"user":           "client_code:c7 login:c20",
-	"part":           "client_code:c7",
-	"sys_events":     "sess_id:i4",
-	"orders":         "client_code:c7 sess_id:i4 isin_id:i4 private_order_id:i8 private_amount_rest:i8 private_action:i1 ext_id:i4 dir:i1 price:d16.5",
-	"orders_log":     "xstatus:i8 client_code:c7 sess_id:i4 isin_id:i4 private_order_id:i8 private_amount_rest:i8 private_action:i1 ext_id:i4 dir:i1 price:d16.5",
-	"user_deal":      "code_buy:c7 code_sell:c7 sess_id:i4 isin_id:i4 id_deal:i8 private_order_id_buy:i8 private_order_id_sell:i8 xamount:i8 price:d16.5",
-	"position":       "client_code:c7 isin_id:i4 xpos:i8",
-	"info":           "publication_state:i1 trades_rev:i8 trades_lifenum:i8",
+	"fut_sess_contents": "sess_id:i4 isin_id:i4 short_isin:c25 isin:c25 base_contract_code:c25 min_step:d16.5 step_price:d16.5 step_price_clr:d16.5 step_price_curr:d16.5 xlot_volume:d16.8 last_trade_date:t trade_mode_id:i4 state:i4",
+	"fut_vcb":           "base_contract_code:c25 curr:c3 rate_id:i4",
+	"futures_rate":      "isin_id:i4 sess_id:i4 exchange_fee:d26.2 clearing_fee:d26.2",
+	"fut_pos":           "client_code:c7 account_type:i1 isin_id:i4 sess_id:i4 xpos_beg:i8 xpos_end:i8 date_money_clearing:t",
+	"money_clearing":    "client_code:c7 date_money_clearing:t go:d16.2 amount_end:d21.2 free:d22.2",
+	"user":              "client_code:c7 login:c20",
+	"part":              "client_code:c7",
+	"sys_events":        "sess_id:i4",
+	"orders":            "client_code:c7 sess_id:i4 isin_id:i4 private_order_id:i8 private_amount_rest:i8 private_action:i1 ext_id:i4 dir:i1 price:d16.5",
+	"orders_log":        "xstatus:i8 client_code:c7 sess_id:i4 isin_id:i4 private_order_id:i8 private_amount_rest:i8 private_action:i1 ext_id:i4 dir:i1 price:d16.5",
+	"user_deal":         "code_buy:c7 code_sell:c7 sess_id:i4 isin_id:i4 id_deal:i8 private_order_id_buy:i8 private_order_id_sell:i8 xamount:i8 price:d16.5",
+	"position":          "client_code:c7 isin_id:i4 xpos:i8",
+	"info":              "publication_state:i1 trades_rev:i8 trades_lifenum:i8",
 }
 
 func checked(op string, rc C.CG_RESULT) error {
@@ -167,8 +169,8 @@ func ReadAccountWithChecks(ctx context.Context, account, dir, ini string, port i
 }
 
 func readStreams(ctx context.Context, account, dir, ini string, port int, emit func(Event) error, subscriptions []Stream, login string, withFunds bool, requests ...<-chan AccountCheck) error {
-	publicFees := len(subscriptions) == 1 && subscriptions[0] == FeeRate
-	if (!publicFees && len(account) != 7) || (publicFees && account != "") || emit == nil || port < 1 || port > 65535 || dir == "" || ini == "" || strings.ContainsAny(dir+ini, ";|\x00") {
+	public := len(subscriptions) == 1 && (subscriptions[0] == FeeRate || subscriptions[0] == directory)
+	if (!public && len(account) != 7) || (public && account != "") || emit == nil || port < 1 || port > 65535 || dir == "" || ini == "" || strings.ContainsAny(dir+ini, ";|\x00") {
 		return fmt.Errorf("invalid CGate reader configuration")
 	}
 	closeEnv, err := openNativeEnv(ini)
@@ -178,7 +180,9 @@ func readStreams(ctx context.Context, account, dir, ini string, port int, emit f
 	defer closeEnv()
 	var conn *C.cg_conn_t
 	app := "private_snapshot"
-	if publicFees {
+	if public && subscriptions[0] == directory {
+		app = "futures_directory"
+	} else if public {
 		app = "futures_rate_snapshot"
 	} else if len(subscriptions) == 1 {
 		app = "participant_visibility"
@@ -197,7 +201,11 @@ func readStreams(ctx context.Context, account, dir, ini string, port int, emit f
 		l := &listener{withClearing: slices.Contains(subscriptions, Clearing), withFunds: withFunds && name == Participant, name: name, account: account, login: login, emit: emit}
 		h := cgo.NewHandle(l)
 		defer h.Delete()
-		url := "p2repl://" + string(name) + ";scheme=|FILE|" + filepath.Join(dir, schemas[name]) + "|CustReplScheme"
+		stream := name
+		if name == directory {
+			stream = Profile
+		}
+		url := "p2repl://" + string(stream) + ";scheme=|FILE|" + filepath.Join(dir, schemas[stream]) + "|CustReplScheme"
 		rc := cstring(url, func(p *C.char) C.CG_RESULT { return C.listen_stream(conn, p, C.uintptr_t(h), &l.native) })
 		if err := checked("lsn_new "+string(name), rc); err != nil {
 			return err
@@ -430,16 +438,28 @@ func exchangeTime(tm []byte) (string, error) {
 }
 
 func readMoney(kind string, data []byte) (string, error) {
+	return readDecimal(kind, data, 2)
+}
+func readDecimal(kind string, data []byte, scale int32) (string, error) {
 	var text [64]C.char
 	rc := cstring(kind, func(p *C.char) C.CG_RESULT { return C.read_decimal(p, unsafe.Pointer(&data[0]), &text[0]) })
 	if err := checked("CGate decimal", rc); err != nil {
 		return "", err
 	}
 	num, err := decimal.NewFromString(strings.TrimSpace(C.GoString(&text[0])))
-	if err != nil || num.Exponent() < -2 {
+	if err != nil || num.Exponent() < -scale {
 		return "", fmt.Errorf("invalid CGate money decimal")
 	}
-	return num.StringFixed(2), nil
+	return num.StringFixed(scale), nil
+}
+
+// Поле cN завершается первым нулём. CGate может использовать буфер
+// повторно без обнуления остатка после терминатора.
+func fieldText(data []byte) string {
+	if i := bytes.IndexByte(data, 0); i >= 0 {
+		data = data[:i]
+	}
+	return string(bytes.TrimRight(data, " "))
 }
 
 func (l *listener) decode(name string, data []byte) (Row, error) {
@@ -456,9 +476,42 @@ func (l *listener) decode(name string, data []byte) (Row, error) {
 	value := func(k string) []byte { f := layout[k]; return data[f.offset : f.offset+f.size] }
 	i64 := func(k string) int64 { return int64(binary.LittleEndian.Uint64(value(k))) }
 	i32 := func(k string) int32 { return int32(binary.LittleEndian.Uint32(value(k))) }
-	match := func(k string) bool { return string(bytes.TrimRight(value(k), "\x00 ")) == l.account }
+	match := func(k string) bool { return fieldText(value(k)) == l.account }
 	r := Row{ID: i64("replID"), Rev: i64("replRev"), Removed: i64("replAct") != 0}
 	if r.Removed {
+		return r, nil
+	}
+	if name == "fut_vcb" || name == "fut_sess_contents" {
+		text := func(k string) string { return fieldText(value(k)) }
+		r.directory = &directoryRow{}
+		if name == "fut_vcb" {
+			r.directory.base = FuturesBase{Code: text("base_contract_code"), Currency: text("curr"), Rate: i32("rate_id")}
+			return r, nil
+		}
+		v := &r.directory.terms
+		v.Session, v.Instrument, v.Mode, v.State = i32("sess_id"), i32("isin_id"), i32("trade_mode_id"), i32("state")
+		v.Short, v.Symbol, v.Base = text("short_isin"), text("isin"), text("base_contract_code")
+		for _, f := range []struct {
+			name  string
+			scale int32
+			dest  *string
+		}{
+			{"min_step", 5, &v.Tick}, {"step_price", 5, &v.TickValue}, {"step_price_clr", 5, &v.TickClearing}, {"step_price_curr", 5, &v.TickCurrent}, {"xlot_volume", 8, &v.Size},
+		} {
+			var err error
+			*f.dest, err = readDecimal(layout[f.name].kind, value(f.name), f.scale)
+			if err != nil {
+				return Row{}, fmt.Errorf("directory %s: %w", f.name, err)
+			}
+		}
+		stamp := value("last_trade_date")
+		if len(bytes.Trim(stamp, "\x00")) != 0 {
+			var err error
+			v.LastTrade, err = exchangeTime(stamp)
+			if err != nil {
+				return Row{}, err
+			}
+		}
 		return r, nil
 	}
 	if name == "futures_rate" {
@@ -476,7 +529,7 @@ func (l *listener) decode(name string, data []byte) (Row, error) {
 		return r, nil
 	}
 	if name == "user" {
-		r.Removed = !match("client_code") || string(bytes.TrimRight(value("login"), "\x00 ")) != l.login
+		r.Removed = !match("client_code") || fieldText(value("login")) != l.login
 		return r, nil
 	}
 	if name == "fut_pos" {
@@ -538,7 +591,7 @@ func (l *listener) decode(name string, data []byte) (Row, error) {
 		if l.withClearing {
 			r.eventType = i32("event_type")
 			r.eventID = i64("event_id")
-			r.eventName = string(bytes.TrimRight(value("message"), "\x00 "))
+			r.eventName = fieldText(value("message"))
 			var err error
 			r.exchangeMoment, err = exchangeTime(value("server_time"))
 			if err != nil {
@@ -687,4 +740,12 @@ func (a *accountCheckReader) confirm(s Snapshot, why string, funds FundsSnapshot
 		return false, nil
 	}
 	return true, err
+}
+
+// ReadFuturesDirectory читает до первой границы ONLINE только таблицы
+// фьючерсов. Профиль входа и данные участников в результат не включаются.
+func ReadFuturesDirectory(ctx context.Context, dir, ini string, port int) (FuturesDirectory, error) {
+	return directorySnapshot(ctx, func(emit func(Event) error) error {
+		return readStreams(ctx, "", dir, ini, port, emit, []Stream{directory}, "", false)
+	})
 }

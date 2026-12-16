@@ -207,3 +207,37 @@ func TestCheckProgress(t *testing.T) {
 		t.Fatal(done, e, p.Code())
 	}
 }
+
+func TestDirectoryCString(t *testing.T) {
+	l := listener{layout: map[string]map[string]field{"fut_vcb": {
+		"replID": {0, 8, "i8"}, "replRev": {8, 8, "i8"}, "replAct": {16, 8, "i8"},
+		"base_contract_code": {24, 26, "c25"}, "curr": {50, 4, "c3"}, "rate_id": {54, 4, "i4"},
+	}}}
+	data := make([]byte, 58)
+	copy(data[24:], "BR\x00D")
+	copy(data[50:], "USR")
+	row, e := l.decode("fut_vcb", data)
+	if e != nil || row.directory.base.Code != "BR" || row.directory.base.Currency != "USR" {
+		t.Fatal("остаток буфера после нулевого терминатора", e)
+	}
+}
+
+func TestProfileCString(t *testing.T) {
+	l := listener{account: "FZ0001v", login: "sample", layout: map[string]map[string]field{"user": {
+		"replID": {0, 8, "i8"}, "replRev": {8, 8, "i8"}, "replAct": {16, 8, "i8"},
+		"client_code": {24, 8, "c7"}, "login": {32, 21, "c20"},
+	}}}
+	data := make([]byte, 53)
+	copy(data[24:], l.account)
+	for _, sample := range []struct {
+		text  string
+		other bool
+	}{{"sample\x00tail", false}, {"sample2", true}, {"sam\x00ple", true}} {
+		clear(data[32:])
+		copy(data[32:], sample.text)
+		r, e := l.decode("user", data)
+		if e != nil || r.Removed != sample.other {
+			t.Fatal("неверная привязка", e)
+		}
+	}
+}
