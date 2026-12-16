@@ -20,6 +20,8 @@ import (
 
 // Сравнение тестовых полигонов. Не является разрешением на торговлю.
 type candidate struct {
+	terms                                      [2]surveyTerms
+	Terms                                      *surveyTerms `json:",omitempty"`
 	ID                                         int32
 	Symbol, Alt, Status                        string
 	MarginBuy, MarginSell, Tick                int64
@@ -163,6 +165,7 @@ func survey(args []string) error {
 				}
 				c.Symbol, c.Alt, c.Status = string(v.Symbol()), string(v.SecurityAltID()), v.TradingStatus().String()
 				c.Definitions[leg]++
+				c.terms[leg] = definitionTerms(v)
 				c.MarginBuy, c.MarginSell, c.Tick = v.InitialMarginOnBuy(), v.InitialMarginOnSell(), v.MinPriceIncrement()
 			}
 			if v, ok := m.Snapshot(); ok && group == base+1 {
@@ -262,6 +265,10 @@ func survey(args []string) error {
 	for id, c := range report.Instruments {
 		if c.Definitions[0] == 0 || c.Definitions[1] == 0 {
 			delete(report.Instruments, id)
+			continue
+		}
+		if !c.agreeTerms() {
+			c.Result = "definition_mismatch"
 			continue
 		}
 		a, b := snaps[0][id], snaps[1][id]
