@@ -98,10 +98,14 @@ func (c *Client) connectTWIME(ctx context.Context) error {
 		}
 		select {
 		case <-c.twimeLeg.sess.Done():
-			return errors.New("TWIME session is retiring")
+			// Сокет уже закрыт, но watch может ещё ждать twimeMu.
+			// Забираем курсор под той же блокировкой. Старый watch
+			// не перепишет его после назначения следующей сессии.
+			c.twimeNextSeq = c.twimeLeg.sess.NextSeqNo()
+			c.twimeLeg = nil
 		default:
+			return nil
 		}
-		return nil
 	}
 	tc := c.cfg.TWIME
 	leg := &twimeLeg{c: c, pending: make(map[uint64]twimePending), retired: make(chan struct{}),
