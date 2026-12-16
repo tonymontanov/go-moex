@@ -6,6 +6,10 @@ module addition, refactor) per project convention — see repository root
 "why is this weird" questions are answered here rather than re-litigated
 in code comments.
 
+## 16 декабря 2026 — подписка на обе линии SIMBA
+
+forts.ReceiveSIMBA принимает четыре пары каналов через SSM, копирует пакет и сохраняет роль, линию, время приёма до очереди. При отказе любой подписки или переполнении отозвать результат. На тестовом узле проверены обе конфигурации SpectraTestFeeds через cmd/simba-receive -stand t0 или t1 -interface moex-t1 -duration 65s. Опция -frames записывает двоичный поток для ядра, статистика в stderr. После 16:00 получены все восемь потоков на каждом полигоне. Сам факт приёма не доказывает актуальность книги.
+
 ## 15 декабря 2026 — снимок ставок FEERATE
 
 Добавлены ReadFuturesRate и отдельный клиент cmd/plaza-feerate с тегом cgate. Снимок привязан к инструменту и торговому дню. Порядок запуска и ограничения описаны в docs/plaza-private.md. Нативное декодирование d26.2 проверено на синтетических данных. Доступность подписки на полигоне ещё не проверена.
