@@ -45,7 +45,9 @@ func run() error {
 	writer := bufio.NewWriterSize(os.Stdout, 256<<10)
 	ctx, cancel := context.WithTimeout(context.Background(), *duration)
 	defer cancel()
-	err = forts.ReceiveSIMBA(ctx, cfg, func(p forts.SIMBAPacket) error {
+	err = forts.ReceiveSIMBAReady(ctx, cfg, func() {
+		fmt.Fprintf(os.Stderr, "%s SIMBA joined=8\n", *env)
+	}, func(p forts.SIMBAPacket) error {
 		if len(p.Data) < 24 || int(binary.LittleEndian.Uint16(p.Data[4:])) != len(p.Data) {
 			return errors.New("неверная длина SIMBA")
 		}
