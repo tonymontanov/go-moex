@@ -88,7 +88,7 @@ func checked(op string, rc C.CG_RESULT) error {
 	if rc == C.CG_ERR_OK {
 		return nil
 	}
-	return fmt.Errorf("%s: CGate 0x%x", op, uint32(rc))
+	return nativeFailure(op, uint32(rc), fmt.Errorf("%s: CGate 0x%x", op, uint32(rc)))
 }
 
 func cstring(s string, fn func(*C.char) C.CG_RESULT) C.CG_RESULT {
@@ -223,11 +223,11 @@ func readStreams(ctx context.Context, account, dir, ini string, port int, emit f
 			return err
 		}
 		if state == C.CG_STATE_ERROR || state == C.CG_STATE_CLOSED {
-			return fmt.Errorf("CGate connection lost (state %d)", state)
+			return failed("connection_lost", "", uint32(state), fmt.Errorf("CGate connection lost (state %d)", state))
 		}
 		if state == C.CG_STATE_OPENING {
 			if opened {
-				return fmt.Errorf("CGate disconnected; reopen all snapshots")
+				return failed("reopening", "", uint32(state), fmt.Errorf("CGate disconnected; reopen all snapshots"))
 			}
 			time.Sleep(time.Millisecond * 10)
 			continue
@@ -270,13 +270,13 @@ func readStreams(ctx context.Context, account, dir, ini string, port int, emit f
 		rc := C.process_events(conn)
 		for _, l := range listeners {
 			if l.err != nil {
-				return l.err
+				return failed("decode", l.name, 0, l.err)
 			}
-			if err := checked("lsn_getstate", C.cg_lsn_getstate(l.native, &state)); err != nil {
+			if err := checked("lsn_getstate "+string(l.name), C.cg_lsn_getstate(l.native, &state)); err != nil {
 				return err
 			}
 			if state == C.CG_STATE_ERROR || state == C.CG_STATE_CLOSED {
-				return fmt.Errorf("%s: listener lost (state %d)", l.name, state)
+				return failed("listener_lost", l.name, uint32(state), fmt.Errorf("%s: listener lost (state %d)", l.name, state))
 			}
 		}
 		if rc != C.CG_ERR_TIMEOUT {
@@ -406,12 +406,12 @@ func (l *listener) receive(native *C.cg_listener_t, m *C.struct_cg_msg_t) error 
 		e.Kind = "row"
 		e.Row = &row
 	case C.CG_MSG_OBJFAILED, C.CG_MSG_PARSEERR:
-		return fmt.Errorf("%s: message error 0x%x", l.name, uint32(m._type))
+		return failed("message", l.name, uint32(m._type), fmt.Errorf("%s: message error 0x%x", l.name, uint32(m._type)))
 	default:
 		return nil
 	}
 	if err := l.emit(e); err != nil {
-		return err
+		return failed("apply", l.name, 0, err)
 	}
 	l.probe.delivered(e.Kind)
 	return nil
