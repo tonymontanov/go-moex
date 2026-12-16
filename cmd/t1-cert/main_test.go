@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +15,9 @@ import (
 )
 
 func simulate(t *testing.T, mode string, history int, hold time.Duration) (result, string, error) {
+	return simulateOn(t, mode, history, hold, false)
+}
+func simulateOn(t *testing.T, mode string, history int, hold time.Duration, t0 bool) (result, string, error) {
 	t.Helper()
 	g := twimetest.New(t)
 	g.SetKeepalive(15000)
@@ -29,6 +34,12 @@ func simulate(t *testing.T, mode string, history int, hold time.Duration) (resul
 		if mode == "recovery" {
 			want = recovery
 		}
+		if t0 {
+			want = trade0
+			if mode == "recovery" {
+				want = recovery0
+			}
+		}
 		if addr != want {
 			t.Fatal("wrong endpoint")
 		}
@@ -36,7 +47,7 @@ func simulate(t *testing.T, mode string, history int, hold time.Duration) (resul
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), hold+6*time.Second)
 	defer cancel()
-	r, err := exercise(ctx, mode, cfg, hold)
+	r, err := exerciseOn(ctx, mode, cfg, hold, t0)
 	for len(g.Inbound()) > 0 {
 		f := <-g.Inbound()
 		switch f.Template() {
@@ -82,6 +93,38 @@ func TestIncomplete(t *testing.T) {
 		_, log, err := simulate(t, tc.mode, tc.history, 0)
 		if err == nil || strings.Contains(log, "RetransmitRequest (") || strings.Count(log, "Terminate (") != 2 {
 			t.Fatal("invalid replay issued or missing close")
+		}
+	}
+}
+
+func TestT0(t *testing.T) {
+	for _, mode := range []string{"last-five", "recovery"} {
+		r, _, err := simulateOn(t, mode, 13, 0, true)
+		if err != nil || r.First+r.Count != 14 || (mode == "last-five" && r.First != 9) || (mode == "recovery" && r.First != 1) {
+			t.Fatalf("%+v %v", r, err)
+		}
+	}
+	for _, addr := range []string{trade, recovery, "spectra-t0.moex.com:9000", "spectra-t1.moex.com:59001"} {
+		if _, err := tunnel0(context.Background(), addr); err == nil || err.Error() != "unexpected T0 address" {
+			t.Fatal(addr, err)
+		}
+	}
+	home := t.TempDir()
+	dir := filepath.Join(home, ".config/bdpb/moex-spectra-t0")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range []string{"FZ0002X", "FZ0002Y", "FZ0001v", "FZ0001x"} {
+		if err := os.WriteFile(filepath.Join(dir, a+".env"), []byte("MOEX_TWIME_LOGIN='"+a+"'\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := login0(home, a)
+		if strings.HasPrefix(a, "FZ0002") {
+			if err != nil || got != a {
+				t.Fatal(a, err)
+			}
+		} else if err == nil {
+			t.Fatal(a)
 		}
 	}
 }

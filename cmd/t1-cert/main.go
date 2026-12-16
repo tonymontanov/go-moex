@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
+	"regexp"
 	"sync/atomic"
 	"time"
 
@@ -17,6 +19,46 @@ import (
 
 const trade = "spectra-t1.moex.com:9000"
 const recovery = "spectra-t1.moex.com:9001"
+
+const trade0 = "spectra-t0.moex.com:59000"
+const recovery0 = "spectra-t0.moex.com:59001"
+
+// Т0 запускается из отдельного каталога со свежей парой Unix-сокетов.
+func tunnel0(ctx context.Context, addr string) (net.Conn, error) {
+	if addr != trade0 && addr != recovery0 {
+		return nil, errors.New("unexpected T0 address")
+	}
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	return new(net.Dialer).DialContext(ctx, "unix", "t0-phase/"+port)
+}
+
+func login0(home, account string) (string, error) {
+	invalid := errors.New("invalid T0 profile")
+	if account != "FZ0002X" && account != "FZ0002Y" {
+		return "", invalid
+	}
+	path := filepath.Join(home, ".config", "bdpb", "moex-spectra-t0", account+".env")
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+		return "", invalid
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", invalid
+	}
+	matches := regexp.MustCompile(`(?m)^MOEX_TWIME_LOGIN=(?:'([a-zA-Z0-9_-]+)'|"([a-zA-Z0-9_-]+)"|([a-zA-Z0-9_-]+))$`).FindAllSubmatch(data, -1)
+	if len(matches) != 1 {
+		return "", invalid
+	}
+	login := string(matches[0][1]) + string(matches[0][2]) + string(matches[0][3])
+	if len(login) > twime.CredentialsLen {
+		return "", invalid
+	}
+	return login, nil
+}
 
 type result struct {
 	Mode         string
@@ -50,11 +92,18 @@ func wait(ctx context.Context, d time.Duration, done <-chan struct{}) error {
 }
 
 func exercise(ctx context.Context, mode string, cfg twime.Config, hold time.Duration) (result, error) {
+	return exerciseOn(ctx, mode, cfg, hold, false)
+}
+
+func exerciseOn(ctx context.Context, mode string, cfg twime.Config, hold time.Duration, t0 bool) (result, error) {
 	out := result{Mode: mode}
 	if cfg.Journal == nil || cfg.Credentials == "" || cfg.Dialer == nil || cfg.NextSeqNo != 0 {
-		return out, errors.New("missing isolated T1 configuration")
+		return out, errors.New("missing isolated TWIME configuration")
 	}
 	cfg.Addr = trade
+	if t0 {
+		cfg.Addr = trade0
+	}
 	cycles := 1
 	switch mode {
 	case "session":
@@ -62,6 +111,9 @@ func exercise(ctx context.Context, mode string, cfg twime.Config, hold time.Dura
 	case "last-five":
 	case "recovery":
 		cfg.Addr = recovery
+		if t0 {
+			cfg.Addr = recovery0
+		}
 	default:
 		return out, errors.New("unknown exercise")
 	}
@@ -164,21 +216,39 @@ func one(ctx context.Context, cfg twime.Config, hold time.Duration, cycle int, o
 }
 
 func run() error {
-	if len(os.Args) != 3 || (os.Args[1] != "session" && os.Args[1] != "last-five" && os.Args[1] != "recovery") {
-		return errors.New("usage: t1-cert session|last-five|recovery NEW_LOG_FILE")
-	}
+	args := os.Args[1:]
+	t0 := len(args) == 4 && args[0] == "--t0"
 	login := os.Getenv("MOEX_TWIME_LOGIN")
-	if login == "" || len(login) > twime.CredentialsLen {
-		return errors.New("missing or invalid T1 login")
+	dial := tunnel
+	if t0 {
+		if login != "" {
+			return errors.New("ambient login forbidden for T0")
+		}
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return err
+		}
+		login, err = login0(home, args[1])
+		if err != nil {
+			return err
+		}
+		args = args[2:]
+		dial = tunnel0
 	}
-	file, err := os.OpenFile(os.Args[2], os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
+	if len(args) != 2 || (args[0] != "session" && args[0] != "last-five" && args[0] != "recovery") {
+		return errors.New("usage: t1-cert [--t0 ACCOUNT] session|last-five|recovery NEW_LOG_FILE")
+	}
+	if login == "" || len(login) > twime.CredentialsLen {
+		return errors.New("missing or invalid login")
+	}
+	file, err := os.OpenFile(args[1], os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
 	if err != nil {
 		return errors.New("cannot create new journal")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-	cfg := twime.Config{Dialer: tunnel, Credentials: login, KeepaliveInterval: 10 * time.Second, Journal: twime.NewJournal(file)}
-	report, err := exercise(ctx, os.Args[1], cfg, time.Minute)
+	cfg := twime.Config{Dialer: dial, Credentials: login, KeepaliveInterval: 10 * time.Second, Journal: twime.NewJournal(file)}
+	report, err := exerciseOn(ctx, args[0], cfg, time.Minute, t0)
 	flush, closeErr := file.Sync(), file.Close()
 	if err != nil {
 		return err
