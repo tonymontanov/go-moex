@@ -11,7 +11,37 @@ import (
 
 // Только диагностическая сборка. События одного listener идут последовательно
 // на потоке cg_conn_process. Содержимое строк и идентификаторы не сохраняем.
+type transportProgress struct {
+	Connection, Listener                     uint32
+	ConnectionActive, Opened, ListenerActive *time.Time
+	Calls, Timeouts                          uint64
+}
+
+func (p *streamProbe) connection(state uint32, active bool) {
+	p.transport.Connection = state
+	if active && p.transport.ConnectionActive == nil {
+		now := time.Now().UTC()
+		p.transport.ConnectionActive = &now
+	}
+}
+func (p *streamProbe) opened() {
+	now := time.Now().UTC()
+	p.transport.Opened = &now
+}
+func (p *streamProbe) processed(state uint32, active, timeout bool) {
+	p.transport.Listener = state
+	p.transport.Calls++
+	if timeout {
+		p.transport.Timeouts++
+	}
+	if active && p.transport.ListenerActive == nil {
+		now := time.Now().UTC()
+		p.transport.ListenerActive = &now
+	}
+}
+
 type streamProbe struct {
+	transport           transportProgress
 	online              bool
 	onlineAt, lastEvent time.Time
 	gap                 time.Duration
@@ -125,12 +155,13 @@ func (p *streamProbe) finish(stream Stream) {
 		duration = now.Sub(p.onlineAt)
 	}
 	b, err := json.Marshal(struct {
+		Transport                      transportProgress
 		Stream                         Stream
 		Total, AfterOnline             byMessage
 		Tables                         map[string]uint64
 		EmptyCommits                   uint64
 		OnlineNS, MaxSilenceNS, TailNS int64
-	}{stream, p.total, p.live, p.tables, p.emptyCommits, duration.Nanoseconds(), max(p.gap, tail).Nanoseconds(), tail.Nanoseconds()})
+	}{p.transport, stream, p.total, p.live, p.tables, p.emptyCommits, duration.Nanoseconds(), max(p.gap, tail).Nanoseconds(), tail.Nanoseconds()})
 	if err == nil {
 		fmt.Fprintf(os.Stderr, "plaza diagnostics: %s\n", b)
 	}

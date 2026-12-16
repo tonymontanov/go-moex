@@ -45,3 +45,23 @@ func TestProbeIdle(t *testing.T) {
 		t.Fatal("неверная статистика потока")
 	}
 }
+
+func TestTransportProgressWithoutMessages(t *testing.T) {
+	var p streamProbe
+	p.connection(2, false)
+	if p.transport.ConnectionActive != nil {
+		t.Fatal("ранний ACTIVE")
+	}
+	p.connection(3, true)
+	p.opened()
+	p.processed(2, false, true)
+	if p.transport.ListenerActive != nil || p.transport.Calls != 1 || p.transport.Timeouts != 1 {
+		t.Fatal(p.transport)
+	}
+	p.processed(3, true, false)
+	first := p.transport.ListenerActive
+	p.processed(3, true, true)
+	if p.transport.ListenerActive == nil || p.transport.ListenerActive != first || p.transport.Opened.Before(*p.transport.ConnectionActive) || first.Before(*p.transport.Opened) || p.transport.Calls != 3 || p.transport.Timeouts != 2 || len(p.total) != 0 {
+		t.Fatal(p.transport)
+	}
+}

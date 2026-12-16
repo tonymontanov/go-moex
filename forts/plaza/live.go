@@ -238,6 +238,9 @@ func readStreams(ctx context.Context, account, dir, ini string, port int, emit f
 		if err := checked("conn_getstate", C.cg_conn_getstate(conn, &state)); err != nil {
 			return err
 		}
+		for _, l := range listeners {
+			l.probe.connection(uint32(state), state == C.CG_STATE_ACTIVE)
+		}
 		if state == C.CG_STATE_ERROR || state == C.CG_STATE_CLOSED {
 			return failed("connection_lost", "", uint32(state), fmt.Errorf("CGate connection lost (state %d)", state))
 		}
@@ -254,6 +257,7 @@ func readStreams(ctx context.Context, account, dir, ini string, port int, emit f
 				if err := checked("lsn_open "+string(l.name), rc); err != nil {
 					return err
 				}
+				l.probe.opened()
 				defer C.cg_lsn_close(l.native)
 			}
 			opened = true
@@ -298,6 +302,7 @@ func readStreams(ctx context.Context, account, dir, ini string, port int, emit f
 			if err := checked("lsn_getstate "+string(l.name), C.cg_lsn_getstate(l.native, &state)); err != nil {
 				return err
 			}
+			l.probe.processed(uint32(state), state == C.CG_STATE_ACTIVE, rc == C.CG_ERR_TIMEOUT)
 			if state == C.CG_STATE_ERROR || state == C.CG_STATE_CLOSED {
 				return failed("listener_lost", l.name, uint32(state), fmt.Errorf("%s: listener lost (state %d)", l.name, state))
 			}
