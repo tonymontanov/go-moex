@@ -25,6 +25,10 @@ func TestHistoryUnixIsolation(t *testing.T) {
 		t.Helper()
 		g := twimetest.New(t)
 		for i := 1; i <= 12; i++ {
+			if i == 2 {
+				g.Record(twime.NewOrderSingleResponse{ClOrdID: 65537, ClOrdLinkID: 65537, OrderID: 13, TradingSessionID: 11706, SecurityID: 987734, Price: 123000, OrderQty: 1, Side: twime.SideBuy})
+				continue
+			}
 			if i == 7 {
 				g.Record(twime.OrderCancelResponse{ClOrdID: 1<<32 | 65538, ClOrdLinkID: 65538, OrderID: 78, TradingSessionID: 11706, OrderQty: 1, Flags: twime.FlagCancel})
 				continue
@@ -84,8 +88,19 @@ func TestHistoryUnixIsolation(t *testing.T) {
 		t.Fatal(tail, e)
 	}
 	full, e := read("59001", 13)
-	if e != nil || full.First != 1 || full.Next != 13 || full.SystemEvents != 7 || len(full.Hashes) != 12 || !slices.Equal(full.Hashes[7:], tail.Hashes) {
+	if e != nil || full.First != 1 || full.Next != 13 || full.SystemEvents != 6 || len(full.Hashes) != 12 || !slices.Equal(full.Hashes[7:], tail.Hashes) {
 		t.Fatal(full, e)
+	}
+	if _, ok := tail.OrderEvents(); ok {
+		t.Fatal("неполная история")
+	}
+	events, ok := full.OrderEvents()
+	if !ok || len(events) != 6 || events[0].Seq != 2 || events[0].Kind != "new" || events[0].Price != "1.23" || events[1].Trade != 22 || events[3].Previous != 77 || events[5].Kind != "cancel" {
+		t.Fatal(events)
+	}
+	events[0].Link = 0
+	if again, _ := full.OrderEvents(); again[0].Link != 65537 {
+		t.Fatal("изменяемая история")
 	}
 
 	cfg := moex.DefaultConfig()

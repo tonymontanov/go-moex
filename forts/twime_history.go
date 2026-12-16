@@ -173,3 +173,61 @@ func (c *Client) RecoveredTWIMECancel(session, link int32, order int64) bool {
 		r.TradingSessionID == session && r.ClOrdLinkID == link && r.OrderID == order &&
 		r.OrderQty == 1 && r.Flags.Has(twime.FlagCancel) && !r.Flags.Has(twime.FlagCOD) && !r.Flags.Has(twime.FlagDueToCrossCancel)
 }
+
+// TWIMEOrderEvent описывает один ответ для сверки с журналом владельца.
+// У отмены и замены инструмент и сторона определяются по исходной заявке.
+type TWIMEOrderEvent struct {
+	Seq, ClientID           uint64
+	Link, Session, Security int32
+	Order, Previous, Trade  int64
+	Kind, Side, Price       string
+	Remaining, Quantity     uint32
+}
+
+// OrderEvents возвращает отдельную копию только для полной истории Recovery.
+// Неизвестный ответ запрещает использовать частичную последовательность.
+func (h TWIMEHistory) OrderEvents() ([]TWIMEOrderEvent, bool) {
+	p := h.proof
+	if p == nil || h.First != 1 || p.raw.First != 1 || h.Next != p.raw.Next || h.Next < 2 || uint64(len(h.Hashes)) != h.Next-1 || !slices.Equal(h.Hashes, p.raw.Hashes) || (p.addr != "spectra-t0.moex.com:59001" && p.addr != "spectra-t1.moex.com:9001") {
+		return nil, false
+	}
+	rows, ok := p.raw.Replies()
+	if !ok {
+		return nil, false
+	}
+	out := make([]TWIMEOrderEvent, 0, len(rows))
+	for _, row := range rows {
+		e := TWIMEOrderEvent{Seq: row.Seq}
+		var side twime.Side
+		switch r := row.Message.(type) {
+		case twime.NewOrderSingleResponse:
+			e.Kind, e.ClientID, e.Link, e.Order, e.Session, e.Security, e.Remaining, side = "new", r.ClOrdID, r.ClOrdLinkID, r.OrderID, r.TradingSessionID, r.SecurityID, r.OrderQty, r.Side
+			e.Price = decimalFromSIMBAMantissa(r.Price).String()
+		case twime.ExecutionSingleReport:
+			e.Kind, e.ClientID, e.Link, e.Order, e.Session, e.Security, e.Remaining, side = "fill", r.ClOrdID, r.ClOrdLinkID, r.OrderID, r.TradingSessionID, r.SecurityID, r.OrderQty, r.Side
+			e.Price, e.Quantity, e.Trade = decimalFromSIMBAMantissa(r.LastPx).String(), r.LastQty, r.TrdMatchID
+		case twime.OrderCancelResponse:
+			if r.Unsolicited() || !r.Flags.Has(twime.FlagCancel) || r.Flags.Has(twime.FlagCOD) || r.Flags.Has(twime.FlagDueToCrossCancel) {
+				return nil, false
+			}
+			e.Kind, e.ClientID, e.Link, e.Order, e.Session, e.Remaining = "cancel", r.ClOrdID, r.ClOrdLinkID, r.OrderID, r.TradingSessionID, r.OrderQty
+		case twime.OrderReplaceResponse:
+			e.Kind, e.ClientID, e.Link, e.Order, e.Session, e.Remaining, e.Previous = "replace", r.ClOrdID, r.ClOrdLinkID, r.OrderID, r.TradingSessionID, r.OrderQty, r.PrevOrderID
+			e.Price = decimalFromSIMBAMantissa(r.Price).String()
+		default:
+			return nil, false
+		}
+		if e.Kind == "new" || e.Kind == "fill" {
+			switch side {
+			case twime.SideBuy:
+				e.Side = "buy"
+			case twime.SideSell:
+				e.Side = "sell"
+			default:
+				return nil, false
+			}
+		}
+		out = append(out, e)
+	}
+	return out, true
+}

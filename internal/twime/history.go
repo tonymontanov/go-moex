@@ -12,6 +12,8 @@ import (
 // History содержит отпечатки исходных SBE-сообщений в порядке выдачи.
 // Потребитель сравнивает пересечение каналов, не применяя повторы к заявкам.
 type History struct {
+	replies      []Reply
+	unknown      bool
 	singles      []ExecutionSingleReport
 	cancels      []OrderCancelResponse
 	replacements []OrderReplaceResponse
@@ -45,12 +47,20 @@ func ReadHistory(ctx context.Context, cfg Config, expected uint64, tail bool) (H
 		raw := sbe.AppendHeader(nil, f.Header)
 		out.Hashes = append(out.Hashes, sha256.Sum256(append(raw, f.Body...)))
 		switch f.Template() {
+		case TemplateNewOrderSingleResponse:
+			r, e := f.NewOrderSingleResponse()
+			if e != nil {
+				bad = true
+				return
+			}
+			out.replies = append(out.replies, Reply{f.SeqNo, r})
 		case TemplateOrderCancelResponse:
 			r, e := f.OrderCancelResponse()
 			if e != nil {
 				bad = true
 				return
 			}
+			out.replies = append(out.replies, Reply{f.SeqNo, r})
 			out.cancels = append(out.cancels, r)
 		case TemplateOrderReplaceResponse:
 			r, e := f.OrderReplaceResponse()
@@ -58,6 +68,7 @@ func ReadHistory(ctx context.Context, cfg Config, expected uint64, tail bool) (H
 				bad = true
 				return
 			}
+			out.replies = append(out.replies, Reply{f.SeqNo, r})
 			out.replacements = append(out.replacements, r)
 		case TemplateExecutionSingleReport:
 			r, e := f.ExecutionSingleReport()
@@ -65,11 +76,15 @@ func ReadHistory(ctx context.Context, cfg Config, expected uint64, tail bool) (H
 				bad = true
 				return
 			}
+			out.replies = append(out.replies, Reply{f.SeqNo, r})
 			out.singles = append(out.singles, r)
 		case TemplateExecutionMultilegReport:
 			out.unsupported = true
 		case TemplateSystemEvent:
 			out.SystemEvents++
+		case TemplateEmptyBook:
+		default:
+			out.unknown = true
 		}
 	}
 	s, err := Dial(ctx, cfg)
@@ -135,4 +150,15 @@ func (h History) Replacements() []OrderReplaceResponse {
 // Cancels возвращает копию ответов в исходном порядке Recovery.
 func (h History) Cancels() []OrderCancelResponse {
 	return append([]OrderCancelResponse(nil), h.cancels...)
+}
+
+// Reply сохраняет порядок нумерованных ответов обоих каналов.
+// Message содержит декодированное значение без ссылок на рабочий буфер.
+type Reply struct {
+	Seq     uint64
+	Message any
+}
+
+func (h History) Replies() ([]Reply, bool) {
+	return append([]Reply(nil), h.replies...), !h.unsupported && !h.unknown
 }
