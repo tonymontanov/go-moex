@@ -307,3 +307,19 @@ func TestAdjacentLossAcrossLines(t *testing.T) {
 		}
 	}
 }
+
+func TestSeparateTestGroups(t *testing.T) {
+	a, b := replayWire(20, 99, 7, 1), replayWire(22, 102, 7, 1)
+	data := replayArchive(a, b)
+	for _, src := range []byte{81, 100} {
+		for off := 0; off < len(data); off += 12 + len(a) {
+			data[off] = src
+		}
+		for _, want := range []byte{81, 100} {
+			_, err := scanGroup(bytes.NewReader(data), want, 21, 21, true, true)
+			if (err == nil) != (src == want) {
+				t.Fatalf("src=%d want=%d err=%v", src, want, err)
+			}
+		}
+	}
+}

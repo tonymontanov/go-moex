@@ -62,6 +62,8 @@ type ReplayClient struct {
 	Version     uint16        // schema version to stamp on outgoing SBE headers; default SchemaVersion9.
 	// SessionTimeout bounds the whole exchange; default 10s.
 	SessionTimeout time.Duration
+	// Dialer позволяет привязать TCP к интерфейсу выделенного полигона.
+	Dialer *net.Dialer
 }
 
 // Replay requests packets [begSeq, endSeq] and calls handler for every
@@ -93,6 +95,10 @@ func (c *ReplayClient) Replay(ctx context.Context, begSeq, endSeq uint32, handle
 	}
 
 	var d net.Dialer = net.Dialer{Timeout: dialTimeout}
+	if c.Dialer != nil {
+		d = *c.Dialer
+		d.Timeout = dialTimeout
+	}
 	var conn net.Conn
 	var err error
 	conn, err = d.DialContext(ctx, "tcp", c.Addr)
@@ -101,10 +107,8 @@ func (c *ReplayClient) Replay(ctx context.Context, begSeq, endSeq uint32, handle
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(deadline)
-	go func() {
-		<-ctx.Done()
-		_ = conn.SetDeadline(time.Now())
-	}()
+	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
+	defer stop()
 
 	var seq uint32 = 1
 	var write = func(pkt []byte) error {

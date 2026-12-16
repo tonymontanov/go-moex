@@ -10,9 +10,11 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/tonymontanov/go-moex/internal/simba"
@@ -27,6 +29,7 @@ type replayGap struct {
 
 func fetch(args []string) error {
 	flags := flag.NewFlagSet("fetch", flag.ContinueOnError)
+	t0 := flags.Bool("t0", false, "группы 100–103 Т0 и два фиксированных сервера через moex-t1")
 	verifyRange := flags.Bool("verify-range", false, "запросить также обоих соседей и сверить с UDP")
 	frames := flags.String("frames", "", "публичный frames.raw с исходными пакетами A/B")
 	seq := flags.Uint64("seq", 0, "первый пропущенный номер ORDERS-LOG Incremental")
@@ -39,6 +42,20 @@ func fetch(args []string) error {
 	}
 	if flags.NArg() != 0 || *seq <= 1 || *seq >= math.MaxUint32 || *out == "" || *frames == "" {
 		return errors.New("нужны frames, seq с двумя соседями, два endpoint и новый каталог out")
+	}
+	group := byte(81)
+	var dial *net.Dialer
+	if *t0 {
+		if *primary != "" || *secondary != "" || !*verifyRange {
+			return errors.New("Т0 требует фиксированные адреса и проверку соседей")
+		}
+		group = 100
+		*primary, *secondary = "91.203.253.250:7029", "91.203.255.250:7029"
+		var err error
+		dial, err = t0Dialer()
+		if err != nil {
+			return err
+		}
 	}
 	a, err := netip.ParseAddrPort(*primary)
 	if err != nil || a.Port() == 0 {
@@ -67,13 +84,18 @@ func fetch(args []string) error {
 	if *end < *seq || *end >= math.MaxUint32 || *end-*seq >= 64 || ranged && !*verifyRange {
 		return errors.New("интервал требует -verify-range и от 1 до 64 пропущенных номеров с соседями")
 	}
-	gap, err := scanReplayGap(bufio.NewReader(f), uint32(*seq), uint32(*end), *verifyRange, ranged)
+	gap, err := scanGroup(bufio.NewReader(f), group, uint32(*seq), uint32(*end), *verifyRange, ranged)
 	if err != nil {
 		return err
 	}
 
-	p, perr := gap.request(a)
-	q, qerr := gap.request(b)
+	var p [][]byte
+	var perr error
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() { defer wg.Done(); p, perr = gap.request(a, dial) }()
+	q, qerr := gap.request(b, dial)
+	wg.Wait()
 	if err := errors.Join(perr, qerr); err != nil {
 		return err
 	}
@@ -119,6 +141,9 @@ func findReplayGap(r io.Reader, seq uint32, verifyRange bool) (replayGap, error)
 }
 
 func scanReplayGap(r io.Reader, seq, end uint32, verifyRange, ranged bool) (replayGap, error) {
+	return scanGroup(r, 81, seq, end, verifyRange, ranged)
+}
+func scanGroup(r io.Reader, group byte, seq, end uint32, verifyRange, ranged bool) (replayGap, error) {
 	// Запись t1-simba-capture: group uint8, leg byte, size uint16 LE, received_ns uint64 LE.
 	var header [12]byte
 	buf := make([]byte, math.MaxUint16)
@@ -134,14 +159,14 @@ func scanReplayGap(r io.Reader, seq, end uint32, verifyRange, ranged bool) (repl
 		}
 		n := binary.LittleEndian.Uint16(header[2:4])
 		leg := int(header[1]) - 'A'
-		if leg < 0 || leg > 1 || n < 24 || header[0] < 81 || header[0] > 84 {
+		if leg < 0 || leg > 1 || n < 24 || header[0] < group || header[0] > group+3 {
 			return replayGap{}, errors.New("повреждён заголовок архивной записи")
 		}
 		packet := buf[:n]
 		if _, err := io.ReadFull(r, packet); err != nil {
 			return replayGap{}, err
 		}
-		if header[0] != 81 {
+		if header[0] != group {
 			continue
 		}
 		num := binary.LittleEndian.Uint32(packet)
@@ -256,10 +281,10 @@ func orderLogIdentity(raw []byte, seq uint32) (uint32, uint64, error) {
 	}
 }
 
-func (gap replayGap) request(addr netip.AddrPort) ([][]byte, error) {
+func (gap replayGap) request(addr netip.AddrPort, dial *net.Dialer) ([][]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	client := simba.ReplayClient{Addr: addr.String(), Version: simba.SchemaVersion10}
+	client := simba.ReplayClient{Dialer: dial, Addr: addr.String(), Version: simba.SchemaVersion10}
 	first, last := gap.seq, gap.end
 	if gap.boundaries[0] != nil {
 		first--
