@@ -873,6 +873,13 @@ func (l *twimeLeg) onCancel(r twime.OrderCancelResponse) {
 	} else if r.Flags.Has(twime.FlagDueToCrossCancel) {
 		info.RejectReasonText = "cross-trade cancel"
 	}
+	if key != "" {
+		info.TWIMECancelID = r.ClOrdID
+		info.TWIMECancelQty = r.OrderQty
+	} else {
+		info.TWIMECancelID = 0
+		info.TWIMECancelQty = 0
+	}
 	snapshot := *info
 	l.c.openOrdersMu.Unlock()
 

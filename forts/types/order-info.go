@@ -17,6 +17,9 @@ import "github.com/shopspring/decimal"
 
 // OrderInfo — FORTS order information.
 type OrderInfo struct {
+	// Исходные поля адресного OrderCancelResponse. Не выводятся из кеша заявки.
+	TWIMECancelID  uint64
+	TWIMECancelQty uint32
 	// ClOrdLinkID — известный внешний номер TWIME, тег 583. Ноль также
 	// возвращается, когда внешний номер неизвестен.
 	ClOrdLinkID int32

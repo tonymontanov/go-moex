@@ -234,3 +234,26 @@ func TestTWIMEWrongCancelTarget(t *testing.T) {
 		t.Fatal("подтверждена чужая отмена", b, err)
 	}
 }
+
+func TestTWIMECancelQuantityFromResponse(t *testing.T) {
+	g := twimetest.New(t)
+	c := newTWIMEClient(t, g, nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	tr := c.Trading()
+	o, err := tr.CreateOrder(ctx, types.CreateOrderRequest{ClientOrderID: "12", Symbol: twSymbol, Side: types.SideBuy, Price: decimal.NewFromInt(100), Quantity: 1, TimeInForce: types.TimeInForceDay})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.SetScript(func(g *twimetest.Gateway, f twime.Frame) bool {
+		if f.Template() != twime.TemplateOrderCancelRequest {
+			return false
+		}
+		g.Push(twime.OrderCancelResponse{ClOrdID: twimetest.ClOrdID(f), OrderID: o.OrderID, OrderQty: 0, TradingSessionID: 6543})
+		return true
+	})
+	ack, err := tr.CancelOrder(ctx, types.CancelOrderRequest{OrderID: o.OrderID, ClientOrderID: "57"})
+	if err != nil || ack.Quantity != 1 || ack.TWIMECancelQty != 0 || ack.TWIMECancelID != 57 {
+		t.Fatal("количество из кеша выдано за снятое", ack, err)
+	}
+}
