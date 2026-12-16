@@ -76,7 +76,7 @@ func futuresRateSnapshot(ctx context.Context, session, instrument int32, read fu
 		}
 		return done
 	})
-	if err == done {
+	if errors.Is(err, done) {
 		return result, nil
 	}
 	if err == nil {

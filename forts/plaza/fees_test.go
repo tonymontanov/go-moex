@@ -9,7 +9,7 @@ func TestFuturesRateSnapshot(t *testing.T) {
 	life := Event{Stream: FeeRate, Kind: "life", Value: 9}
 	online := Event{Stream: FeeRate, Kind: "online"}
 	rate := Row{ID: 1, Rev: 2, Instrument: 4750368, Session: 11763, rateExchange: "0.00", rateClearing: "1.27"}
-	for _, mode := range []string{"exact", "conflict", "repeat", "wrong_session", "wrong_instrument", "missing", "rollback", "incomplete", "duplicate", "deleted", "update", "reopen", "close", "pending", "wrong_stream", "cancelled", "no_online"} {
+	for _, mode := range []string{"exact", "native", "conflict", "repeat", "wrong_session", "wrong_instrument", "missing", "rollback", "incomplete", "duplicate", "deleted", "update", "reopen", "close", "pending", "wrong_stream", "cancelled", "no_online"} {
 		t.Run(mode, func(t *testing.T) {
 			events := []Event{life}
 			row := rate
@@ -61,12 +61,15 @@ func TestFuturesRateSnapshot(t *testing.T) {
 			got, err := futuresRateSnapshot(ctx, rate.Session, rate.Instrument, func(emit func(Event) error) error {
 				for _, e := range events {
 					if err := emit(e); err != nil {
+						if mode == "native" {
+							return failed("decode", FeeRate, 0, failed("apply", FeeRate, 0, err))
+						}
 						return err
 					}
 				}
 				return nil
 			})
-			if mode == "exact" || mode == "repeat" || mode == "update" {
+			if mode == "native" || mode == "exact" || mode == "repeat" || mode == "update" {
 				if err != nil || got.Session != rate.Session || got.Instrument != rate.Instrument || got.Life != 9 || got.Revision != row.Rev || got.Exchange != row.rateExchange || got.Clearing != row.rateClearing {
 					t.Fatal(got, err)
 				}
