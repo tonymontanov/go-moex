@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"reflect"
 	"testing"
 )
 
@@ -81,6 +82,24 @@ func TestAccountRecord(t *testing.T) {
 			if e != nil || got.Start != first.Start || got.End != first.End || got.Funds != first.Funds || got.Funds.Revision != 2 || got.Funds.Life != 40 || got.Funds.Free != "1500.11" || got.Empty != (mode == "empty") || got.Empty == got.Snapshot.Complete() {
 				t.Fatal(got, e)
 			}
+			view, events, e := AccountEvents(bytes.NewReader(buf.Bytes()), "TEST001", 1024)
+			if e != nil || !reflect.DeepEqual(view, got) || len(events) == 0 || events[0].Received != got.Start || events[len(events)-1].Received != got.End {
+				t.Fatal("границы записи", e)
+			}
+			r := NewParticipantReplica("TEST001")
+			for _, event := range events {
+				if err := r.Apply(event.Event); err != nil {
+					t.Fatal(err)
+				}
+			}
+			snap, _ := r.Snapshot()
+			funds, ok := r.ParticipantFunds()
+			if !ok || funds != got.Funds || !reflect.DeepEqual(snap, got.Snapshot) {
+				t.Fatal("расхождение реплики")
+			}
+			if _, partial, e := AccountEvents(bytes.NewReader(buf.Bytes()), "TEST001", len(events)-1); e == nil || partial != nil {
+				t.Fatal("ограничение")
+			}
 			pos, e := got.Snapshot.ExplicitPosition(222)
 			if got.Interrupted != (mode == "renew") {
 				t.Fatal("пропущена граница")
@@ -103,6 +122,9 @@ func TestAccountRecord(t *testing.T) {
 				t.Fatal("v2 принят как v1")
 			}
 			for _, bad := range [][]byte{buf.Bytes()[:buf.Len()-1], append(bytes.Clone(buf.Bytes()), ' '), bytes.Replace(buf.Bytes(), []byte("1500.11"), []byte("1500.10"), 1), bytes.Replace(buf.Bytes(), []byte(`"version":2`), []byte(`"version":1,"version":2`), 1)} {
+				if _, partial, e := AccountEvents(bytes.NewReader(bad), "TEST001", 1024); e == nil || partial != nil {
+					t.Fatal("частичные данные")
+				}
 				if _, e = ReplayAccount(bytes.NewReader(bad), "TEST001"); e == nil {
 					t.Fatal("повреждённая запись")
 				}

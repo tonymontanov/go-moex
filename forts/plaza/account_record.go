@@ -167,6 +167,34 @@ func (w *AccountRecorder) Finish() (AccountRecord, error) {
 // ReplayAccount принимает только канонические строки штатной записи. Сумма
 // обнаруживает повреждение, но не удостоверяет происхождение файла.
 func ReplayAccount(src io.Reader, account string) (AccountRecord, error) {
+	return replayAccount(src, account, nil)
+}
+
+// RecordedEvent сохраняет исходное время получения, включая границы транзакций.
+type RecordedEvent struct {
+	Event
+	Received time.Time
+}
+
+// AccountEvents выдаёт события только после проверки всей записи v2.
+// Для длинных журналов без необходимости хранить события используйте ReplayAccount.
+// Ограничение количества событий задаёт вызывающий код.
+func AccountEvents(src io.Reader, account string, limit int) (AccountRecord, []RecordedEvent, error) {
+	var events []RecordedEvent
+	out, err := replayAccount(src, account, func(e RecordedEvent) error {
+		if len(events) >= limit {
+			return errAccountRecord
+		}
+		events = append(events, e)
+		return nil
+	})
+	if err != nil {
+		return AccountRecord{}, nil, err
+	}
+	return out, events, nil
+}
+
+func replayAccount(src io.Reader, account string, collect func(RecordedEvent) error) (AccountRecord, error) {
 	var empty AccountRecord
 	if len(account) != 7 || src == nil {
 		return empty, errAccountRecord
@@ -213,6 +241,11 @@ func ReplayAccount(src io.Reader, account string) (AccountRecord, error) {
 		digest.Write(raw)
 		if err = f.apply(r, &out); err != nil {
 			return empty, err
+		}
+		if collect != nil {
+			if err = collect(RecordedEvent{f.Event, out.End}); err != nil {
+				return empty, err
+			}
 		}
 	}
 }
