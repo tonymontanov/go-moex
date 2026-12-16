@@ -222,7 +222,12 @@ func (a *AccountGateway) fill(expected WorkingOrder, qty int64, repeatFirst bool
 	defer a.mu.Unlock()
 	current, ok := a.workingLocked(expected.OrderID)
 	row, active := a.active[expected.OrderID]
-	if !ok || !active || qty <= 0 || qty > current.Remaining || current != expected || row.Remaining != current.Remaining || row.ExtID != current.Link || (repeatFirst && len(a.deals) != 0) || a.fillOne {
+	if !ok || !active || qty <= 0 || qty > current.Remaining || current != expected || row.Remaining != current.Remaining || row.ExtID != current.Link || a.fillOne {
+		return false
+	}
+	// Вторая сделка допустима только по отдельной закрывающей продаже
+	// одного контракта, когда нет других активных заявок.
+	if len(a.deals) > 0 && (repeatFirst || len(a.deals) != 1 || len(a.active) != 1 || a.position.Quantity != 1 || a.deals[0].BuyOrder <= 0 || a.deals[0].BuyOrder == row.Order || a.deals[0].Quantity != 1 || current.Side != "sell" || current.Quantity != 1 || qty != 1) {
 		return false
 	}
 	price, err := decimal.NewFromString(row.Price)
