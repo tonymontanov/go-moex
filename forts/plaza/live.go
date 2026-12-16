@@ -501,6 +501,11 @@ func (l *listener) decode(name string, data []byte) (Row, error) {
 	r.Instrument = i32("isin_id")
 	if name == "position" {
 		r.Quantity = i64("xpos")
+		trade, day := layout["xopen_qty"], layout["xday_open_qty"]
+		if trade.kind == "i8" && trade.size == 8 && day.kind == "i8" && day.size == 8 {
+			r.tradeOpening, r.calendarOpening = i64("xopen_qty"), i64("xday_open_qty")
+			r.openingKnown = true
+		}
 		return r, nil
 	}
 	r.Session = i32("sess_id")

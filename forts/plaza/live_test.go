@@ -38,6 +38,28 @@ func TestPositionLayoutAndAccount(t *testing.T) {
 			t.Fatal(r)
 		}
 	}
+	layout := l.layout["position"]
+	layout["xopen_qty"] = field{72, 8, "i8"}
+	layout["xday_open_qty"] = field{60, 8, "i8"}
+	data = append(data, make([]byte, 24)...)
+	binary.LittleEndian.PutUint64(data[72:], uint64(qty))
+	binary.LittleEndian.PutUint64(data[60:], 5)
+	if r, err := l.decode("position", data); err != nil || r.openingKnown {
+		t.Fatal("чужая строка", r, err)
+	}
+	copy(data[24:], "TEST001")
+	if r, err := l.decode("position", data); err != nil || !r.openingKnown || r.tradeOpening != -4 || r.calendarOpening != 5 {
+		t.Fatal(r, err)
+	}
+	if _, err := l.decode("position", data[:79]); err == nil {
+		t.Fatal("усечённое открытие")
+	}
+	for _, bad := range []field{{72, 4, "i8"}, {72, 8, "i4"}} {
+		layout["xopen_qty"] = bad
+		if r, err := l.decode("position", data); err != nil || r.openingKnown || r.Quantity != -4 {
+			t.Fatal(r, err)
+		}
+	}
 	if _, err := l.decode("position", data[:50]); err == nil {
 		t.Fatal("truncated message accepted")
 	}

@@ -145,3 +145,50 @@ func TestEmptyAccountNeedsEvidence(t *testing.T) {
 		t.Fatal(reason)
 	}
 }
+
+func TestExplicitPosition(t *testing.T) {
+	s, why := recorded(t).Snapshot()
+	if why != "" {
+		t.Fatal(why)
+	}
+	s.LatestEventSession = 11764
+	if _, err := s.ExplicitPosition(222); err == nil {
+		t.Fatal("из старого журнала получен начальный остаток")
+	}
+	row := s.Positions[0]
+	row.Quantity = 0
+	before, _ := json.Marshal(row)
+	row.openingKnown = true
+	row.tradeOpening = -3
+	row.calendarOpening = 5
+	after, _ := json.Marshal(row)
+	if string(before) != string(after) {
+		t.Fatal("изменился формат записи 1")
+	}
+	s.Positions = []Row{row}
+	pos, err := s.ExplicitPosition(222)
+	if err != nil || pos.Current != 0 || pos.TradeOpening != -3 || pos.CalendarOpening != 5 || pos.Revision != 22 {
+		t.Fatal(pos, err)
+	}
+	raw, _ := json.Marshal(pos)
+	var fields map[string]int64
+	if err = json.Unmarshal(raw, &fields); err != nil || len(fields) != 7 || fields["xopen_qty"] != -3 || fields["xday_open_qty"] != 5 {
+		t.Fatal(string(raw))
+	}
+	if _, err = s.ExplicitPosition(223); err == nil {
+		t.Fatal("чужой инструмент")
+	}
+	removed := row
+	removed.Removed = true
+	for _, rows := range [][]Row{nil, {row, row}, {removed}} {
+		s.Positions = rows
+		if _, err = s.ExplicitPosition(222); err == nil {
+			t.Fatal(rows)
+		}
+	}
+	s.Positions = []Row{row}
+	s.complete = false
+	if _, err = s.ExplicitPosition(222); err == nil {
+		t.Fatal("незавершённый снимок")
+	}
+}

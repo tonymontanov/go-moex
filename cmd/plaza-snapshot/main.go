@@ -33,9 +33,19 @@ func run() error {
 	clearingDate := flag.String("clearing-date", "", "сегодняшняя дата формирования остатков по Москве, YYYY-MM-DD")
 	closing := flag.Int64("clearing-session", 0, "sess_id закрываемого торгового дня (PART type=5, CLR type=3)")
 	opening := flag.Int64("part-session", 0, "sess_id загрузки следующего торгового дня; 0 — взять из первого PART type=1 после целевого type=5")
+	position := flag.Int64("explicit-position", 0, "только явная позиция по isin_id с началом торгового и календарного дня")
 	flag.Parse()
+	explicit := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "explicit-position" {
+			explicit = true
+		}
+	})
+	if explicit && (*position <= 0 || *position > 2147483647 || *record != "" || *replay != "" || *baseline || *watch || *observe != 0 || *funds || *member || *profile || *clearingDate != "" || *closing != 0 || *opening != 0) {
+		return errors.New("invalid explicit position mode")
+	}
 	usable := func(s plaza.Snapshot, reason string) bool {
-		return reason == "" || *baseline && reason == plaza.EmptyVisibility && s.LatestEventSession > 0
+		return reason == "" || (*baseline || explicit) && reason == plaza.EmptyVisibility && s.LatestEventSession > 0
 	}
 	if (*watch && (*observe <= 0 || *replay != "")) || len(*account) != 7 || *timeout <= 0 || *observe < 0 || *observe >= *timeout || (*baseline && (*record != "" || *replay != "")) || (*replay != "" && (*record != "" || *observe != 0)) {
 		return errors.New("invalid account, timeout or record/replay combination")
@@ -179,6 +189,16 @@ func run() error {
 	}
 	if !usable(latest, reason) {
 		return errors.New(reason)
+	}
+	if explicit {
+		if reason == plaza.EmptyVisibility {
+			return errors.New("missing position row")
+		}
+		pos, err := latest.ExplicitPosition(int32(*position))
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(pos)
 	}
 	return json.NewEncoder(os.Stdout).Encode(latest)
 }

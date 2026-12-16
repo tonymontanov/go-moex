@@ -34,6 +34,10 @@ type Row struct {
 	eventName      string
 	eventID        int64
 
+	// Расширение живой строки POS. Формат записи версии 1 этих данных не содержит.
+	openingKnown                  bool
+	tradeOpening, calendarOpening int64
+
 	rateExchange, rateClearing string
 	funds                      *ParticipantMoney
 	ID                         int64  `json:"id"`
@@ -273,6 +277,40 @@ type Snapshot struct {
 	Orders             []Row
 	Deals              []Row
 	Positions          []Row
+}
+
+// PositionQuantities различает начало торгового и календарного дня.
+type PositionQuantities struct {
+	Session         int32 `json:"sess_id"`
+	Instrument      int32 `json:"isin_id"`
+	Life            int64 `json:"life"`
+	Revision        int64 `json:"repl_rev"`
+	Current         int64 `json:"xpos"`
+	TradeOpening    int64 `json:"xopen_qty"`
+	CalendarOpening int64 `json:"xday_open_qty"`
+}
+
+// ExplicitPosition требует единственную явную строку в согласованном срезе.
+// Старый журнал, отсутствие строки и недоступность полей не подтверждают ноль.
+func (s Snapshot) ExplicitPosition(instrument int32) (PositionQuantities, error) {
+	cursor := s.Cursors[Positions]
+	if !s.complete || s.LatestEventSession <= 0 || !cursor.Online || cursor.Life <= 0 || instrument <= 0 {
+		return PositionQuantities{}, fmt.Errorf("incomplete position snapshot")
+	}
+	var out PositionQuantities
+	for _, r := range s.Positions {
+		if r.Instrument != instrument || r.Removed {
+			continue
+		}
+		if out.Revision != 0 || !r.openingKnown || r.Rev <= 0 {
+			return PositionQuantities{}, fmt.Errorf("ambiguous or incomplete opening position")
+		}
+		out = PositionQuantities{Session: s.LatestEventSession, Instrument: instrument, Life: cursor.Life, Revision: r.Rev, Current: r.Quantity, TradeOpening: r.tradeOpening, CalendarOpening: r.calendarOpening}
+	}
+	if out.Revision == 0 {
+		return PositionQuantities{}, fmt.Errorf("missing position row")
+	}
+	return out, nil
 }
 
 // Complete сообщает, что Replica приняла границу публикации и транзакции всех
