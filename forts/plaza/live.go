@@ -72,6 +72,7 @@ var nativeEnv sync.Mutex
 var schemas = map[Stream]string{FeeRate: "feerate.ini", Book: "userorderbook.ini", Trades: "trades.ini", Positions: "pos.ini", Participant: "part.ini", Profile: "refdata.ini", Clearing: "clr.ini"}
 var fields = map[string]string{
 	"futures_rate":   "isin_id:i4 sess_id:i4 exchange_fee:d26.2 clearing_fee:d26.2",
+	"fut_pos":        "client_code:c7 account_type:i1 isin_id:i4 sess_id:i4 xpos_beg:i8 xpos_end:i8 date_money_clearing:t",
 	"money_clearing": "client_code:c7 date_money_clearing:t go:d16.2 amount_end:d21.2 free:d22.2",
 	"user":           "client_code:c7 login:c20",
 	"part":           "client_code:c7",
@@ -416,6 +417,17 @@ func (l *listener) decode(name string, data []byte) (Row, error) {
 	if name == "user" {
 		r.Removed = !match("client_code") || string(bytes.TrimRight(value("login"), "\x00 ")) != l.login
 		return r, nil
+	}
+	if name == "fut_pos" {
+		if !match("client_code") || value("account_type")[0] != 2 {
+			r.Removed = true
+			return r, nil
+		}
+		r.Session, r.Instrument = i32("sess_id"), i32("isin_id")
+		r.tradeOpening, r.Quantity = i64("xpos_beg"), i64("xpos_end")
+		var err error
+		r.exchangeMoment, err = exchangeTime(value("date_money_clearing"))
+		return r, err
 	}
 	if name == "money_clearing" {
 		if !match("client_code") {

@@ -131,7 +131,7 @@ func (r *Replica) reset(s Stream, life int64) {
 
 func observedTable(s Stream, name string, clearing bool) bool {
 	if clearing && s == Clearing {
-		return name == "money_clearing" || name == "sys_events"
+		return name == "fut_pos" || name == "money_clearing" || name == "sys_events"
 	}
 	if clearing && s == Participant && name == "sys_events" {
 		return true

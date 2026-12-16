@@ -34,6 +34,7 @@ func run() error {
 	closing := flag.Int64("clearing-session", 0, "sess_id закрываемого торгового дня (PART type=5, CLR type=3)")
 	opening := flag.Int64("part-session", 0, "sess_id загрузки следующего торгового дня; 0 — взять из первого PART type=1 после целевого type=5")
 	position := flag.Int64("explicit-position", 0, "только явная позиция по isin_id с началом торгового и календарного дня")
+	history := flag.Bool("cleared-positions", false, "только исторические позиции клиентского раздела по CLR")
 	flag.Parse()
 	explicit := false
 	flag.Visit(func(f *flag.Flag) {
@@ -57,6 +58,32 @@ func run() error {
 	defer stop()
 	ctx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
+	if *history {
+		if explicit || *replay != "" || *record != "" || *baseline || *watch || *observe != 0 || *member || *profile || *funds || *clearingDate != "" || *closing != 0 || *opening != 0 {
+			return errors.New("invalid history mode")
+		}
+		obs := plaza.NewClearedPositions(*account)
+		c, finish := context.WithCancel(ctx)
+		defer finish()
+		var result *plaza.ClearedPositions
+		err := readClearing(c, *account, *scheme, *ini, *port, func(e plaza.Event) error {
+			if c.Err() != nil {
+				return nil
+			}
+			if err := obs.Apply(e); err != nil {
+				return err
+			}
+			result = obs.Snapshot()
+			if result != nil {
+				finish()
+			}
+			return nil
+		})
+		if result == nil || !errors.Is(err, context.Canceled) {
+			return fmt.Errorf("incomplete CLR history: %w", err)
+		}
+		return json.NewEncoder(os.Stdout).Encode(result)
+	}
 	if *clearingDate != "" || *closing != 0 || *opening != 0 {
 		if *replay != "" || *record != "" || *baseline || *watch || *observe != 0 || *member || *profile || *funds {
 			return errors.New("invalid clearing mode")
