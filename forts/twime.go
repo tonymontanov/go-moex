@@ -739,6 +739,8 @@ type twimeFillKey struct {
 	session, security int32
 }
 type twimeFillValue struct {
+	client    uint64
+	link      int32
 	price     int64
 	qty, left uint32
 	side      twime.Side
@@ -758,7 +760,7 @@ func (l *twimeLeg) onFill(matchID int64, clOrdID uint64, orderID int64, security
 	// Без номера нельзя отличить повтор от двух одинаковых исполнений.
 	if matchID != 0 && matchID != twime.NullInt64 {
 		key := twimeFillKey{orderID, matchID, sessionID, securityID}
-		value := twimeFillValue{lastPx, lastQty, left, side}
+		value := twimeFillValue{clOrdID, linkID, lastPx, lastQty, left, side}
 		if old, ok := l.c.twimeFills[key]; ok {
 			if old != value {
 				l.c.fillConflict.Store(true)
@@ -1009,4 +1011,28 @@ func (c *Client) TWIMEState() TWIMEState {
 	state.Penalty = p.Penalty()
 	state.Waits = p.Waits()
 	return state
+}
+
+// TWIMEExecution содержит поля конкретного отчёта, а не среднюю цену заявки.
+type TWIMEExecution struct {
+	ClientID            uint64
+	LinkID              int32
+	Side                types.Side
+	Price               decimal.Decimal
+	Quantity, Remaining int64
+}
+
+// TWIMEExecution возвращает только уже полученный однозначный отчёт
+// по полному ключу. Отсутствие результата не исключает сделку.
+func (c *Client) TWIMEExecution(session, security int32, order, match int64) (TWIMEExecution, bool) {
+	if session <= 0 || security <= 0 || order <= 0 || match <= 0 {
+		return TWIMEExecution{}, false
+	}
+	c.openOrdersMu.Lock()
+	defer c.openOrdersMu.Unlock()
+	v, ok := c.twimeFills[twimeFillKey{order, match, session, security}]
+	if !ok || c.fillConflict.Load() || v.qty == 0 || (v.side != twime.SideBuy && v.side != twime.SideSell) {
+		return TWIMEExecution{}, false
+	}
+	return TWIMEExecution{ClientID: v.client, LinkID: v.link, Side: sideFromTWIME(v.side), Price: decimalFromSIMBAMantissa(v.price), Quantity: int64(v.qty), Remaining: int64(v.left)}, true
 }

@@ -154,3 +154,10 @@ func TestAbortBeforeTransportWrite(t *testing.T) {
 		t.Fatal("неотправленная попытка попала в действительный журнал")
 	}
 }
+
+func TestGuardedJournalMode(t *testing.T) {
+	var j *twime.Journal
+	if j.Guarded() || twime.NewJournal(nil).Guarded() || !twime.NewGuardedJournal(nil).Guarded() {
+		t.Fatal("неверный режим журнала")
+	}
+}

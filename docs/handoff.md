@@ -6,6 +6,10 @@ module addition, refactor) per project convention — see repository root
 "why is this weird" questions are answered here rather than re-litigated
 in code comments.
 
+## 16 декабря 2026 — адресное исполнение TWIME
+
+TWIMEExecution ищет полученный отчёт по сессии, инструменту, заявке и сделке. Дубли с разными ClOrdID или ClOrdLinkID также считаются конфликтом. Отсутствие отчёта после рестарта не доказывает отсутствия сделки. Journal.Guarded позволяет проверить режим записи до допуска. В локальном AccountGateway метод PublishFill доставляет отчёт текущему клиенту. Полный набор с -race и vet прошёл.
+
 ## 16 декабря 2026 — периоды молчания Plaza II
 
 Тег plazadiag включает счётчики входящих событий каждого listener после ONLINE, последнего интервала молчания, пустых транзакций и ограниченного списка имён таблиц. Метрики наблюдения не продлевают допуск. Без тега обработка содержимого таблиц не меняется.

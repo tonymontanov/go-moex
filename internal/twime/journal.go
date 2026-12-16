@@ -174,3 +174,7 @@ func journalMessage(f Frame) (Marshaler, error) {
 	}
 	return nil, errors.New("twime: unrecognized journal frame")
 }
+
+// Guarded сообщает, блокируется ли постановка при ошибке записи попытки.
+// Состояние самого журнала возвращает Status.
+func (j *Journal) Guarded() bool { return j != nil && j.guarded }

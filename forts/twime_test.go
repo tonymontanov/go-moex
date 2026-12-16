@@ -92,7 +92,7 @@ func TestTWIMECreateFillCancel(t *testing.T) {
 
 	// Partial fill from the gateway.
 	g.Push(twime.ExecutionSingleReport{ClOrdID: twime.NullUint64, OrderID: info.OrderID, TrdMatchID: 1,
-		Flags: twime.FlagPassiveSide, LastPx: 3319150000, LastQty: 2, OrderQty: 3, SecurityID: twSecurityID,
+		TradingSessionID: 6543, ClOrdLinkID: 123, Flags: twime.FlagPassiveSide, LastPx: 3319150000, LastQty: 2, OrderQty: 3, SecurityID: twSecurityID,
 		Side: twime.SideBuy, Timestamp: twime.TimestampOf(time.Now())})
 	u := nextUpdate(t, updates)
 	if u.Status != types.OrdStatusPartiallyFilled || u.CumQty != 2 || u.LeavesQty != 3 || !u.AvgPx.Equal(decimal.RequireFromString("33191.5")) {
@@ -102,6 +102,13 @@ func TestTWIMECreateFillCancel(t *testing.T) {
 		t.Fatalf("position %+v", pos)
 	}
 
+	fill, ok := c.TWIMEExecution(6543, twSecurityID, info.OrderID, 1)
+	if !ok || fill.LinkID != 123 || fill.Quantity != 2 || fill.Remaining != 3 || !fill.Price.Equal(u.AvgPx) || fill.Side != types.SideBuy {
+		t.Fatal(fill)
+	}
+	if _, ok := c.TWIMEExecution(6544, twSecurityID, info.OrderID, 1); ok {
+		t.Fatal("другая сессия")
+	}
 	// Cancel the remainder by OrderID.
 	canceled, err := c.Trading().CancelOrder(ctx, types.CancelOrderRequest{OrderID: info.OrderID})
 	if err != nil {

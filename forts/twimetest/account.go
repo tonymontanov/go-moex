@@ -203,21 +203,26 @@ func (a *AccountGateway) handle(g *Gateway, f twime.Frame) bool {
 // FillRemaining моделирует исполнение между запросами клиента. Снимок
 // сохраняет предыдущие сделки, включая вход перед адресным выходом.
 func (a *AccountGateway) FillRemaining(expected WorkingOrder) bool {
-	return a.fill(expected, expected.Remaining, false)
+	return a.fill(expected, expected.Remaining, false, false)
 }
 
 // FillOne оставляет как минимум один контракт для последующей отмены.
 func (a *AccountGateway) FillOne(expected WorkingOrder) bool {
-	return expected.Remaining > 1 && a.fill(expected, 1, false)
+	return expected.Remaining > 1 && a.fill(expected, 1, false, false)
 }
 
 // RecordEqualFillsAfterDrop записывает два частичных исполнения и повтор
 // первого только в историю TWIME. В Plaza остаются ровно две сделки.
 func (a *AccountGateway) RecordEqualFillsAfterDrop(expected WorkingOrder) bool {
-	return expected.Remaining == 3 && a.fill(expected, 1, true)
+	return expected.Remaining == 3 && a.fill(expected, 1, true, false)
 }
 
-func (a *AccountGateway) fill(expected WorkingOrder, qty int64, repeatFirst bool) bool {
+// PublishFill отправляет отчёт по открытому соединению и сохраняет его для Recovery.
+func (a *AccountGateway) PublishFill(expected WorkingOrder) bool {
+	return a.fill(expected, expected.Remaining, false, true)
+}
+
+func (a *AccountGateway) fill(expected WorkingOrder, qty int64, repeatFirst, publish bool) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	current, ok := a.workingLocked(expected.OrderID)
@@ -237,7 +242,11 @@ func (a *AccountGateway) fill(expected WorkingOrder, qty int64, repeatFirst bool
 	// workingLocked подтвердил совпадение ClientID и положительной ссылки.
 	ack := twime.NewOrderSingleResponse{ClOrdID: uint64(row.ExtID), Price: price.Shift(5).IntPart(), Side: twime.Side(row.Side), Flags: twime.FlagDay}
 	first := a.execute(row, ack, uint32(qty))
-	a.Record(first)
+	if publish {
+		a.Push(first)
+	} else {
+		a.Record(first)
+	}
 	if repeatFirst {
 		a.Record(a.execute(a.active[row.Order], ack, 1))
 		a.Record(first)
