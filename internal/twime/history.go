@@ -13,6 +13,7 @@ import (
 // Потребитель сравнивает пересечение каналов, не применяя повторы к заявкам.
 type History struct {
 	singles      []ExecutionSingleReport
+	cancels      []OrderCancelResponse
 	replacements []OrderReplaceResponse
 	unsupported  bool
 	First, Next  uint64
@@ -44,6 +45,13 @@ func ReadHistory(ctx context.Context, cfg Config, expected uint64, tail bool) (H
 		raw := sbe.AppendHeader(nil, f.Header)
 		out.Hashes = append(out.Hashes, sha256.Sum256(append(raw, f.Body...)))
 		switch f.Template() {
+		case TemplateOrderCancelResponse:
+			r, e := f.OrderCancelResponse()
+			if e != nil {
+				bad = true
+				return
+			}
+			out.cancels = append(out.cancels, r)
 		case TemplateOrderReplaceResponse:
 			r, e := f.OrderReplaceResponse()
 			if e != nil {
@@ -122,4 +130,9 @@ func (h History) SingleExecutions() ([]ExecutionSingleReport, bool) {
 // Replacements возвращает копию ответов в исходном порядке Recovery.
 func (h History) Replacements() []OrderReplaceResponse {
 	return append([]OrderReplaceResponse(nil), h.replacements...)
+}
+
+// Cancels возвращает копию ответов в исходном порядке Recovery.
+func (h History) Cancels() []OrderCancelResponse {
+	return append([]OrderCancelResponse(nil), h.cancels...)
 }

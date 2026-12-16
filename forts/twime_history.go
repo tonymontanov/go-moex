@@ -77,6 +77,16 @@ func (c *Client) RestoreTWIMEExecutions(h TWIMEHistory, symbol string, session i
 	if !ok {
 		return invalid
 	}
+	cancels := make(map[uint64]cancelAck)
+	for _, r := range p.raw.Cancels() {
+		if r.TradingSessionID != session || r.Unsolicited() {
+			continue
+		}
+		if previous, found := cancels[r.ClOrdID]; found && previous != r {
+			return invalid
+		}
+		cancels[r.ClOrdID] = r
+	}
 	replacements := make(map[uint64]replacementAck)
 	owners := make(map[int64]uint64)
 	successors := make(map[int64]uint64)
@@ -129,6 +139,7 @@ func (c *Client) RestoreTWIMEExecutions(h TWIMEHistory, symbol string, session i
 	if c.twimeLeg != nil || c.twimeNextSeq != 0 || c.twimeRestored || len(c.twimeFills) != 0 || len(c.openOrders) != 0 || len(c.positions.positions) != 0 || c.fillConflict.Load() {
 		return invalid
 	}
+	c.twimeRestoredCancels = cancels
 	c.twimeReplacements = replacements
 	c.twimeFills = fills
 	c.positions.positions = positions.positions
@@ -147,4 +158,18 @@ func (c *Client) TWIMEReplacement(session, link int32, previous int64, price str
 		return 0, false
 	}
 	return r.OrderID, true
+}
+
+type cancelAck = twime.OrderCancelResponse
+
+// RecoveredTWIMECancel подтверждает только адресный ответ на отмену одного
+// контракта из проверенной истории. В 7017 нет инструмента и стороны.
+// Вызывающая сторона обязана независимо проверить заявку по Plaza и WAL.
+func (c *Client) RecoveredTWIMECancel(session, link int32, order int64) bool {
+	c.openOrdersMu.RLock()
+	defer c.openOrdersMu.RUnlock()
+	r, ok := c.twimeRestoredCancels[1<<32|uint64(link)]
+	return ok && c.twimeRestored && !c.fillConflict.Load() && session > 0 && link > 0 && order > 0 &&
+		r.TradingSessionID == session && r.ClOrdLinkID == link && r.OrderID == order &&
+		r.OrderQty == 1 && r.Flags.Has(twime.FlagCancel) && !r.Flags.Has(twime.FlagCOD) && !r.Flags.Has(twime.FlagDueToCrossCancel)
 }

@@ -25,6 +25,10 @@ func TestHistoryUnixIsolation(t *testing.T) {
 		t.Helper()
 		g := twimetest.New(t)
 		for i := 1; i <= 12; i++ {
+			if i == 7 {
+				g.Record(twime.OrderCancelResponse{ClOrdID: 1<<32 | 65538, ClOrdLinkID: 65538, OrderID: 78, TradingSessionID: 11706, OrderQty: 1, Flags: twime.FlagCancel})
+				continue
+			}
 			if i == 5 || i == 6 {
 				g.Record(twime.OrderReplaceResponse{ClOrdID: 65538, ClOrdLinkID: 65538, PrevOrderID: 77, OrderID: 78, TradingSessionID: 11706, Price: 100000, OrderQty: 1})
 				continue
@@ -80,7 +84,7 @@ func TestHistoryUnixIsolation(t *testing.T) {
 		t.Fatal(tail, e)
 	}
 	full, e := read("59001", 13)
-	if e != nil || full.First != 1 || full.Next != 13 || full.SystemEvents != 8 || len(full.Hashes) != 12 || !slices.Equal(full.Hashes[7:], tail.Hashes) {
+	if e != nil || full.First != 1 || full.Next != 13 || full.SystemEvents != 7 || len(full.Hashes) != 12 || !slices.Equal(full.Hashes[7:], tail.Hashes) {
 		t.Fatal(full, e)
 	}
 
@@ -117,6 +121,9 @@ func TestHistoryUnixIsolation(t *testing.T) {
 	}
 	if e = restore(c, full); e != nil {
 		t.Fatal(e)
+	}
+	if !c.RecoveredTWIMECancel(11706, 65538, 78) || c.RecoveredTWIMECancel(11705, 65538, 78) || c.RecoveredTWIMECancel(11706, 65537, 78) || c.RecoveredTWIMECancel(11706, 65538, 77) {
+		t.Fatal("неверная привязка отмены")
 	}
 	if id, ok := c.TWIMEReplacement(11706, 65538, 77, "1"); !ok || id != 78 {
 		t.Fatal(id, ok)
