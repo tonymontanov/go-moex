@@ -23,6 +23,9 @@ func pair(args []string) error {
 		return e
 	}
 	v, e := forts.ReplayTestRange(context.Background(), args[0], os.Getenv("CORE_SPECTRA_REPLAY_DIR"), uint32(a), uint32(b))
+	if errors.Is(e, forts.ErrReplayBusy) {
+		return json.NewEncoder(os.Stdout).Encode("busy")
+	}
 	if e != nil {
 		return e
 	}

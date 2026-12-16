@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/tonymontanov/go-moex/forts"
 	"github.com/tonymontanov/go-moex/internal/simba"
 )
 
@@ -107,6 +108,22 @@ func fetch(args []string) error {
 		return err
 	}
 
+	budget := os.Getenv("CORE_SPECTRA_REPLAY_DIR")
+	if budget == "" {
+		home, e := os.UserHomeDir()
+		if e != nil {
+			return e
+		}
+		budget = filepath.Join(home, ".local", "state", "sleipnir-simba-budget")
+		if e = os.MkdirAll(budget, 0700); e != nil {
+			return e
+		}
+	}
+	release, e := forts.ReserveReplayPair(budget)
+	if e != nil {
+		return e
+	}
+	defer release()
 	var p [][]byte
 	var perr error
 	var wg sync.WaitGroup

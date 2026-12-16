@@ -113,6 +113,8 @@ func serveReplayRange(t *testing.T, first, last uint32, packets ...[]byte) (stri
 }
 
 func TestFetchPublishesOnlyConfirmedGap(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("CORE_SPECTRA_REPLAY_DIR", "")
 	p := replayWire(21, 100, 7, 1)
 	for _, tc := range []struct {
 		name               string
@@ -190,6 +192,8 @@ func TestArchiveRequiresSingleUnambiguousGapOnBothLines(t *testing.T) {
 }
 
 func TestReplayRangeConfirmsBothUDPNeighbors(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("CORE_SPECTRA_REPLAY_DIR", "")
 	left, mid, right := replayWire(20, 99, 7, 1), replayWire(21, 100, 7, 1), replayWire(22, 101, 7, 1)
 	all := replayArchive(left, right)
 	size := len(all) / 4
@@ -256,6 +260,8 @@ func TestReplayRangeConfirmsBothUDPNeighbors(t *testing.T) {
 }
 
 func TestRangeRejectsFutureBoundary(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("CORE_SPECTRA_REPLAY_DIR", "")
 	left, mid, right := replayWire(20, 99, 7, 1), replayWire(21, 100, 7, 1), replayWire(22, uint64(time.Now().Add(time.Hour).UnixNano()), 7, 1)
 	dir := t.TempDir()
 	input, out := filepath.Join(dir, "frames.raw"), filepath.Join(dir, "proof")
@@ -274,6 +280,8 @@ func TestRangeRejectsFutureBoundary(t *testing.T) {
 }
 
 func TestAdjacentLossAcrossLines(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("CORE_SPECTRA_REPLAY_DIR", "")
 	a, b, c, d := replayWire(20, 99, 7, 1), replayWire(21, 100, 7, 1), replayWire(22, 101, 7, 1), replayWire(23, 103, 7, 1)
 	all := replayArchive(a, d)
 	size := len(all) / 4
@@ -325,6 +333,8 @@ func TestSeparateTestGroups(t *testing.T) {
 }
 
 func TestBatchComparesInterior(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("CORE_SPECTRA_REPLAY_DIR", "")
 	a, b, c, d, e := replayWire(20, 99, 7, 1), replayWire(21, 100, 7, 1), replayWire(22, 101, 7, 1), replayWire(23, 103, 7, 1), replayWire(24, 104, 7, 1)
 	left, right := replayArchive(a, c), replayArchive(c, e)
 	input := filepath.Join(t.TempDir(), "frames")

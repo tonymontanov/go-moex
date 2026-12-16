@@ -3,6 +3,7 @@ package forts
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"net"
 	"sync"
@@ -62,10 +63,22 @@ func ReplayTestRange(ctx context.Context, stand, budget string, first, last uint
 	if err := errors.Join(errs[0], errs[1]); err != nil {
 		return empty, err
 	}
-	for i, v := range pair[0] {
-		if !bytes.Equal(v, pair[1][i]) {
-			return empty, errors.New("серверы Replay расходятся")
-		}
+	if e := validateReplayPair(pair, first); e != nil {
+		return empty, e
 	}
 	return pair, ctx.Err()
+}
+func validateReplayPair(pair [2][][]byte, first uint32) error {
+	if len(pair[0]) == 0 || len(pair[0]) != len(pair[1]) {
+		return errors.New("неполный Replay")
+	}
+	for i, v := range pair[0] {
+		if len(v) < 28 || binary.LittleEndian.Uint32(v) != first+uint32(i) {
+			return errors.New("нарушена последовательность Replay")
+		}
+		if !bytes.Equal(v, pair[1][i]) {
+			return errors.New("серверы Replay расходятся")
+		}
+	}
+	return nil
 }

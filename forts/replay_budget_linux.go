@@ -35,7 +35,10 @@ func reserveReplay(dir string, now time.Time) (*os.File, error) {
 			f.Close()
 		}
 	}()
-	if syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+	if e := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); e != nil {
+		if errors.Is(e, syscall.EWOULDBLOCK) {
+			return nil, ErrReplayBusy
+		}
 		return nil, denied
 	}
 	st, e := f.Stat()
@@ -74,4 +77,13 @@ func reserveReplay(dir string, now time.Time) (*os.File, error) {
 	}
 	ok = true
 	return f, nil
+}
+
+// ReserveReplayPair резервирует две попытки для CLI на том же приёмнике.
+func ReserveReplayPair(dir string) (func(), error) {
+	f, err := reserveReplay(dir, time.Now())
+	if err != nil {
+		return nil, err
+	}
+	return func() { f.Close() }, nil
 }

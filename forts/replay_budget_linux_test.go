@@ -41,3 +41,23 @@ func TestSharedReplayBudget(t *testing.T) {
 		t.Fatal("перевод часов назад")
 	}
 }
+
+func TestPairMiddleSequence(t *testing.T) {
+	var pair [2][][]byte
+	for i := range pair {
+		for _, n := range []uint32{10, 10, 12} {
+			b := make([]byte, 36)
+			binary.LittleEndian.PutUint32(b, n)
+			pair[i] = append(pair[i], b)
+		}
+	}
+	if validateReplayPair(pair, 10) == nil {
+		t.Fatal("повтор вместо 11")
+	}
+	for i := range pair {
+		binary.LittleEndian.PutUint32(pair[i][1], 11)
+	}
+	if e := validateReplayPair(pair, 10); e != nil {
+		t.Fatal(e)
+	}
+}
