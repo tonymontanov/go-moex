@@ -42,10 +42,16 @@ type packetReceiver interface {
 // Обработчик последовательный. Переполнение очереди прерывает подписку.
 // После выхода потребитель обязан отозвать опубликованную книгу.
 func ReceiveSIMBA(ctx context.Context, c moex.SIMBAConfig, emit func(SIMBAPacket) error) error {
+	return ReceiveSIMBAReady(ctx, c, nil, emit)
+}
+
+// ReceiveSIMBAReady вызывает joined один раз после открытия всех восьми
+// сокетов до первого пакета. Сигнал не подтверждает свежесть данных.
+func ReceiveSIMBAReady(ctx context.Context, c moex.SIMBAConfig, joined func(), emit func(SIMBAPacket) error) error {
 	if runtime.GOOS != "linux" {
 		return errors.New("SIMBA SSM requires Linux")
 	}
-	return receiveSIMBA(ctx, c, emit, func(cfg simba.ListenerConfig) (packetReceiver, error) {
+	return receiveSIMBA(ctx, c, joined, emit, func(cfg simba.ListenerConfig) (packetReceiver, error) {
 		l, err := simba.Listen(cfg)
 		if err != nil {
 			return nil, err
@@ -58,7 +64,7 @@ func ReceiveSIMBA(ctx context.Context, c moex.SIMBAConfig, emit func(SIMBAPacket
 	})
 }
 
-func receiveSIMBA(parent context.Context, c moex.SIMBAConfig, emit func(SIMBAPacket) error, listen func(simba.ListenerConfig) (packetReceiver, error)) error {
+func receiveSIMBA(parent context.Context, c moex.SIMBAConfig, joined func(), emit func(SIMBAPacket) error, listen func(simba.ListenerConfig) (packetReceiver, error)) error {
 	if emit == nil || c.NetworkInterface == "" {
 		return errors.New("SIMBA needs an interface and a packet handler")
 	}
@@ -93,6 +99,12 @@ func receiveSIMBA(parent context.Context, c moex.SIMBAConfig, emit func(SIMBAPac
 			return fmt.Errorf("SIMBA join %d: %w", i, err)
 		}
 		receivers = append(receivers, r)
+	}
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	if joined != nil {
+		joined()
 	}
 	packets := make(chan SIMBAPacket, 4096)
 	// Сериализуем метку времени с помещением в очередь. Иначе при смене

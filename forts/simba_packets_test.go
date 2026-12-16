@@ -38,7 +38,13 @@ func TestReceiveSIMBA(t *testing.T) {
 		var opened []*testPacketSource
 		stop := errors.New("stop")
 		var packets []SIMBAPacket
-		err := receiveSIMBA(ctx, testSIMBAConfig(), func(p SIMBAPacket) error {
+		joins := 0
+		err := receiveSIMBA(ctx, testSIMBAConfig(), func() {
+			joins++
+			if len(opened) != 8 || len(packets) != 0 {
+				t.Fatal("неполная подписка")
+			}
+		}, func(p SIMBAPacket) error {
 			packets = append(packets, p)
 			if len(packets) == 8 {
 				return stop
@@ -53,6 +59,9 @@ func TestReceiveSIMBA(t *testing.T) {
 			return s, nil
 		})
 		cancel()
+		if (failAt == 8 && joins != 1) || (failAt < 8 && joins != 0) {
+			t.Fatal(joins)
+		}
 		if !errors.Is(err, stop) || len(opened) != failAt {
 			t.Fatal(err, len(opened))
 		}
@@ -85,7 +94,7 @@ func TestReceiveSIMBARejectsAmbiguousConfig(t *testing.T) {
 	} {
 		c := testSIMBAConfig()
 		mutate(&c)
-		if err := receiveSIMBA(t.Context(), c, func(SIMBAPacket) error { return nil }, func(simba.ListenerConfig) (packetReceiver, error) {
+		if err := receiveSIMBA(t.Context(), c, nil, func(SIMBAPacket) error { return nil }, func(simba.ListenerConfig) (packetReceiver, error) {
 			t.Fatal("неверная конфигурация дошла до сокета")
 			return nil, nil
 		}); err == nil {
