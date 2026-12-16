@@ -3,10 +3,13 @@
 package plaza
 
 import (
+	"context"
 	"encoding/binary"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // position в этой проверке имеет намеренно несмежные поля. Транспорт должен
@@ -154,5 +157,36 @@ func TestFuturesRateLayout(t *testing.T) {
 	binary.LittleEndian.PutUint64(data[16:], 1)
 	if r, err = l.decode("futures_rate", data); err != nil || !r.Removed || r.rateExchange != "" || r.rateClearing != "" {
 		t.Fatal("deleted rate")
+	}
+}
+
+func TestPrimaryTransactionBoundary(t *testing.T) {
+	start := time.Now()
+	for _, after := range []error{nil, errors.New("mismatch"), context.Canceled} {
+		ctx, cancel := context.WithCancel(t.Context())
+		calls := 0
+		reader := accountCheckReader{start: start, request: AccountCheck{Context: ctx, Confirm: func(s Snapshot, why string, m FundsSnapshot, at time.Time) error {
+			calls++
+			if !at.Equal(start) {
+				t.Fatal("перенос времени сверки")
+			}
+			if calls == 1 {
+				return ErrPrimaryTransaction
+			}
+			return after
+		}}}
+		if done, e := reader.confirm(Snapshot{}, "", FundsSnapshot{}); done || e != nil {
+			t.Fatal("не дождались commit", done, e)
+		}
+		if after == context.Canceled {
+			cancel()
+		}
+		if done, e := reader.confirm(Snapshot{}, "", FundsSnapshot{}); !done || e != after {
+			t.Fatal(done, e)
+		}
+		if after == context.Canceled && calls != 1 {
+			t.Fatal("подтверждение после отмены")
+		}
+		cancel()
 	}
 }

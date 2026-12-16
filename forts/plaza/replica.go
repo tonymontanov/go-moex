@@ -4,11 +4,16 @@ package plaza
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
 	"slices"
 )
+
+// ErrPrimaryTransaction просит продолжать обработку того же соединения до
+// commit или rollback основной реплики, не меняя время начала сверки.
+var ErrPrimaryTransaction = errors.New("primary account transaction in progress")
 
 type Stream string
 

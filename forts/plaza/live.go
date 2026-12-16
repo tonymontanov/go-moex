@@ -663,5 +663,17 @@ func (a *accountCheckReader) poll() (bool, error) {
 	if why != "" && why != EmptyVisibility {
 		return false, nil
 	}
-	return true, a.request.Confirm(s, why, funds, a.start)
+	return a.confirm(s, why, funds)
+}
+
+func (a *accountCheckReader) confirm(s Snapshot, why string, funds FundsSnapshot) (bool, error) {
+	if err := a.request.Context.Err(); err != nil {
+		return true, err
+	}
+	err := a.request.Confirm(s, why, funds, a.start)
+	// Пока первая реплика ждёт commit или rollback, сохраняем вторую подписку и исходный срок.
+	if err == ErrPrimaryTransaction {
+		return false, nil
+	}
+	return true, err
 }
