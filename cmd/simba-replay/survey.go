@@ -51,6 +51,7 @@ type surveyReport struct {
 	Instruments                       map[int32]*candidate
 }
 type fragmentSet struct {
+	session        uint32
 	id             int32
 	rpt            uint32
 	parts          [][]byte
@@ -169,7 +170,12 @@ func survey(args []string) error {
 			continue
 		}
 		a, b := snaps[0][id], snaps[1][id]
-		if len(a.parts) == 0 || len(a.parts) != len(b.parts) {
+		if len(a.parts) == 0 || len(b.parts) == 0 {
+			c.Result = "snapshot_incomplete"
+			continue
+		}
+		if len(a.parts) != len(b.parts) {
+			c.Result = "snapshot_mismatch"
 			continue
 		}
 		same := true
@@ -297,6 +303,13 @@ func (report *surveyReport) scan(r io.Reader, base byte) error {
 	inc, seen, snaps := report.inc, report.seen, report.snaps
 
 	var pending [2]fragmentSet
+	// До подтверждения сессии из ORDLOG или справочника держим полные
+	// снимки отдельно. Сам снимок не определяет сессию архива.
+	type earlySnapshot struct {
+		leg byte
+		set fragmentSet
+	}
+	var early []earlySnapshot
 
 	le := binary.LittleEndian
 	for total := 0; ; {
@@ -389,17 +402,21 @@ func (report *surveyReport) scan(r io.Reader, base byte) error {
 			if v, ok := m.Snapshot(); ok && group == base+1 {
 				q := &pending[leg]
 				if h.IsStartOfSnapshot() {
-					*q = fragmentSet{id: v.SecurityID, rpt: v.RptSeq, seq: seq - 1, watermark: v.LastMsgSeqNumProcessed}
+					*q = fragmentSet{session: v.ExchangeTradingSessionID, id: v.SecurityID, rpt: v.RptSeq, seq: seq - 1, watermark: v.LastMsgSeqNumProcessed}
 				}
-				if q.id != v.SecurityID || q.rpt != v.RptSeq || seq != q.seq+1 || v.LastMsgSeqNumProcessed != q.watermark || v.ExchangeTradingSessionID != report.Session {
+				if q.id != v.SecurityID || q.rpt != v.RptSeq || seq != q.seq+1 || v.LastMsgSeqNumProcessed != q.watermark || q.session == 0 || q.session == simba.NullUint32 || v.ExchangeTradingSessionID != q.session || report.Session != 0 && q.session != report.Session {
 					*q = fragmentSet{}
 					continue
 				}
 				q.seq = seq
 				q.parts = append(q.parts, raw)
 				if h.IsEndOfSnapshot() {
-					snaps[leg][v.SecurityID] = *q
-					report.get(v.SecurityID).Snapshots[leg]++
+					if report.Session == 0 {
+						early = append(early, earlySnapshot{leg, *q})
+					} else {
+						snaps[leg][v.SecurityID] = *q
+						report.get(v.SecurityID).Snapshots[leg]++
+					}
 					*q = fragmentSet{}
 				}
 			}
@@ -408,6 +425,17 @@ func (report *surveyReport) scan(r io.Reader, base byte) error {
 	}
 	if report.Session == 0 || report.First == 0 || report.Last-report.First > 500000 || report.Last == simba.NullUint32 {
 		return errors.New("нет ограниченного диапазона")
+	}
+	for i := len(early) - 1; i >= 0; i-- {
+		item := early[i]
+		set, leg := item.set, item.leg
+		if set.session != report.Session {
+			continue
+		}
+		report.get(set.id).Snapshots[leg]++
+		if _, newer := snaps[leg][set.id]; !newer {
+			snaps[leg][set.id] = set
+		}
 	}
 	report.Missing = int(report.Last-report.First+1) - len(inc)
 	return nil

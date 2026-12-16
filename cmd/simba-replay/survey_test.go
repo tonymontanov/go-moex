@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/binary"
 	"github.com/tonymontanov/go-moex/internal/simba"
 	"testing"
@@ -24,6 +25,30 @@ func TestQuoteNeedsCompleteTransaction(t *testing.T) {
 		p[6] &= ^byte(simba.FlagLastFragment)
 		if transactionEnd(p) {
 			t.Fatal("не последний фрагмент")
+		}
+	}
+}
+
+func TestSurveySnapshotBeforeSession(t *testing.T) {
+	le := binary.LittleEndian
+	for _, sid := range []uint32{7, 8} {
+		snap := append(replayWire(9, 99, 0, simba.TemplateOrderBookSnapshot), make([]byte, 19)...)
+		le.PutUint16(snap[4:], uint16(len(snap)))
+		le.PutUint16(snap[6:], simba.FlagLastFragment|simba.FlagStartOfSnapshot|simba.FlagEndOfSnapshot)
+		le.PutUint16(snap[16:], 16)
+		for i, n := range []uint32{42, 21, 3, sid} {
+			le.PutUint32(snap[24+i*4:], n)
+		}
+		snap[40] = 57
+		archive := replayArchive(snap, replayWire(21, 100, 7, 1))
+		archive[0] = 82
+		archive[12+len(snap)] = 82
+		r := surveyReport{Instruments: map[int32]*candidate{}}
+		if e := r.scan(bytes.NewReader(archive), 81); e != nil {
+			t.Fatal(e)
+		}
+		if r.Session != 7 || (r.get(42).Snapshots == [2]int{1, 1}) != (sid == 7) || (len(r.snaps[0][42].parts) > 0) != (sid == 7) {
+			t.Fatal(sid, r.Session, r.get(42).Snapshots)
 		}
 	}
 }
