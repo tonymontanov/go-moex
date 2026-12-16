@@ -67,3 +67,59 @@ func TestJournalUnmatchedAck(t *testing.T) {
 		t.Fatal("missing error")
 	}
 }
+
+type failJournalLine struct {
+	match string
+	skip  int
+}
+
+func (w *failJournalLine) Write(b []byte) (int, error) {
+	if strings.Contains(string(b), w.match) {
+		if w.skip == 0 {
+			return len(b) - 1, nil
+		}
+		w.skip--
+	}
+	return len(b), nil
+}
+
+func TestGuardedJournalRefusesWholeBatch(t *testing.T) {
+	for _, skip := range []int{0, 1} {
+		g := twimetest.New(t)
+		j := twime.NewGuardedJournal(&failJournalLine{"NewOrderSingle (", skip})
+		s, _ := dialTest(t, g, twime.Config{Journal: j, KeepaliveInterval: time.Minute})
+		g.Expect(twime.TemplateEstablish, time.Second)
+		if err := s.Send(t.Context(), nos(1), nos(2)); err != twime.ErrJournalBlocked {
+			t.Fatal(err)
+		}
+		if err := s.TrySend(twime.OrderReplaceRequest{ClOrdID: 3}); err != twime.ErrJournalBlocked {
+			t.Fatal(err)
+		}
+		if err := s.Send(t.Context(), twime.OrderCancelRequest{ClOrdID: 4, OrderID: 77, SecurityID: 305203, Account: "5000061"}); err != nil {
+			t.Fatal(err)
+		}
+		g.Expect(twime.TemplateOrderCancelRequest, time.Second)
+		if err := s.Terminate(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		g.Expect(twime.TemplateTerminate, time.Second)
+	}
+}
+
+func TestGuardedJournalRetainsReply(t *testing.T) {
+	g := twimetest.New(t)
+	j := twime.NewGuardedJournal(&failJournalLine{"NewOrderSingleResponse (", 0})
+	s, l := dialTest(t, g, twime.Config{Journal: j, KeepaliveInterval: time.Minute})
+	if err := s.Send(t.Context(), nos(1)); err != nil {
+		t.Fatal(err)
+	}
+	if reply, err := l.next(t, time.Second).NewOrderSingleResponse(); err != nil || reply.ClOrdID != 1 {
+		t.Fatal(err)
+	}
+	if err := s.TrySend(nos(2)); err != twime.ErrJournalBlocked {
+		t.Fatal(err)
+	}
+	if err := s.Terminate(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}

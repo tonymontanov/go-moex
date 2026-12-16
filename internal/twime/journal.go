@@ -12,6 +12,7 @@ import (
 // делает протокол непригодным для сдачи, но не превращает уже отправленную
 // команду в отказ и не мешает обработке ответа биржи.
 type Journal struct {
+	guarded   bool
 	mu        sync.Mutex
 	dst       io.Writer
 	stats     JournalStats
@@ -24,6 +25,28 @@ type JournalStats struct {
 }
 
 func NewJournal(dst io.Writer) *Journal { return &Journal{dst: dst} }
+
+var ErrJournalBlocked = errors.New("twime: journal failure before transport write")
+
+// NewGuardedJournal запрещает новые заявки и замены, если запись попытки
+// не удалась. Служебный обмен и отмены остаются доступны.
+func NewGuardedJournal(dst io.Writer) *Journal { return &Journal{dst: dst, guarded: true} }
+
+func (j *Journal) blocks(msgs []Marshaler) bool {
+	if !j.guarded || j.err == nil {
+		return false
+	}
+	for _, m := range msgs {
+		switch id := m.Template(); id {
+		case TemplateOrderCancelRequest, TemplateOrderIcebergCancelRequest, TemplateOrderMassCancelRequest, TemplateOrderMassCancelByBFLimitRequest:
+		default:
+			if IsTradingTemplate(id) {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 func (j *Journal) Status() (JournalStats, error) {
 	j.mu.Lock()

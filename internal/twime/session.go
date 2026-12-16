@@ -505,7 +505,11 @@ func (s *Session) writeLocked(msgs ...Marshaler) error {
 		// на сетевом вызове. При неполной записи весь журнал непригоден.
 		j.mu.Lock()
 		j.sent(s.wbuf, msgs)
+		blocked := j.blocks(msgs)
 		j.mu.Unlock()
+		if blocked {
+			return ErrJournalBlocked
+		}
 	}
 	n, err := s.conn.Write(s.wbuf)
 	if err == nil && n != len(s.wbuf) {
@@ -626,7 +630,7 @@ func (s *Session) writeApplication(msgs ...Marshaler) error {
 	}
 	err := s.writeLocked(msgs...)
 	s.writeMu.Unlock()
-	if err != nil {
+	if err != nil && err != ErrJournalBlocked {
 		s.fail(err)
 	}
 	return err

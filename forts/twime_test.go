@@ -412,3 +412,43 @@ func TestTWIMEConfigValidation(t *testing.T) {
 		t.Fatalf("8-char account: %v", err)
 	}
 }
+
+func TestTWIMECloseOwnsLoginUntilTerminate(t *testing.T) {
+	g := twimetest.New(t)
+	c := newTWIMEClient(t, g, nil)
+	waiting, release := make(chan struct{}), make(chan struct{})
+	g.SetScript(func(_ *twimetest.Gateway, f twime.Frame) bool {
+		if f.Template() == twime.TemplateTerminate {
+			close(waiting)
+			<-release
+		}
+		return false
+	})
+	done := make(chan error, 1)
+	go func() { done <- c.Close() }()
+	select {
+	case <-waiting:
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("нет Terminate")
+	}
+	c.twimeMu.Lock()
+	owned := c.twimeLeg != nil
+	c.twimeMu.Unlock()
+	state := c.TWIMEState()
+	if !state.Closing || state.Connected || state.InitialNext == 0 || c.Connect(t.Context()) == nil || c.twime().sess != nil {
+		t.Error("во время Terminate разрешена работа с логином", state)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if !owned {
+		t.Fatal("логин освобождён до завершения Terminate")
+	}
+	c.twimeMu.Lock()
+	defer c.twimeMu.Unlock()
+	if c.twimeNextSeq == 0 || c.twimeLeg != nil {
+		t.Fatal("Close вернулся до сохранения курсора")
+	}
+}

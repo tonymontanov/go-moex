@@ -6,6 +6,10 @@ module addition, refactor) per project convention — see repository root
 "why is this weird" questions are answered here rather than re-litigated
 in code comments.
 
+## 16 декабря 2026 — закрытие TWIME и защита записи попытки
+
+TestTWIMECloseOwnsLoginUntilTerminate воспроизвёл преждевременное освобождение логина при задержке Terminate. Теперь Close ждёт сохранения курсора, Connect отказывает во время закрытия, у каждой сессии свои ожидания ответов. TWIMEState описывает локальный транспорт. В NewGuardedTWIMEJournal отказ записи до отправки блокирует всю пачку с созданием или заменой через ErrTWIMEJournalBlocked. Отмены и ответы остаются доступны. Прежний NewTWIMEJournal сохраняет семантику необязательного протокола. Обработаны ошибки Write, гарантия записи на диск зависит от writer. Повтор go test -race ./... и vet прошёл. В первом прогоне был таймаут локального ASTS TestStoredSessionAcrossConnections.
+
 ## 16 декабря 2026 — подписка на обе линии SIMBA
 
 forts.ReceiveSIMBA принимает четыре пары каналов через SSM, копирует пакет и сохраняет роль, линию, время приёма до очереди. При отказе любой подписки или переполнении отозвать результат. На тестовом узле проверены обе конфигурации SpectraTestFeeds через cmd/simba-receive -stand t0 или t1 -interface moex-t1 -duration 65s. Опция -frames записывает двоичный поток для ядра, статистика в stderr. После 16:00 получены все восемь потоков на каждом полигоне. Сам факт приёма не доказывает актуальность книги.

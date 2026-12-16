@@ -266,12 +266,15 @@ func (c *Client) Close() error {
 
 	c.twimeMu.Lock()
 	leg := c.twimeLeg
-	c.twimeLeg = nil
+	if leg != nil {
+		leg.closing = true
+	}
 	c.twimeMu.Unlock()
 	if leg != nil {
 		if terr := leg.close(); terr != nil && err == nil {
 			err = terr
 		}
+		<-leg.retired
 	}
 	return err
 }
@@ -294,7 +297,7 @@ func (c *Client) twime() *twimeLeg {
 	}
 	c.twimeMu.Lock()
 	defer c.twimeMu.Unlock()
-	if c.twimeLeg == nil {
+	if c.twimeLeg == nil || c.twimeLeg.closing {
 		return &twimeLeg{c: c}
 	}
 	return c.twimeLeg
