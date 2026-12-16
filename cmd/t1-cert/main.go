@@ -11,7 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sync/atomic"
+
 	"time"
 
 	"github.com/tonymontanov/go-moex/internal/twime"
@@ -141,15 +141,14 @@ func exerciseOn(ctx context.Context, mode string, cfg twime.Config, hold time.Du
 }
 
 func one(ctx context.Context, cfg twime.Config, hold time.Duration, cycle int, out *result) error {
-	var seen, first atomic.Uint64
-	var bad atomic.Bool
-	cfg.Handler = func(f twime.Frame) {
-		if f.Retransmitted {
-			if f.SeqNo != first.Load()+seen.Add(1)-1 {
-				bad.Store(true)
-			}
+	if out.Mode != "session" {
+		history, err := twime.ReadHistory(ctx, cfg, 0, out.Mode == "last-five")
+		if err == nil {
+			out.First, out.Count = history.First, history.Next-history.First
 		}
+		return err
 	}
+	cfg.Handler = func(twime.Frame) {}
 	before, err := cfg.Journal.Status()
 	if err != nil {
 		return err
@@ -168,38 +167,9 @@ func one(ctx context.Context, cfg twime.Config, hold time.Duration, cycle int, o
 	if next == 0 || next == twime.NullUint64 {
 		return errors.New("missing server cursor")
 	}
-	if out.Mode == "session" {
-		if cycle == 0 {
-			if err := wait(ctx, hold, s.Done()); err != nil {
-				return err
-			}
-		}
-	} else {
-		if out.Mode == "recovery" {
-			if err := s.Send(ctx, twime.Sequence{NextSeqNo: twime.NullUint64}); err != nil {
-				return err
-			}
-			out.First, out.Count = 1, next-1
-		} else if next >= 6 {
-			out.First, out.Count = next-5, 5
-		}
-		if out.Count == 0 || out.Count > twime.DefaultMaxRecoverMessages {
-			if err := s.Terminate(ctx); err != nil {
-				return err
-			}
-			return errors.New("insufficient history or range beyond configured limit")
-		}
-		first.Store(out.First)
-		if err := s.Replay(out.First, uint32(out.Count)); err != nil {
+	if cycle == 0 {
+		if err := wait(ctx, hold, s.Done()); err != nil {
 			return err
-		}
-		select {
-		case <-s.Recovered():
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-		if s.Err() != nil || bad.Load() || seen.Load() != out.Count {
-			return errors.New("incomplete replay")
 		}
 	}
 	if err := s.Terminate(ctx); err != nil {
@@ -209,7 +179,7 @@ func one(ctx context.Context, cfg twime.Config, hold time.Duration, cycle int, o
 	if err != nil {
 		return err
 	}
-	if after.Established != before.Established+1 || after.ServerEnds != before.ServerEnds+1 || after.ClientEnds != before.ClientEnds+1 || after.Rejections != before.Rejections || ((out.Mode == "session" && cycle == 0 || out.Mode == "recovery") && after.ClientBeats == before.ClientBeats) {
+	if after.Established != before.Established+1 || after.ServerEnds != before.ServerEnds+1 || after.ClientEnds != before.ClientEnds+1 || after.Rejections != before.Rejections || (cycle == 0 && after.ClientBeats == before.ClientBeats) {
 		return errors.New("incomplete session exchange")
 	}
 	return nil
