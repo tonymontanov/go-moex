@@ -55,6 +55,13 @@ func main() {
 		os.Exit(2)
 	}
 	var sub string = os.Args[1]
+	if sub == "pair" {
+		if err := pair(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if sub == "survey" {
 		if err := survey(os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
