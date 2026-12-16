@@ -349,3 +349,81 @@ func TestBatchComparesInterior(t *testing.T) {
 		}
 	}
 }
+
+func TestReplayPrefix(t *testing.T) {
+	a := replayWire(8, 101, simba.NullUint32, 1)
+	b := replayWire(9, 112, simba.NullUint32, 1)
+	g := replayGap{seq: 8, end: 8, session: 11, to: 112, snapshot: 110, boundaries: [2][]byte{nil, b}}
+	if v, e := g.checkPrefix([][]byte{a, b}); e != nil || len(v) != 2 {
+		t.Fatal(v, e)
+	}
+	for _, at := range []int{0, 4, 6, 8, 16, 24, 28, 30, 32, 34} {
+		bad := bytes.Clone(a)
+		bad[at] ^= 128
+		if _, e := g.checkPrefix([][]byte{bad, b}); e == nil {
+			t.Error(at)
+		}
+	}
+	if _, e := g.checkPrefix([][]byte{a, a}); e == nil {
+		t.Fatal("нет правой границы")
+	}
+	g.snapshot = 99
+	if _, e := g.checkPrefix([][]byte{a, b}); e == nil {
+		t.Fatal("граница после снимка")
+	}
+}
+
+func TestBRPrefix(t *testing.T) {
+	path := os.Getenv("SPECTRA_BR_20261216_t0")
+	if path == "" {
+		t.Skip("нет архива BR")
+	}
+	f, e := os.Open(path)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer f.Close()
+	g, e := scanPrefix(f, 100, 5323998, 2632390, 2632392)
+	if e != nil || g.session != 11706 || g.to != 1797435956222208900 || g.snapshot != 1797436050517692529 {
+		t.Fatal(g, e)
+	}
+}
+
+func TestBRPrefixProof(t *testing.T) {
+	dir := os.Getenv("SPECTRA_BR_PREFIX_20261216")
+	if dir == "" {
+		t.Skip("нет архива Replay")
+	}
+	f, e := os.Open(filepath.Join(dir, "window.frames"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer f.Close()
+	report := surveyReport{Instruments: map[int32]*candidate{}}
+	if e = report.scan(f, 100); e != nil {
+		t.Fatal(e)
+	}
+	proof := filepath.Join(dir, "prefix")
+	packets, e := report.loadPrefix(proof)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if report.First != 2632393 || len(packets) != len(report.inc)+3 || report.inc[2632390] != nil {
+		t.Fatal("исходный UDP изменён")
+	}
+	row := report.Instruments[5323998]
+	snapshot := report.snaps[0][row.ID]
+	if got := checkBook(row, snapshot, packets, report.Last); got != "no_two_sides" {
+		t.Fatal(got)
+	}
+	broken := filepath.Join(t.TempDir(), "proof")
+	if e = os.CopyFS(broken, os.DirFS(proof)); e != nil {
+		t.Fatal(e)
+	}
+	if e = os.WriteFile(filepath.Join(broken, "2632393", "secondary.packet"), packets[2632392], 0600); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = report.loadPrefix(broken); e == nil {
+		t.Fatal("подмена правой границы")
+	}
+}

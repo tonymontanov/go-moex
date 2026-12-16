@@ -20,6 +20,7 @@ import (
 
 // Сравнение тестовых полигонов. Не является разрешением на торговлю.
 type candidate struct {
+	PrefixPackets                              int `json:",omitempty"`
 	terms                                      [2]surveyTerms
 	Terms                                      *surveyTerms `json:",omitempty"`
 	ID                                         int32
@@ -38,6 +39,9 @@ type candidate struct {
 	BookTimeNS                                 uint64
 }
 type surveyReport struct {
+	inc                               map[uint32][]byte
+	seen                              map[uint32]byte
+	snaps                             [2]map[int32]fragmentSet
 	Stand                             string
 	Session                           uint32
 	First, Last                       uint32
@@ -56,6 +60,7 @@ func survey(args []string) error {
 	fs := flag.NewFlagSet("survey", flag.ContinueOnError)
 	stand := fs.String("stand", "", "t0 или t1")
 	path := fs.String("frames", "", "публичная запись")
+	prefix := fs.String("prefix", "", "отдельное подтверждение начала окна с правой границей")
 	proof := fs.String("proof", "", "каталог результатов simba-stream")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -71,127 +76,11 @@ func survey(args []string) error {
 	defer f.Close()
 	r := bufio.NewReader(f)
 	report := surveyReport{Stand: *stand, Instruments: map[int32]*candidate{}}
-	get := func(id int32) *candidate {
-		if report.Instruments[id] == nil {
-			report.Instruments[id] = &candidate{ID: id}
-		}
-		return report.Instruments[id]
+	if err := report.scan(r, base); err != nil {
+		return err
 	}
-	inc := map[uint32][]byte{}
-	seen := map[uint32]byte{}
-	var pending [2]fragmentSet
-	snaps := [2]map[int32]fragmentSet{{}, {}}
+	inc, snaps := report.inc, report.snaps
 	le := binary.LittleEndian
-	for total := 0; ; {
-		var head [12]byte
-		if _, err := io.ReadFull(r, head[:]); err == io.EOF {
-			break
-		} else if err != nil {
-			return err
-		}
-		group, leg := head[0], head[1]-'A'
-		size := int(le.Uint16(head[2:]))
-		total += size + 12
-		if group < base || group > base+3 || leg > 1 || total > 65<<20 || size < 24 {
-			return errors.New("контур или размер архива")
-		}
-		raw := make([]byte, size)
-		if _, err := io.ReadFull(r, raw); err != nil {
-			return err
-		}
-		if le.Uint64(head[4:]) < report.EndNS {
-			return errors.New("время приёма убывает")
-		}
-		report.EndNS = le.Uint64(head[4:])
-		p, err := simba.ParsePacket(raw, simba.SchemaVersion10)
-		if err != nil {
-			return err
-		}
-		h := p.Header()
-		seq := h.MsgSeqNum
-		if group == base {
-			if prev := inc[seq]; prev != nil && !bytes.Equal(prev, raw) {
-				return errors.New("расхождение UDP")
-			}
-			if seen[seq]&(1<<leg) != 0 {
-				continue
-			}
-			seen[seq] |= 1 << leg
-			if leg == 0 {
-				report.A++
-			} else {
-				report.B++
-			}
-			if inc[seq] != nil {
-				continue
-			}
-			inc[seq] = raw
-			if report.Session == 0 || report.First == 0 || seq < report.First {
-				report.First = seq
-			}
-			if seq > report.Last {
-				report.Last = seq
-			}
-			if ih, ok := p.Incremental(); ok {
-				if ih.TransactTime > h.SendingTime {
-					report.Inverted++
-				}
-				if ih.ExchangeTradingSessionID != simba.NullUint32 {
-					if report.Session != 0 && report.Session != ih.ExchangeTradingSessionID {
-						return errors.New("смена сессии")
-					}
-					report.Session = ih.ExchangeTradingSessionID
-				}
-			}
-		}
-		for {
-			m, ok, err := p.Next()
-			if err != nil {
-				return err
-			}
-			if !ok {
-				break
-			}
-			if v, ok := m.SecurityDefinitionView(); ok && group == base+2 {
-				c := get(v.SecurityID())
-				if c.Symbol != "" && (c.Symbol != string(v.Symbol()) || c.Alt != string(v.SecurityAltID())) {
-					return errors.New("смена инструмента")
-				}
-				if report.Session == 0 {
-					report.Session = uint32(v.ExchangeTradingSessionID())
-				}
-				if v.ExchangeTradingSessionID() <= 0 || uint32(v.ExchangeTradingSessionID()) != report.Session {
-					return errors.New("чужой справочник")
-				}
-				c.Symbol, c.Alt, c.Status = string(v.Symbol()), string(v.SecurityAltID()), v.TradingStatus().String()
-				c.Definitions[leg]++
-				c.terms[leg] = definitionTerms(v)
-				c.MarginBuy, c.MarginSell, c.Tick = v.InitialMarginOnBuy(), v.InitialMarginOnSell(), v.MinPriceIncrement()
-			}
-			if v, ok := m.Snapshot(); ok && group == base+1 {
-				q := &pending[leg]
-				if h.IsStartOfSnapshot() {
-					*q = fragmentSet{id: v.SecurityID, rpt: v.RptSeq, seq: seq - 1, watermark: v.LastMsgSeqNumProcessed}
-				}
-				if q.id != v.SecurityID || q.rpt != v.RptSeq || seq != q.seq+1 || v.LastMsgSeqNumProcessed != q.watermark || v.ExchangeTradingSessionID != report.Session {
-					*q = fragmentSet{}
-					continue
-				}
-				q.seq = seq
-				q.parts = append(q.parts, raw)
-				if h.IsEndOfSnapshot() {
-					snaps[leg][v.SecurityID] = *q
-					get(v.SecurityID).Snapshots[leg]++
-					*q = fragmentSet{}
-				}
-			}
-
-		}
-	}
-	if report.Session == 0 || report.First == 0 || report.Last-report.First > 500000 || report.Last == simba.NullUint32 {
-		return errors.New("нет ограниченного диапазона")
-	}
-	report.Missing = int(report.Last-report.First+1) - len(inc)
 	if *proof != "" {
 		paths, err := filepath.Glob(filepath.Join(*proof, "*", "*", "verified-at"))
 		if err != nil {
@@ -245,13 +134,13 @@ func survey(args []string) error {
 			}
 
 			if v, ok := m.OrderExecution(); ok {
-				get(v.SecurityID).Executions++
+				report.get(v.SecurityID).Executions++
 			}
 			if prices, ok := m.BestPrices(); ok {
 				for i := 0; i < prices.Len(); i++ {
 					v := prices.Entry(i)
 					if v.MktBidPx > 0 && v.MktOfferPx > v.MktBidPx && v.MktOfferPx != simba.NullDecimalMantissa && v.MktBidSize > 0 && v.MktOfferSize > 0 {
-						c := get(v.SecurityID)
+						c := report.get(v.SecurityID)
 						c.Quotes++
 						c.LastQuoteNS = h.SendingTime
 						c.LastQuoteSeq = n
@@ -260,6 +149,13 @@ func survey(args []string) error {
 				}
 			}
 
+		}
+	}
+	var recovered map[uint32][]byte
+	if *prefix != "" {
+		recovered, err = report.loadPrefix(*prefix)
+		if err != nil {
+			return err
 		}
 	}
 	for id, c := range report.Instruments {
@@ -286,7 +182,12 @@ func survey(args []string) error {
 			continue
 		}
 		c.Watermark = a.watermark
-		c.Result = checkBook(c, a, inc, report.Last)
+		if recovered != nil && a.watermark < report.First && recovered[a.watermark] != nil {
+			c.PrefixPackets = int(report.First - a.watermark)
+			c.Result = checkBook(c, a, recovered, report.Last)
+		} else {
+			c.Result = checkBook(c, a, inc, report.Last)
+		}
 	}
 	report.CheckedNS = uint64(time.Now().UnixNano())
 	return json.NewEncoder(os.Stdout).Encode(report)
@@ -380,4 +281,132 @@ func transactionEnd(raw []byte) bool {
 			return true
 		}
 	}
+}
+
+func (report *surveyReport) get(id int32) *candidate {
+	if report.Instruments[id] == nil {
+		report.Instruments[id] = &candidate{ID: id}
+	}
+	return report.Instruments[id]
+}
+func (report *surveyReport) scan(r io.Reader, base byte) error {
+	report.inc = map[uint32][]byte{}
+	report.seen = map[uint32]byte{}
+	report.snaps = [2]map[int32]fragmentSet{{}, {}}
+	inc, seen, snaps := report.inc, report.seen, report.snaps
+
+	var pending [2]fragmentSet
+
+	le := binary.LittleEndian
+	for total := 0; ; {
+		var head [12]byte
+		if _, err := io.ReadFull(r, head[:]); err == io.EOF {
+			break
+		} else if err != nil {
+			return err
+		}
+		group, leg := head[0], head[1]-'A'
+		size := int(le.Uint16(head[2:]))
+		total += size + 12
+		if group < base || group > base+3 || leg > 1 || total > 65<<20 || size < 24 {
+			return errors.New("контур или размер архива")
+		}
+		raw := make([]byte, size)
+		if _, err := io.ReadFull(r, raw); err != nil {
+			return err
+		}
+		if le.Uint64(head[4:]) < report.EndNS {
+			return errors.New("время приёма убывает")
+		}
+		report.EndNS = le.Uint64(head[4:])
+		p, err := simba.ParsePacket(raw, simba.SchemaVersion10)
+		if err != nil {
+			return err
+		}
+		h := p.Header()
+		seq := h.MsgSeqNum
+		if group == base {
+			if prev := inc[seq]; prev != nil && !bytes.Equal(prev, raw) {
+				return errors.New("расхождение UDP")
+			}
+			if seen[seq]&(1<<leg) != 0 {
+				continue
+			}
+			seen[seq] |= 1 << leg
+			if leg == 0 {
+				report.A++
+			} else {
+				report.B++
+			}
+			if inc[seq] != nil {
+				continue
+			}
+			inc[seq] = raw
+			if report.First == 0 || seq < report.First {
+				report.First = seq
+			}
+			if seq > report.Last {
+				report.Last = seq
+			}
+			if ih, ok := p.Incremental(); ok {
+				if ih.TransactTime > h.SendingTime {
+					report.Inverted++
+				}
+				if ih.ExchangeTradingSessionID != simba.NullUint32 {
+					if report.Session != 0 && report.Session != ih.ExchangeTradingSessionID {
+						return errors.New("смена сессии")
+					}
+					report.Session = ih.ExchangeTradingSessionID
+				}
+			}
+		}
+		for {
+			m, ok, err := p.Next()
+			if err != nil {
+				return err
+			}
+			if !ok {
+				break
+			}
+			if v, ok := m.SecurityDefinitionView(); ok && group == base+2 {
+				c := report.get(v.SecurityID())
+				if c.Symbol != "" && (c.Symbol != string(v.Symbol()) || c.Alt != string(v.SecurityAltID())) {
+					return errors.New("смена инструмента")
+				}
+				if report.Session == 0 {
+					report.Session = uint32(v.ExchangeTradingSessionID())
+				}
+				if v.ExchangeTradingSessionID() <= 0 || uint32(v.ExchangeTradingSessionID()) != report.Session {
+					return errors.New("чужой справочник")
+				}
+				c.Symbol, c.Alt, c.Status = string(v.Symbol()), string(v.SecurityAltID()), v.TradingStatus().String()
+				c.Definitions[leg]++
+				c.terms[leg] = definitionTerms(v)
+				c.MarginBuy, c.MarginSell, c.Tick = v.InitialMarginOnBuy(), v.InitialMarginOnSell(), v.MinPriceIncrement()
+			}
+			if v, ok := m.Snapshot(); ok && group == base+1 {
+				q := &pending[leg]
+				if h.IsStartOfSnapshot() {
+					*q = fragmentSet{id: v.SecurityID, rpt: v.RptSeq, seq: seq - 1, watermark: v.LastMsgSeqNumProcessed}
+				}
+				if q.id != v.SecurityID || q.rpt != v.RptSeq || seq != q.seq+1 || v.LastMsgSeqNumProcessed != q.watermark || v.ExchangeTradingSessionID != report.Session {
+					*q = fragmentSet{}
+					continue
+				}
+				q.seq = seq
+				q.parts = append(q.parts, raw)
+				if h.IsEndOfSnapshot() {
+					snaps[leg][v.SecurityID] = *q
+					report.get(v.SecurityID).Snapshots[leg]++
+					*q = fragmentSet{}
+				}
+			}
+
+		}
+	}
+	if report.Session == 0 || report.First == 0 || report.Last-report.First > 500000 || report.Last == simba.NullUint32 {
+		return errors.New("нет ограниченного диапазона")
+	}
+	report.Missing = int(report.Last-report.First+1) - len(inc)
+	return nil
 }

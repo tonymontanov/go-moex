@@ -22,6 +22,7 @@ import (
 
 // Границы пропуска в публичном архиве SPECTRA Т1, ORDERS-LOG A/B.
 type replayGap struct {
+	snapshot          uint64
 	seq, end, session uint32
 	from, to          uint64
 	boundaries        [2][]byte
@@ -29,6 +30,7 @@ type replayGap struct {
 
 func fetch(args []string) error {
 	flags := flag.NewFlagSet("fetch", flag.ContinueOnError)
+	prefix := flags.Int64("prefix-instrument", 0, "восстановить начало от полного снимка SecurityID до первой пары UDP")
 	t0 := flags.Bool("t0", false, "группы 100–103 Т0 и два фиксированных сервера через moex-t1")
 	batch := flags.Bool("batch", false, "сверить также все имеющиеся UDP внутри интервала, сохранить только пропуски")
 	verifyRange := flags.Bool("verify-range", false, "запросить также обоих соседей и сверить с UDP")
@@ -92,7 +94,15 @@ func fetch(args []string) error {
 		}
 		inside = make(map[uint32][]byte)
 	}
-	gap, err := scanBatch(bufio.NewReader(f), group, uint32(*seq), uint32(*end), *verifyRange, ranged, inside)
+	var gap replayGap
+	if *prefix != 0 {
+		if *prefix < 1 || *prefix > math.MaxInt32 || !ranged || !*verifyRange || *batch {
+			return errors.New("начало требует SecurityID и проверяемый интервал")
+		}
+		gap, err = scanPrefix(bufio.NewReader(f), group, int32(*prefix), uint32(*seq), uint32(*end))
+	} else {
+		gap, err = scanBatch(bufio.NewReader(f), group, uint32(*seq), uint32(*end), *verifyRange, ranged, inside)
+	}
 	if err != nil {
 		return err
 	}
@@ -309,7 +319,9 @@ func (gap replayGap) request(addr netip.AddrPort, dial *net.Dialer) ([][]byte, e
 	defer cancel()
 	client := simba.ReplayClient{Dialer: dial, Addr: addr.String(), Version: simba.SchemaVersion10}
 	first, last := gap.seq, gap.end
-	if gap.boundaries[0] != nil {
+	if gap.snapshot != 0 {
+		last++
+	} else if gap.boundaries[0] != nil {
 		first--
 		last++
 	}
@@ -324,6 +336,9 @@ func (gap replayGap) request(addr netip.AddrPort, dial *net.Dialer) ([][]byte, e
 	}
 	if res.Packets != int(last-first+1) || res.FirstSeq != first || res.LastSeq != last || len(packets) != res.Packets {
 		return nil, fmt.Errorf("%s: неверный диапазон ответа", addr)
+	}
+	if gap.snapshot != 0 {
+		return gap.checkPrefix(packets)
 	}
 	if gap.boundaries[0] != nil && (!bytes.Equal(packets[0], gap.boundaries[0]) || !bytes.Equal(packets[len(packets)-1], gap.boundaries[1])) {
 		return nil, fmt.Errorf("%s: границы Replay не совпадают с UDP", addr)
