@@ -192,3 +192,29 @@ func TestExplicitPosition(t *testing.T) {
 		t.Fatal("незавершённый снимок")
 	}
 }
+
+func TestVisiblePositions(t *testing.T) {
+	s, why := recorded(t).Snapshot()
+	if why != "" {
+		t.Fatal(why)
+	}
+	s.LatestEventSession = 11764
+	one := Row{ID: 1, Rev: 7, Instrument: 222, Quantity: 0, openingKnown: true}
+	two := Row{ID: 2, Rev: 9, Instrument: 333, Quantity: -4, openingKnown: true, tradeOpening: -2, calendarOpening: -1}
+	s.Positions = []Row{two, one}
+	all, e := s.VisiblePositions()
+	if e != nil || len(all) != 2 || all[0].Instrument != 222 || all[1].Current != -4 || all[1].TradeOpening != -2 || all[1].CalendarOpening != -1 || s.Positions[0] != two {
+		t.Fatal(e, all)
+	}
+	for _, change := range []func(*Snapshot){
+		func(s *Snapshot) { s.Positions = nil }, func(s *Snapshot) { s.complete = false }, func(s *Snapshot) { s.Positions[1].Instrument = 333 },
+		func(s *Snapshot) { s.Positions[0].openingKnown = false }, func(s *Snapshot) { s.Positions[0].Session = 11763 }, func(s *Snapshot) { s.Positions[1].Removed = true },
+	} {
+		v := s
+		v.Positions = []Row{two, one}
+		change(&v)
+		if rows, e := v.VisiblePositions(); e == nil || rows != nil {
+			t.Fatal("неполный набор")
+		}
+	}
+}

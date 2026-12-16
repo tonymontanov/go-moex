@@ -460,3 +460,27 @@ func (r *Replica) checkPositions(s *streamState) error {
 	}
 	return nil
 }
+
+// VisiblePositions возвращает все явные остатки клиентского кода на одной
+// границе POS. Сортировка по инструменту делает результат воспроизводимым.
+// Отсутствие строки не доказывает ноль, покрытие других разделов неизвестно.
+func (s Snapshot) VisiblePositions() ([]PositionQuantities, error) {
+	c := s.Cursors[Positions]
+	if !s.complete || s.Account == "" || s.LatestEventSession <= 0 || !c.Online || c.Life <= 0 || len(s.Positions) == 0 {
+		return nil, errors.New("no explicit position set")
+	}
+	out := make([]PositionQuantities, 0, len(s.Positions))
+	for _, r := range s.Positions {
+		if r.Instrument <= 0 || r.Removed || !r.openingKnown || r.Rev <= 0 || r.Session != 0 && r.Session != s.LatestEventSession {
+			return nil, errors.New("incomplete position set")
+		}
+		out = append(out, PositionQuantities{Session: s.LatestEventSession, Instrument: r.Instrument, Life: c.Life, Revision: r.Rev, Current: r.Quantity, TradeOpening: r.tradeOpening, CalendarOpening: r.calendarOpening})
+	}
+	slices.SortFunc(out, func(a, b PositionQuantities) int { return cmp.Compare(a.Instrument, b.Instrument) })
+	for i := 1; i < len(out); i++ {
+		if out[i-1].Instrument == out[i].Instrument {
+			return nil, errors.New("duplicate position instrument")
+		}
+	}
+	return out, nil
+}
