@@ -201,7 +201,7 @@ func (a *AccountGateway) handle(g *Gateway, f twime.Frame) bool {
 }
 
 // FillRemaining моделирует исполнение между запросами клиента. Снимок
-// имитатора поддерживает одну сделку, прежнюю сделку не перезаписываем.
+// сохраняет предыдущие сделки, включая вход перед адресным выходом.
 func (a *AccountGateway) FillRemaining(expected WorkingOrder) bool {
 	return a.fill(expected, expected.Remaining, false)
 }
@@ -222,7 +222,7 @@ func (a *AccountGateway) fill(expected WorkingOrder, qty int64, repeatFirst bool
 	defer a.mu.Unlock()
 	current, ok := a.workingLocked(expected.OrderID)
 	row, active := a.active[expected.OrderID]
-	if !ok || !active || qty <= 0 || qty > current.Remaining || current != expected || row.Remaining != current.Remaining || row.ExtID != current.Link || len(a.deals) != 0 || a.fillOne {
+	if !ok || !active || qty <= 0 || qty > current.Remaining || current != expected || row.Remaining != current.Remaining || row.ExtID != current.Link || (repeatFirst && len(a.deals) != 0) || a.fillOne {
 		return false
 	}
 	price, err := decimal.NewFromString(row.Price)

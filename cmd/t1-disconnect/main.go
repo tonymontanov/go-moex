@@ -27,6 +27,8 @@ type request struct {
 	Expires int64
 }
 type message struct {
+	Deal                    int64
+	Remaining               uint32
 	Code                    int32
 	Kind                    string
 	Client                  uint64
@@ -52,6 +54,9 @@ func decode(f twime.Frame) (message, bool) {
 	case twime.TemplateNewOrderSingleResponse:
 		r, err := twime.DecodeNewOrderSingleResponse(f.Body)
 		return message{Kind: "new", Client: r.ClOrdID, Order: r.OrderID, Session: r.TradingSessionID, Link: r.ClOrdLinkID, Security: r.SecurityID, Price: r.Price, Quantity: r.OrderQty, Side: r.Side}, err == nil
+	case twime.TemplateExecutionSingleReport:
+		r, err := twime.DecodeExecutionSingleReport(f.Body)
+		return message{Kind: "fill", Client: r.ClOrdID, Order: r.OrderID, Deal: r.TrdMatchID, Session: r.TradingSessionID, Link: r.ClOrdLinkID, Security: r.SecurityID, Price: r.LastPx, Quantity: r.LastQty, Remaining: r.OrderQty, Side: r.Side}, err == nil
 	case twime.TemplateOrderCancelResponse:
 		r, err := twime.DecodeOrderCancelResponse(f.Body)
 		return message{Kind: "cancel", Client: r.ClOrdID, Order: r.OrderID, Session: r.TradingSessionID, Link: r.ClOrdLinkID, Quantity: r.OrderQty, COD: r.Flags.Has(twime.FlagCOD)}, err == nil
@@ -125,7 +130,7 @@ func exchange(mode string, reader io.Reader, writer io.Writer, login string, dia
 					return err
 				}
 				if req.Order == 0 && v.Client == req.Client && (v.Kind == "new" || v.Kind == "reject") ||
-					req.Order > 0 && v.Order == req.Order && v.Session == req.Session && v.Kind == "cancel" {
+					req.Order > 0 && v.Order == req.Order && v.Session == req.Session && (v.Kind == "cancel" || v.Kind == "fill" && v.Remaining == 0) {
 					return nil
 				}
 			case <-s.Done():
