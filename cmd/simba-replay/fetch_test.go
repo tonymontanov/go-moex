@@ -323,3 +323,29 @@ func TestSeparateTestGroups(t *testing.T) {
 		}
 	}
 }
+
+func TestBatchComparesInterior(t *testing.T) {
+	a, b, c, d, e := replayWire(20, 99, 7, 1), replayWire(21, 100, 7, 1), replayWire(22, 101, 7, 1), replayWire(23, 103, 7, 1), replayWire(24, 104, 7, 1)
+	left, right := replayArchive(a, c), replayArchive(c, e)
+	input := filepath.Join(t.TempDir(), "frames")
+	if err := os.WriteFile(input, append(left, right[len(right)/2:]...), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, center := range [][]byte{c, replayWire(22, 102, 7, 1)} {
+		out := filepath.Join(t.TempDir(), "proofs")
+		x, dx := serveReplayRange(t, 20, 24, a, b, center, d, e)
+		y, dy := serveReplayRange(t, 20, 24, a, b, center, d, e)
+		err := fetch([]string{"-frames", input, "-seq", "21", "-end-seq", "23", "-batch", "-verify-range", "-primary", x, "-secondary", y, "-out", out})
+		if ex, ey := <-dx, <-dy; ex != nil || ey != nil {
+			t.Fatal(ex, ey)
+		}
+		dirs, stat := os.ReadDir(out)
+		if bytes.Equal(center, c) {
+			if err != nil || stat != nil || len(dirs) != 2 || dirs[0].Name() != "21" || dirs[1].Name() != "23" {
+				t.Fatal(dirs, err, stat)
+			}
+		} else if err == nil || !os.IsNotExist(stat) {
+			t.Fatal("не подтверждено UDP")
+		}
+	}
+}

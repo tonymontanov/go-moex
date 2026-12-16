@@ -30,6 +30,7 @@ type replayGap struct {
 func fetch(args []string) error {
 	flags := flag.NewFlagSet("fetch", flag.ContinueOnError)
 	t0 := flags.Bool("t0", false, "группы 100–103 Т0 и два фиксированных сервера через moex-t1")
+	batch := flags.Bool("batch", false, "сверить также все имеющиеся UDP внутри интервала, сохранить только пропуски")
 	verifyRange := flags.Bool("verify-range", false, "запросить также обоих соседей и сверить с UDP")
 	frames := flags.String("frames", "", "публичный frames.raw с исходными пакетами A/B")
 	seq := flags.Uint64("seq", 0, "первый пропущенный номер ORDERS-LOG Incremental")
@@ -84,7 +85,14 @@ func fetch(args []string) error {
 	if *end < *seq || *end >= math.MaxUint32 || *end-*seq >= 64 || ranged && !*verifyRange {
 		return errors.New("интервал требует -verify-range и от 1 до 64 пропущенных номеров с соседями")
 	}
-	gap, err := scanGroup(bufio.NewReader(f), group, uint32(*seq), uint32(*end), *verifyRange, ranged)
+	var inside map[uint32][]byte
+	if *batch {
+		if !ranged || !*verifyRange {
+			return errors.New("batch требует проверяемый диапазон")
+		}
+		inside = make(map[uint32][]byte)
+	}
+	gap, err := scanBatch(bufio.NewReader(f), group, uint32(*seq), uint32(*end), *verifyRange, ranged, inside)
 	if err != nil {
 		return err
 	}
@@ -100,6 +108,9 @@ func fetch(args []string) error {
 		return err
 	}
 	for i := range p {
+		if udp := inside[gap.seq+uint32(i)]; udp != nil && !bytes.Equal(udp, p[i]) {
+			return errors.New("Replay расходится с UDP внутри интервала")
+		}
 		if !bytes.Equal(p[i], q[i]) {
 			return errors.New("серверы вернули разные пакеты")
 		}
@@ -115,6 +126,9 @@ func fetch(args []string) error {
 	}
 	defer os.RemoveAll(stage)
 	for i, packet := range p {
+		if inside[gap.seq+uint32(i)] != nil {
+			continue
+		}
 		dir := stage
 		if ranged {
 			dir = filepath.Join(stage, fmt.Sprint(gap.seq+uint32(i)))
@@ -144,6 +158,9 @@ func scanReplayGap(r io.Reader, seq, end uint32, verifyRange, ranged bool) (repl
 	return scanGroup(r, 81, seq, end, verifyRange, ranged)
 }
 func scanGroup(r io.Reader, group byte, seq, end uint32, verifyRange, ranged bool) (replayGap, error) {
+	return scanBatch(r, group, seq, end, verifyRange, ranged, nil)
+}
+func scanBatch(r io.Reader, group byte, seq, end uint32, verifyRange, ranged bool, inside map[uint32][]byte) (replayGap, error) {
 	// Запись t1-simba-capture: group uint8, leg byte, size uint16 LE, received_ns uint64 LE.
 	var header [12]byte
 	buf := make([]byte, math.MaxUint16)
@@ -171,6 +188,12 @@ func scanGroup(r io.Reader, group byte, seq, end uint32, verifyRange, ranged boo
 		}
 		num := binary.LittleEndian.Uint32(packet)
 		switch {
+		case num > seq && num < end && inside != nil:
+			if old := inside[num]; old != nil && !bytes.Equal(old, packet) {
+				return replayGap{}, errors.New("расхождение UDP внутри интервала")
+			}
+			inside[num] = bytes.Clone(packet)
+			continue
 		case num >= seq && num <= end:
 			return replayGap{}, fmt.Errorf("пакет %d уже есть в архиве", num)
 		case num == seq-1 || num == end+1:
