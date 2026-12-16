@@ -23,7 +23,7 @@ type FundsSnapshot struct {
 // commit и ONLINE. Пустая строка видимости не подтверждает нулевые средства.
 func (r *Replica) ParticipantFunds() (FundsSnapshot, bool) {
 	s := r.states[Participant]
-	if r.fundsErr != nil || s == nil || s.tx || !s.online || s.life <= 0 {
+	if r.replicaErr != nil || s == nil || s.tx || !s.online || s.life <= 0 {
 		return FundsSnapshot{}, false
 	}
 	rows := s.rows("part")

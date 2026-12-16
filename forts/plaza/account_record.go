@@ -16,11 +16,12 @@ import (
 // AccountRecord предназначен для независимого разбора закрытой записи.
 // Границы времени относятся к получению событий, а не к чтению файла.
 type AccountRecord struct {
-	Snapshot   Snapshot
-	Funds      FundsSnapshot
-	Start, End time.Time
-	Last       map[Stream]time.Time
-	Empty      bool
+	Snapshot    Snapshot
+	Funds       FundsSnapshot
+	Start, End  time.Time
+	Last        map[Stream]time.Time
+	Empty       bool
+	Interrupted bool // Была потеря границы потока. Новый снимок не доказывает непрерывность.
 }
 
 type accountOpening struct {
@@ -76,6 +77,9 @@ func (f accountFrame) apply(r *Replica, out *AccountRecord) error {
 			return errAccountRecord
 		}
 		f.Row.funds = p
+	}
+	if f.Kind == "close" || f.Kind == "life" && r.states[f.Stream].life != 0 {
+		out.Interrupted = true
 	}
 	if err := r.Apply(f.Event); err != nil {
 		return err

@@ -8,7 +8,7 @@ import (
 )
 
 func TestAccountRecord(t *testing.T) {
-	for _, mode := range []string{"explicit", "absent", "empty"} {
+	for _, mode := range []string{"explicit", "absent", "empty", "renew"} {
 		t.Run(mode, func(t *testing.T) {
 			var buf bytes.Buffer
 			w, e := NewAccountRecorder(&buf, "TEST001")
@@ -62,6 +62,17 @@ func TestAccountRecord(t *testing.T) {
 			write(Event{Stream: Participant, Kind: "begin"})
 			write(Event{Stream: Participant, Kind: "row", Table: "part", Row: &Row{ID: 11, Rev: 3, Removed: true, funds: &ParticipantMoney{Free: "foreign"}}})
 			write(Event{Stream: Participant, Kind: "rollback"})
+			if mode == "renew" {
+				write(Event{Stream: Positions, Kind: "close"})
+				write(Event{Stream: Positions, Kind: "life", Value: 31})
+				write(Event{Stream: Positions, Kind: "begin"})
+				write(Event{Stream: Positions, Kind: "row", Table: "position", Row: &Row{ID: 10, Rev: 1, Instrument: 222, Quantity: 5, openingKnown: true, tradeOpening: 3}})
+				write(Event{Stream: Positions, Kind: "commit"})
+				if w.Ready() {
+					t.Fatal("нет ONLINE")
+				}
+				write(Event{Stream: Positions, Kind: "online"})
+			}
 			first, e := w.Finish()
 			if e != nil || bytes.Contains(buf.Bytes(), []byte("foreign")) {
 				t.Fatal(e)
@@ -71,7 +82,14 @@ func TestAccountRecord(t *testing.T) {
 				t.Fatal(got, e)
 			}
 			pos, e := got.Snapshot.ExplicitPosition(222)
-			if mode == "explicit" {
+			if got.Interrupted != (mode == "renew") {
+				t.Fatal("пропущена граница")
+			}
+			if mode == "renew" {
+				if e != nil || pos.TradeOpening != 3 || pos.Current != 5 || pos.Life != 31 || pos.Revision != 1 {
+					t.Fatal(pos, e)
+				}
+			} else if mode == "explicit" {
 				if e != nil || pos.TradeOpening != -2 || pos.CalendarOpening != 0 || pos.Current != -3 || pos.Revision != 22 {
 					t.Fatal(pos, e)
 				}
@@ -90,5 +108,41 @@ func TestAccountRecord(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestPositionConflict(t *testing.T) {
+	for _, mode := range []string{"changed", "rollback", "reopen", "same", "opening"} {
+		r := recorded(t)
+		v, _ := r.Snapshot()
+		row := v.Positions[0]
+		if mode == "reopen" {
+			if err := r.Apply(Event{Stream: Positions, Kind: "life", Value: v.Cursors[Positions].Life}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if mode == "opening" {
+			row.openingKnown = true
+		} else if mode != "same" {
+			row.Quantity++
+		}
+		for _, e := range []Event{{Stream: Positions, Kind: "begin"}, {Stream: Positions, Kind: "row", Table: "position", Row: &row}} {
+			if err := r.Apply(e); err != nil {
+				t.Fatal(err)
+			}
+		}
+		end := "commit"
+		if mode == "rollback" {
+			end = "rollback"
+		}
+		err := r.Apply(Event{Stream: Positions, Kind: end})
+		if (err == nil) != (mode == "same" || mode == "rollback") {
+			t.Fatal(mode, err)
+		}
+		if err != nil {
+			if _, why := r.Snapshot(); why == "" {
+				t.Fatal("расхождение не отозвало срез")
+			}
+		}
 	}
 }
