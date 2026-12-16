@@ -25,6 +25,10 @@ func TestHistoryUnixIsolation(t *testing.T) {
 		t.Helper()
 		g := twimetest.New(t)
 		for i := 1; i <= 12; i++ {
+			if i == 5 || i == 6 {
+				g.Record(twime.OrderReplaceResponse{ClOrdID: 65538, ClOrdLinkID: 65538, PrevOrderID: 77, OrderID: 78, TradingSessionID: 11706, Price: 100000, OrderQty: 1})
+				continue
+			}
 			if i == 3 || i == 4 {
 				g.Record(twime.ExecutionSingleReport{ClOrdID: 65537, Timestamp: twime.TimestampOf(time.Now()), OrderID: 13, TrdMatchID: 22, LastPx: 123000, LastQty: 1, TradingSessionID: 11706, ClOrdLinkID: 65537, SecurityID: 987734, Side: twime.SideBuy})
 				continue
@@ -76,7 +80,7 @@ func TestHistoryUnixIsolation(t *testing.T) {
 		t.Fatal(tail, e)
 	}
 	full, e := read("59001", 13)
-	if e != nil || full.First != 1 || full.Next != 13 || full.SystemEvents != 10 || len(full.Hashes) != 12 || !slices.Equal(full.Hashes[7:], tail.Hashes) {
+	if e != nil || full.First != 1 || full.Next != 13 || full.SystemEvents != 8 || len(full.Hashes) != 12 || !slices.Equal(full.Hashes[7:], tail.Hashes) {
 		t.Fatal(full, e)
 	}
 
@@ -113,6 +117,15 @@ func TestHistoryUnixIsolation(t *testing.T) {
 	}
 	if e = restore(c, full); e != nil {
 		t.Fatal(e)
+	}
+	if id, ok := c.TWIMEReplacement(11706, 65538, 77, "1"); !ok || id != 78 {
+		t.Fatal(id, ok)
+	}
+	if _, ok := c.TWIMEReplacement(11706, 65538, 79, "1"); ok {
+		t.Fatal("чужой номер")
+	}
+	if _, ok := c.TWIMEReplacement(11706, 65538, 77, "2"); ok {
+		t.Fatal("чужая цена")
 	}
 	if restore(c, full) == nil {
 		t.Fatal("двойное восстановление")

@@ -77,6 +77,29 @@ func (c *Client) RestoreTWIMEExecutions(h TWIMEHistory, symbol string, session i
 	if !ok {
 		return invalid
 	}
+	replacements := make(map[uint64]replacementAck)
+	owners := make(map[int64]uint64)
+	successors := make(map[int64]uint64)
+	for _, r := range p.raw.Replacements() {
+		if r.TradingSessionID != session || r.ClOrdID == twime.NullUint64 {
+			continue
+		}
+		if r.OrderID <= 0 || r.PrevOrderID <= 0 || r.OrderID == r.PrevOrderID || r.OrderQty == twime.NullUint32 {
+			return invalid
+		}
+		if old, ok := replacements[r.ClOrdID]; ok && old != r {
+			return invalid
+		}
+		if owner, ok := owners[r.OrderID]; ok && owner != r.ClOrdID {
+			return invalid
+		}
+		if child, ok := successors[r.PrevOrderID]; ok && child != r.ClOrdID {
+			return invalid
+		}
+		owners[r.OrderID] = r.ClOrdID
+		successors[r.PrevOrderID] = r.ClOrdID
+		replacements[r.ClOrdID] = r
+	}
 	fills := make(map[twimeFillKey]twimeFillValue)
 	positions := newPositionTracker()
 	for _, r := range rows {
@@ -106,8 +129,22 @@ func (c *Client) RestoreTWIMEExecutions(h TWIMEHistory, symbol string, session i
 	if c.twimeLeg != nil || c.twimeNextSeq != 0 || c.twimeRestored || len(c.twimeFills) != 0 || len(c.openOrders) != 0 || len(c.positions.positions) != 0 || c.fillConflict.Load() {
 		return invalid
 	}
+	c.twimeReplacements = replacements
 	c.twimeFills = fills
 	c.positions.positions = positions.positions
 	c.twimeRestored = true
 	return nil
+}
+
+// TWIMEReplacement возвращает пару номеров при совпадении ссылки владельца.
+// В ответе 7018 нет инструмента и стороны. Их проверяет вызывающий код по Plaza.
+func (c *Client) TWIMEReplacement(session, link int32, previous int64, price string) (int64, bool) {
+	c.openOrdersMu.RLock()
+	defer c.openOrdersMu.RUnlock()
+	r, ok := c.twimeReplacements[uint64(link)]
+	if !ok || session <= 0 || link <= 0 || previous <= 0 || c.fillConflict.Load() || r.TradingSessionID != session ||
+		r.ClOrdLinkID != link || r.PrevOrderID != previous || r.OrderQty > 1 || decimalFromSIMBAMantissa(r.Price).String() != price {
+		return 0, false
+	}
+	return r.OrderID, true
 }
