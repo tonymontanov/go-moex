@@ -102,3 +102,20 @@ func TestTradeQtyAndPriceOf(t *testing.T) {
 		t.Errorf("tradePxOf = %s, want 95500.25", got)
 	}
 }
+
+func TestOrderSnapshotsAreIsolated(t *testing.T) {
+	order := &types.OrderInfo{OrderID: 4, Symbol: "BR", LeavesQty: 1, Status: types.OrdStatusNew}
+	a, b := make(chan *types.OrderInfo, 1), make(chan *types.OrderInfo, 1)
+	c := &Client{openOrders: map[int64]*types.OrderInfo{4: order}, orderWatchers: []chan *types.OrderInfo{a, b}}
+	tc := &TradingClient{c: c}
+	tc.GetOpenOrders("BR")[0].LeavesQty = 0
+	if order.LeavesQty != 1 {
+		t.Error("потребитель изменил остаток кэша")
+	}
+	c.fanOutOrder(order)
+	first, second := <-a, <-b
+	first.Status = types.OrdStatusCanceled
+	if second.Status != types.OrdStatusNew || order.Status != types.OrdStatusNew {
+		t.Error("подписчик изменил чужое уведомление")
+	}
+}

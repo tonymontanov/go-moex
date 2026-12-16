@@ -743,7 +743,7 @@ func (l *twimeLeg) onNewOrder(r twime.NewOrderSingleResponse) {
 	l.c.clOrdToOrder[key] = r.OrderID
 	snapshot := *info
 	l.c.openOrdersMu.Unlock()
-	l.orderCorrelator.Resolve(key, &snapshot, nil)
+	l.orderCorrelator.Resolve(key, orderCopy(&snapshot), nil)
 	l.c.fanOutOrder(&snapshot)
 }
 
@@ -835,7 +835,7 @@ func (l *twimeLeg) onFill(matchID int64, clOrdID uint64, orderID int64, security
 	if clOrdID != twime.NullUint64 && pending.kind == twimeReqNew {
 		// A fill can precede NewOrderSingleResponse; whichever comes first
 		// answers CreateOrder.
-		l.orderCorrelator.Resolve(clOrdKey(clOrdID), &snapshot, nil)
+		l.orderCorrelator.Resolve(clOrdKey(clOrdID), orderCopy(&snapshot), nil)
 	}
 	l.c.fanOutOrder(&snapshot)
 }
@@ -877,10 +877,10 @@ func (l *twimeLeg) onCancel(r twime.OrderCancelResponse) {
 	l.c.openOrdersMu.Unlock()
 
 	if key != "" {
-		if !l.cancelCorrelator.Resolve(key, &snapshot, nil) {
+		if !l.cancelCorrelator.Resolve(key, orderCopy(&snapshot), nil) {
 			// Replace with Mode CheckOrderQtyAndCancelOrder / FixStyleReplace
 			// may end in a cancel; answer the modify call too.
-			l.orderCorrelator.Resolve(key, &snapshot, nil)
+			l.orderCorrelator.Resolve(key, orderCopy(&snapshot), nil)
 		}
 	}
 	l.c.fanOutOrder(&snapshot)
@@ -976,7 +976,7 @@ func (l *twimeLeg) onReplace(r twime.OrderReplaceResponse) {
 	snapshot := *newInfo
 	l.c.openOrdersMu.Unlock()
 
-	l.orderCorrelator.Resolve(key, &snapshot, nil)
+	l.orderCorrelator.Resolve(key, orderCopy(&snapshot), nil)
 	if oldSnap != nil {
 		l.c.fanOutOrder(oldSnap)
 	}

@@ -231,6 +231,15 @@ func (tc *TradingClient) CancelAllOrders(ctx context.Context, symbol string, sid
 	return nil
 }
 
+// Каждый читатель получает свой снимок. Входящие исполнения меняют
+// внутреннюю заявку под openOrdersMu и не должны менять уже выданные данные.
+func orderCopy(o *types.OrderInfo) *types.OrderInfo {
+	v := *o
+	v.Price = o.Price.Copy()
+	v.AvgPx = o.AvgPx.Copy()
+	return &v
+}
+
 // GetOpenOrders returns the local snapshot of tracked orders. FIX Gate has
 // no "list all open orders" request — this reflects every Execution Report
 // observed since Connect(). Call it AFTER Connect, before assuming it is
@@ -248,7 +257,7 @@ func (tc *TradingClient) GetOpenOrders(symbol string) []*types.OrderInfo {
 		if symbol != "" && o.Symbol != symbol {
 			continue
 		}
-		out = append(out, o)
+		out = append(out, orderCopy(o))
 	}
 	return out
 }
@@ -317,9 +326,9 @@ func (c *Client) handleExecutionReport(msg *fix.Message) {
 	var execType, _ = msg.GetStr(fix.TagExecType)
 	switch execType {
 	case string(types.ExecTypeCanceled):
-		c.cancelCorrelator.Resolve(clOrdID, info, nil)
+		c.cancelCorrelator.Resolve(clOrdID, orderCopy(info), nil)
 	default:
-		c.orderCorrelator.Resolve(clOrdID, info, nil)
+		c.orderCorrelator.Resolve(clOrdID, orderCopy(info), nil)
 	}
 
 	c.fanOutOrder(info)
@@ -358,7 +367,7 @@ func (c *Client) fanOutOrder(info *types.OrderInfo) {
 	defer c.orderWatchMu.Unlock()
 	for _, ch := range c.orderWatchers {
 		select {
-		case ch <- info:
+		case ch <- orderCopy(info):
 		default:
 			c.logger.Warn("forts: WatchOpenOrders subscriber is too slow, dropping update", moex.Int("order_id", info.OrderID))
 		}
