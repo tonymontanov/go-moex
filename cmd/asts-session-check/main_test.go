@@ -142,12 +142,28 @@ func TestStoredSessionAcrossConnections(t *testing.T) {
 			child.Wait()
 			t.Fatalf("fixture accept: %v %s", err, log.String())
 		}
-		server.SetDeadline(time.Now().Add(2 * time.Second))
+		// Клиент после Dial сохраняет pending и синхронизирует файл и каталог.
+		// Ограничиваем обмен общим сроком дочернего процесса.
+		accepted := time.Now()
+		deadline, _ := ctx.Deadline()
+		t.Cleanup(func() {
+			server.Close()
+			cancel()
+			if child.ProcessState == nil {
+				_ = child.Wait()
+			}
+		})
+		if err := server.SetDeadline(deadline); err != nil {
+			t.Fatal(err)
+		}
 		reader := bufio.NewReader(server)
 		for i, typ := range []string{"A", "1", "5"} {
 			m, err := readFrame(reader)
 			if err != nil {
-				t.Fatal(err)
+				server.Close()
+				cancel()
+				waitErr := child.Wait()
+				t.Fatalf("сеанс %d, кадр %s, прошло %v, чтение %v, процесс %v %s", start, typ, time.Since(accepted), err, waitErr, log.String())
 			}
 			seq, ok := m.GetInt(34)
 			if !ok || seq != start+int64(i) || m.MsgType() != typ {
