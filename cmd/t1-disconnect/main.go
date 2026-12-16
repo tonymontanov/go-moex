@@ -65,6 +65,9 @@ func decode(f twime.Frame) (message, bool) {
 }
 
 func run() error {
+	if len(os.Args) == 3 && (os.Args[1] == "verify-entry" || os.Args[1] == "verify-exit") {
+		return review(os.Args[2], os.Args[1] == "verify-exit")
+	}
 	if len(os.Args) != 2 || (os.Args[1] != "new" && os.Args[1] != "cancel" && os.Args[1] != "recover") {
 		return errors.New("expected new, cancel or recover")
 	}

@@ -82,7 +82,11 @@ func verifyClosed(dir string, after plaza.Snapshot, ack message, fills []message
 	if err = json.Unmarshal(raw, &a); err != nil {
 		return err
 	}
-	if err = a.verify(); err != nil {
+	return verifyExit(a, after, ack, fills)
+}
+
+func verifyExit(a exitAttempt, after plaza.Snapshot, ack message, fills []message) error {
+	if err := a.verify(); err != nil {
 		return err
 	}
 	if ack.Order == a.Ack.Order {

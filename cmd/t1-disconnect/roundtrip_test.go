@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"reflect"
@@ -32,6 +33,16 @@ func TestEntryExitLostAcknowledgments(t *testing.T) {
 	before := snapshot()
 	dir := t.TempDir()
 	var attempt exitAttempt
+	save := func(name string, v any) {
+		t.Helper()
+		raw, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(dir+"/"+name, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for i, side := range []twime.Side{twime.SideBuy, twime.SideSell} {
 		id := uint64(111 + i)
 		req := request{Client: id, Link: int32(id), Price: 142000, Session: twimetest.AccountSession}
@@ -45,6 +56,7 @@ func TestEntryExitLostAcknowledgments(t *testing.T) {
 			t.Fatal(err)
 		}
 		from := s.InitialNextSeqNo()
+		req.From = from
 		order := twime.NewOrderSingle{ClOrdID: id, ExpireDate: twime.NullTimestamp, Price: req.Price, SecurityID: security, ClOrdLinkID: req.Link, OrderQty: 1, TimeInForce: twime.TimeInForceDay, Side: side, ComplianceID: twime.ComplianceAlgorithm, Account: account}
 		if side == twime.SideBuy {
 			if err := s.Send(ctx, order); err != nil {
@@ -128,8 +140,42 @@ func TestEntryExitLostAcknowledgments(t *testing.T) {
 			t.Fatal("чужая сделка")
 		}
 		if side == twime.SideBuy {
+			save("attempt.json", struct {
+				request
+				Life int64
+			}{req, before.Cursors[plaza.Trades].Life})
+			save("ack.json", ack)
+			save("before.json", before)
+			save("final.json", after)
+			save("entry-filled.json", map[string]any{"outcome": "exit_required", "reply": fill})
+			if err := review(dir, false); err != nil {
+				t.Fatal(err)
+			}
+			if review(dir, true) == nil {
+				t.Fatal("нет доказательств выхода")
+			}
 			attempt = exitAttempt{Entry: req, Ack: ack, Fill: fill, Initial: before, Open: after}
 		} else {
+			save("exit-ack.json", ack)
+			save("exit-final.json", after)
+			save("exit-fills.json", []message{fill, fill})
+			if err := review(dir, true); err != nil {
+				t.Fatal(err)
+			}
+			save("exit-fills.json", []message{fill, conflict})
+			if review(dir, true) == nil {
+				t.Fatal("разные исполнения выхода")
+			}
+			save("exit-fills.json", []message{fill})
+			other := attempt.Entry
+			other.From++
+			save("attempt.json", struct {
+				request
+				Life int64
+			}{other, before.Cursors[plaza.Trades].Life})
+			if review(dir, false) != nil || review(dir, true) == nil {
+				t.Fatal("подмена входа")
+			}
 			if err := verifyClosed(dir, after, ack, []message{fill, fill}); err != nil {
 				t.Fatal(err)
 			}
