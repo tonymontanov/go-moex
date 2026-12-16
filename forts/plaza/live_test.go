@@ -241,3 +241,51 @@ func TestProfileCString(t *testing.T) {
 		}
 	}
 }
+
+func TestIndependentFeeReader(t *testing.T) {
+	for _, mode := range []string{"complete", "interrupted", "life", "pending", "wrong", "timeout"} {
+		t.Run(mode, func(t *testing.T) {
+			start := time.Now()
+			var result FuturesRate
+			calls := 0
+			f := feeReader{start: start, data: newRateReplica(), scope: RateCheck{Session: 1, Instrument: 2, Publish: func(v FuturesRate, at time.Time) {
+				calls++
+				if at != start {
+					t.Fatal("неверное начало снимка")
+				}
+				result = v
+			}}}
+			apply := func(e Event) {
+				if err := f.data.apply(e); err != nil {
+					t.Fatal(err)
+				}
+			}
+			apply(Event{Stream: FeeRate, Kind: "life", Value: 9})
+			for _, e := range clearTxn(FeeRate, "futures_rate", Row{ID: 1, Rev: 2, Instrument: 2, Session: 1, rateExchange: "0.20", rateClearing: "0.10"}) {
+				apply(e)
+			}
+			apply(Event{Stream: FeeRate, Kind: "online"})
+			switch mode {
+			case "life":
+				apply(Event{Stream: FeeRate, Kind: "life", Value: 10})
+			case "pending":
+				apply(Event{Stream: FeeRate, Kind: "begin"})
+			case "wrong":
+				f.scope.Session++
+			case "timeout":
+				start = start.Add(-5 * time.Second)
+				f.start = start
+				f.listeners = []*listener{{}}
+				done, ok := f.pollFee()
+				if !done || ok {
+					t.Fatal("срок")
+				}
+				f.listeners = nil
+			}
+			f.finish(mode != "interrupted" && mode != "timeout")
+			if calls != 1 || (result.Revision == 2) != (mode == "complete") {
+				t.Fatal(calls, result)
+			}
+		})
+	}
+}

@@ -55,6 +55,7 @@ type field struct {
 	kind         string
 }
 type listener struct {
+	optional     bool
 	probe        streamProbe
 	withClearing bool
 	withFunds    bool
@@ -159,6 +160,7 @@ func openNativeEnv(ini string) (func(), error) {
 // Confirm выполняется синхронно между циклами cg_conn_process.
 // Done должен быть буферизованным и принадлежать одному запросу.
 type AccountCheck struct {
+	Rate    *RateCheck
 	Context context.Context
 	Confirm func(Snapshot, string, FundsSnapshot, time.Time) error
 	Done    chan error
@@ -219,6 +221,12 @@ func readStreams(ctx context.Context, account, dir, ini string, port int, emit f
 		checks = requests[0]
 	}
 	var secondary *accountCheckReader
+	var fee *feeReader
+	defer func() {
+		if fee != nil {
+			fee.finish(false)
+		}
+	}()
 	defer func() {
 		if secondary != nil {
 			secondary.close()
@@ -264,6 +272,13 @@ func readStreams(ctx context.Context, account, dir, ini string, port int, emit f
 					request.Done <- request.Context.Err()
 					break
 				}
+				if q := request.Rate; q != nil && q.Publish != nil && fee == nil {
+					fee = &feeReader{scope: *q, start: time.Now().UTC(), data: newRateReplica()}
+					if q.Session <= 0 || q.Instrument <= 0 || fee.openFee(conn, dir) != nil {
+						fee.finish(false)
+						fee = nil
+					}
+				}
 				secondary = &accountCheckReader{request: request, start: time.Now().UTC(), replica: NewParticipantReplica(account)}
 				secondary.progress, _ = request.Context.Value(progressKey{}).(*CheckProgress)
 				secondary.progress.mark(checkOpening, secondary.replica)
@@ -292,6 +307,12 @@ func readStreams(ctx context.Context, account, dir, ini string, port int, emit f
 				return err
 			}
 		}
+		if fee != nil {
+			if done, ok := fee.pollFee(); done {
+				fee.finish(ok)
+				fee = nil
+			}
+		}
 		if secondary != nil {
 			if done, err := secondary.poll(); done {
 				request := secondary.request
@@ -314,7 +335,7 @@ func plazaEvent(h C.uintptr_t, native *C.cg_listener_t, m *C.struct_cg_msg_t) C.
 	if l.err == nil {
 		l.err = l.receive(native, m)
 	}
-	if l.err != nil {
+	if l.err != nil && !l.optional {
 		return C.CG_ERR_INVALIDARGUMENT
 	}
 	return C.CG_ERR_OK
@@ -676,16 +697,23 @@ type accountCheckReader struct {
 func (a *accountCheckReader) open(conn *C.cg_conn_t, account, dir string) error {
 	for _, name := range []Stream{Book, Trades, Positions, Participant} {
 		l := &listener{name: name, account: account, withFunds: name == Participant, emit: a.replica.Apply}
-		h := cgo.NewHandle(l)
-		a.handles = append(a.handles, h)
-		url := "p2repl://" + string(name) + ";scheme=|FILE|" + filepath.Join(dir, schemas[name]) + "|CustReplScheme"
-		if err := checked("check_new "+string(name), cstring(url, func(p *C.char) C.CG_RESULT { return C.listen_stream(conn, p, C.uintptr_t(h), &l.native) })); err != nil {
+		if err := a.add(conn, dir, l); err != nil {
 			return err
 		}
-		a.listeners = append(a.listeners, l)
-		if err := checked("check_open "+string(name), cstring("mode=snapshot+online", func(p *C.char) C.CG_RESULT { return C.cg_lsn_open(l.native, p) })); err != nil {
-			return err
-		}
+	}
+	return nil
+}
+func (a *accountCheckReader) add(conn *C.cg_conn_t, dir string, l *listener) error {
+	name := l.name
+	h := cgo.NewHandle(l)
+	a.handles = append(a.handles, h)
+	url := "p2repl://" + string(name) + ";scheme=|FILE|" + filepath.Join(dir, schemas[name]) + "|CustReplScheme"
+	if err := checked("check_new "+string(name), cstring(url, func(p *C.char) C.CG_RESULT { return C.listen_stream(conn, p, C.uintptr_t(h), &l.native) })); err != nil {
+		return err
+	}
+	a.listeners = append(a.listeners, l)
+	if err := checked("check_open "+string(name), cstring("mode=snapshot+online", func(p *C.char) C.CG_RESULT { return C.cg_lsn_open(l.native, p) })); err != nil {
+		return err
 	}
 	return nil
 }
@@ -748,4 +776,34 @@ func ReadFuturesDirectory(ctx context.Context, dir, ini string, port int) (Futur
 	return directorySnapshot(ctx, func(emit func(Event) error) error {
 		return readStreams(ctx, "", dir, ini, port, emit, []Stream{directory}, "", false)
 	})
+}
+
+// Вспомогательный поток не задерживает Confirm. Ошибку декодирования
+// обрабатываем здесь, без ошибки callback для общего соединения.
+type feeReader struct {
+	accountCheckReader
+	scope RateCheck
+	start time.Time
+	data  *rateReplica
+}
+
+func (f *feeReader) openFee(conn *C.cg_conn_t, dir string) error {
+	return f.add(conn, dir, &listener{name: FeeRate, optional: true, emit: f.data.apply})
+}
+func (f *feeReader) pollFee() (bool, bool) {
+	l := f.listeners[0]
+	var state C.uint32_t
+	if l.err != nil || time.Since(f.start) >= 4*time.Second || C.cg_lsn_getstate(l.native, &state) != C.CG_ERR_OK || state == C.CG_STATE_ERROR || state == C.CG_STATE_CLOSED {
+		return true, false
+	}
+	s := f.data.states[FeeRate]
+	return s.online && !s.tx, true
+}
+func (f *feeReader) finish(ok bool) {
+	f.close()
+	var rate FuturesRate
+	if ok {
+		rate, _ = f.data.result(f.scope.Session, f.scope.Instrument)
+	}
+	f.scope.Publish(rate, f.start)
 }
