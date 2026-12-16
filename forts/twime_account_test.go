@@ -119,3 +119,72 @@ func TestTWIMERejectsMarketWindowChangedAfterPermit(t *testing.T) {
 		t.Fatalf("order rows after rejection: %v, %v", s.OrderLog, err)
 	}
 }
+
+func TestAccountGatewayReplace(t *testing.T) {
+	for _, tc := range []string{"normal", "stale", "filled", "lost"} {
+		t.Run(tc, func(t *testing.T) {
+			g := twimetest.NewAccountGateway(t, twAccount, twSecurityID)
+			c := newTWIMEClient(t, g.Gateway, nil)
+			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+			defer cancel()
+			tr := c.Trading()
+			a, err := tr.CreateOrder(ctx, types.CreateOrderRequest{ClientOrderID: "111", ClOrdLinkID: 111, Symbol: twSymbol, Side: types.SideBuy, Price: decimal.NewFromInt(100), Quantity: 1, TimeInForce: types.TimeInForceDay})
+			if err != nil {
+				t.Fatal(err)
+			}
+			w, ok := g.Working(a.OrderID)
+			if !ok || !g.RequireOrderPermitWithMarket(112, 1, time.Now().Add(time.Second), func() bool { return tc != "stale" }) {
+				t.Fatal("допуск")
+			}
+			if tc == "filled" && !g.FillRemaining(w) {
+				t.Fatal("исполнение")
+			}
+			if tc == "lost" {
+				g.LoseNextReplaceAck()
+			}
+			b, err := tr.ModifyOrder(ctx, types.ModifyOrderRequest{ClientOrderID: "112", ClOrdLinkID: 112, OrderID: a.OrderID, NewPrice: decimal.NewFromInt(99)})
+			if (err == nil) != (tc == "normal") || ctx.Err() != nil {
+				t.Fatal(b, err)
+			}
+			var buf bytes.Buffer
+			if err := g.WriteCapture(&buf); err != nil {
+				t.Fatal(err)
+			}
+			s, err := plaza.Replay(&buf, twAccount)
+			if err != nil || !s.Complete() {
+				t.Fatal(err)
+			}
+			switch tc {
+			case "stale":
+				if len(s.Orders) != 1 || s.Orders[0].Order != a.OrderID || len(s.OrderLog) != 1 {
+					t.Fatal(s)
+				}
+			case "filled":
+				if len(s.Orders) != 0 || len(s.Deals) != 1 || s.Positions[0].Quantity != 1 {
+					t.Fatal(s)
+				}
+			default:
+				if len(s.Orders) != 1 || len(s.OrderLog) != 3 || s.OrderLog[1].Order != a.OrderID || s.OrderLog[1].Action != 0 || s.Orders[0].ExtID != 112 || s.Orders[0].Remaining != 1 || s.Orders[0].Price != "99" || len(s.Deals) != 0 {
+					t.Fatal(s)
+				}
+				if _, ok := g.Working(a.OrderID); ok {
+					t.Fatal("активна старая заявка")
+				}
+				target := s.Orders[0].Order
+				if tc == "lost" {
+					g.Expect(twime.TemplateNewOrderSingle, time.Second)
+					g.Expect(twime.TemplateOrderReplaceRequest, time.Second)
+					tr = newTWIMEClient(t, g.Gateway, nil).Trading()
+				} else if b.OrderID != target {
+					t.Fatal(b)
+				}
+				if _, err := tr.CancelOrder(ctx, types.CancelOrderRequest{OrderID: target, Symbol: twSymbol, ClientOrderID: "113"}); err != nil {
+					t.Fatal(err)
+				}
+				if _, ok := g.Working(target); ok {
+					t.Fatal("остался преемник")
+				}
+			}
+		})
+	}
+}

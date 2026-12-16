@@ -20,21 +20,22 @@ import (
 // одного раздела принимает дневные лимитные заявки.
 type AccountGateway struct {
 	*Gateway
-	account    string
-	instrument int32
-	life       int64
-	mu         sync.Mutex
-	active     map[int64]plaza.Row
-	working    map[int64]WorkingOrder
-	links      map[int32]int64
-	cancels    map[uint64]WorkingOrder
-	used       map[uint64]bool
-	permits    map[uint64]orderPermit
-	rows       []plaza.Row
-	loseAck    bool
-	fillOne    bool
-	deals      []plaza.Row
-	position   plaza.Row
+	account     string
+	instrument  int32
+	life        int64
+	mu          sync.Mutex
+	active      map[int64]plaza.Row
+	working     map[int64]WorkingOrder
+	links       map[int32]int64
+	cancels     map[uint64]WorkingOrder
+	used        map[uint64]bool
+	permits     map[uint64]orderPermit
+	rows        []plaza.Row
+	loseAck     bool
+	loseReplace bool
+	fillOne     bool
+	deals       []plaza.Row
+	position    plaza.Row
 }
 
 const AccountSession int32 = 6543
@@ -121,6 +122,13 @@ func (a *AccountGateway) LoseNextCreateAck() {
 	a.loseAck = true
 }
 
+// LoseNextReplaceAck обрывает связь после фиксации замены на счёте.
+func (a *AccountGateway) LoseNextReplaceAck() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.loseReplace = true
+}
+
 func (a *AccountGateway) handle(g *Gateway, f twime.Frame) bool {
 	if !twime.IsTradingTemplate(f.Template()) {
 		return false
@@ -172,6 +180,43 @@ func (a *AccountGateway) handle(g *Gateway, f twime.Frame) bool {
 		if a.loseAck {
 			a.loseAck = false
 			g.Drop()
+		}
+	case twime.TemplateOrderReplaceRequest:
+		// Только изменение цены. Остаток сохраняет шлюз по режиму 0.
+		if len(b) < twime.BlockLengthOrderReplaceRequest || string(b[39:46]) != a.account ||
+			int32(binary.LittleEndian.Uint32(b[32:36])) != a.instrument || twime.ReplaceMode(b[37]) != twime.ReplaceModeDontChangeOrderQty {
+			return reject()
+		}
+		prev := int64(binary.LittleEndian.Uint64(b[8:16]))
+		price := int64(binary.LittleEndian.Uint64(b[16:24]))
+		link := int32(binary.LittleEndian.Uint32(b[28:32]))
+		old, active := a.active[prev]
+		w, valid := a.workingLocked(prev)
+		if _, used := a.links[link]; used || !active || !valid || old.ExtID != w.Link || old.Remaining != w.Remaining || price <= 0 || link <= 0 || uint64(link) != id {
+			return reject()
+		}
+		p, allowed := a.permits[id]
+		delete(a.permits, id)
+		if !allowed || p.revision != int64(len(a.rows)) || (p.marketCurrent != nil && !p.marketCurrent()) || !time.Now().Before(p.expires) {
+			g.Push(twime.BusinessMessageReject{ClOrdID: id, OrdRejReason: AdmissionReject})
+			return true
+		}
+		next := old
+		old.Action, old.Remaining = 0, 0
+		a.appendRow(old)
+		delete(a.active, prev)
+		delete(a.working, prev)
+		next.Order, next.ExtID, next.Price, next.Action = int64(len(a.rows)+1), link, decimal.New(price, -5).String(), 1
+		a.appendRow(next)
+		a.active[next.Order] = next
+		a.acceptWorking(twime.NewOrderSingleResponse{ClOrdID: id, OrderID: next.Order, Price: price, SecurityID: a.instrument, OrderQty: uint32(next.Remaining), TradingSessionID: AccountSession, ClOrdLinkID: link, Side: twime.Side(next.Side)})
+		ack := twime.OrderReplaceResponse{ClOrdID: id, Timestamp: twime.TimestampOf(time.Now()), OrderID: next.Order, PrevOrderID: prev, Flags: twime.FlagReplace, Price: price, OrderQty: uint32(next.Remaining), TradingSessionID: AccountSession, ClOrdLinkID: link, ComplianceID: twime.ComplianceID(b[36])}
+		if a.loseReplace {
+			a.loseReplace = false
+			g.Record(ack)
+			g.Drop()
+		} else {
+			g.Push(ack)
 		}
 	case twime.TemplateOrderCancelRequest:
 		if len(b) < twime.BlockLengthOrderCancelRequest || string(b[21:28]) != a.account || int32(binary.LittleEndian.Uint32(b[16:20])) != a.instrument {
