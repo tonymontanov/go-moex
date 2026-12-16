@@ -123,3 +123,34 @@ func TestGuardedJournalRetainsReply(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+type cancelOnWrite struct{ cancel context.CancelFunc }
+
+func (w cancelOnWrite) Write(b []byte) (int, error) {
+	if bytes.Contains(b, []byte("NewOrderSingle (")) {
+		w.cancel()
+	}
+	return len(b), nil
+}
+
+func TestAbortBeforeTransportWrite(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	g := twimetest.New(t)
+	j := twime.NewGuardedJournal(cancelOnWrite{cancel})
+	s, _ := dialTest(t, g, twime.Config{Journal: j, KeepaliveInterval: time.Minute})
+	g.Expect(twime.TemplateEstablish, time.Second)
+	if err := s.Send(ctx, nos(1)); err != context.Canceled {
+		t.Errorf("после отмены: %v", err)
+	}
+	if err := s.Send(ctx, nos(2)); err != context.Canceled {
+		t.Errorf("повтор с истёкшим контекстом: %v", err)
+	}
+	if err := s.Terminate(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	g.Expect(twime.TemplateTerminate, time.Second)
+	if _, err := j.Status(); err == nil {
+		t.Fatal("неотправленная попытка попала в действительный журнал")
+	}
+}

@@ -6,6 +6,10 @@ module addition, refactor) per project convention — see repository root
 "why is this weird" questions are answered here rather than re-litigated
 in code comments.
 
+## 16 декабря 2026 — границы сессии и отправки
+
+EmptyBook снимает только заявки очищенной сессии. Send проверяет контекст до ожидания и после записи попытки перед сокетом. При отмене после записи журнал непригоден, Terminate доступен. Ошибка контекста после начала записи в сокет сама по себе не доказывает неотправку. Обе регрессии прошли десять раз с -race, также прошли vet и полный go test -race ./... . Проверка перехода с живыми заявками остаётся открытой.
+
 ## 16 декабря 2026 — закрытие TWIME и защита записи попытки
 
 TestTWIMECloseOwnsLoginUntilTerminate воспроизвёл преждевременное освобождение логина при задержке Terminate. Теперь Close ждёт сохранения курсора, Connect отказывает во время закрытия, у каждой сессии свои ожидания ответов. TWIMEState описывает локальный транспорт. В NewGuardedTWIMEJournal отказ записи до отправки блокирует всю пачку с созданием или заменой через ErrTWIMEJournalBlocked. Отмены и ответы остаются доступны. Прежний NewTWIMEJournal сохраняет семантику необязательного протокола. Обработаны ошибки Write, гарантия записи на диск зависит от writer. Повтор go test -race ./... и vet прошёл. В первом прогоне был таймаут локального ASTS TestStoredSessionAcrossConnections.

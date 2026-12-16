@@ -953,6 +953,11 @@ func (l *twimeLeg) onEmptyBook(r twime.EmptyBook) {
 	var gone []*types.OrderInfo
 	l.c.openOrdersMu.Lock()
 	for _, o := range l.c.openOrders {
+		// Очистка прошлой сессии может прийти при восстановлении. Без
+		// точного совпадения сессии оставляем заявку для сверки.
+		if r.TradingSessionID <= 0 || o.TradingSessionID != r.TradingSessionID {
+			continue
+		}
 		if o.Status == types.OrdStatusFilled || o.Status == types.OrdStatusCanceled || o.Status == types.OrdStatusRejected {
 			continue
 		}

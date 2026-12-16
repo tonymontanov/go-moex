@@ -492,6 +492,13 @@ func (s *Session) send(m Marshaler) error {
 }
 
 func (s *Session) writeLocked(msgs ...Marshaler) error {
+	return s.writeLockedContext(context.Background(), msgs...)
+}
+
+func (s *Session) writeLockedContext(ctx context.Context, msgs ...Marshaler) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if s.writeErr != nil {
 		return s.writeErr
 	}
@@ -504,12 +511,27 @@ func (s *Session) writeLocked(msgs ...Marshaler) error {
 		// Фиксируем попытку до записи. Не удерживаем блокировку журнала
 		// на сетевом вызове. При неполной записи весь журнал непригоден.
 		j.mu.Lock()
+		if err := ctx.Err(); err != nil {
+			j.mu.Unlock()
+			return err
+		}
 		j.sent(s.wbuf, msgs)
 		blocked := j.blocks(msgs)
 		j.mu.Unlock()
 		if blocked {
 			return ErrJournalBlocked
 		}
+	}
+	// Запись попытки могла занять весь оставшийся срок запроса.
+	if err := ctx.Err(); err != nil {
+		if j != nil {
+			j.mu.Lock()
+			if j.err == nil {
+				j.err = errors.New("twime: attempt aborted before transport write")
+			}
+			j.mu.Unlock()
+		}
+		return err
 	}
 	n, err := s.conn.Write(s.wbuf)
 	if err == nil && n != len(s.wbuf) {
@@ -548,6 +570,9 @@ func tradingCount(msgs []Marshaler) int {
 // per-second budget fails with ErrBatchTooLarge.
 // Если разрыв обнаружен за время ожидания лимита, вернётся ErrRecovering без отправки.
 func (s *Session) Send(ctx context.Context, msgs ...Marshaler) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if len(msgs) == 0 {
 		return nil
 	}
@@ -584,7 +609,7 @@ func (s *Session) Send(ctx context.Context, msgs ...Marshaler) error {
 			return ctx.Err()
 		}
 	}
-	return s.writeApplication(msgs...)
+	return s.writeApplication(ctx, msgs...)
 }
 
 // TrySend is Send without waiting: *BudgetError when the pacer would
@@ -609,12 +634,12 @@ func (s *Session) TrySend(msgs ...Marshaler) error {
 		s.met.pacerWaits.Inc()
 		return &BudgetError{Wait: w}
 	}
-	return s.writeApplication(msgs...)
+	return s.writeApplication(context.Background(), msgs...)
 }
 
 // За время ожидания лимита могла начаться новая выдача повтора.
 // Порядок блокировок совпадает с requestNextChunkLocked.
-func (s *Session) writeApplication(msgs ...Marshaler) error {
+func (s *Session) writeApplication(ctx context.Context, msgs ...Marshaler) error {
 	s.recMu.Lock()
 	if s.recActive {
 		s.recMu.Unlock()
@@ -628,9 +653,10 @@ func (s *Session) writeApplication(msgs ...Marshaler) error {
 		return s.closedErr()
 	default:
 	}
-	err := s.writeLocked(msgs...)
+	err := s.writeLockedContext(ctx, msgs...)
+	transportFailure := s.writeErr != nil
 	s.writeMu.Unlock()
-	if err != nil && err != ErrJournalBlocked {
+	if err != nil && transportFailure {
 		s.fail(err)
 	}
 	return err

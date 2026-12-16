@@ -452,3 +452,36 @@ func TestTWIMECloseOwnsLoginUntilTerminate(t *testing.T) {
 		t.Fatal("Close вернулся до сохранения курсора")
 	}
 }
+
+func TestTWIMEEmptyBookOnlyClearedSession(t *testing.T) {
+	g := twimetest.New(t)
+	c := newTWIMEClient(t, g, nil)
+	updates := c.Trading().WatchOpenOrders(t.Context())
+	c.openOrdersMu.Lock()
+	for id, session := range []int32{11705, 11706, 0} {
+		order := int64(id + 1)
+		c.openOrders[order] = &types.OrderInfo{OrderID: order, Symbol: twSymbol, TradingSessionID: session, Status: types.OrdStatusPartiallyFilled, CumQty: 1, LeavesQty: 2}
+	}
+	c.openOrdersMu.Unlock()
+	l := c.twime()
+	for _, session := range []int32{0, 11704, 11705, 11705} {
+		l.onEmptyBook(twime.EmptyBook{TradingSessionID: session, Timestamp: twime.TimestampOf(time.Now())})
+	}
+	if got := c.Trading().GetOpenOrders(""); len(got) != 2 {
+		t.Fatalf("после очистки 11705 осталось %d заявок", len(got))
+	} else {
+		for _, o := range got {
+			if o.TradingSessionID == 11705 || o.LeavesQty != 2 || o.CumQty != 1 {
+				t.Fatal(o)
+			}
+		}
+	}
+	if v := nextUpdate(t, updates); v.OrderID != 1 || v.LeavesQty != 0 || v.CumQty != 1 || v.Status != types.OrdStatusCanceled {
+		t.Fatal(v)
+	}
+	select {
+	case u := <-updates:
+		t.Fatal("ложная отмена", u)
+	default:
+	}
+}
