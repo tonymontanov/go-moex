@@ -27,6 +27,7 @@ type candidate struct {
 	Symbol, Alt, Status                        string
 	MarginBuy, MarginSell, Tick                int64
 	Definitions                                [2]int
+	DefinitionNS                               [2]uint64 // время приёма последнего определения отдельно по каждой линии
 	Quotes, Executions                         int
 	LastQuoteNS                                uint64
 	LastQuoteSeq                               uint32
@@ -381,6 +382,7 @@ func (report *surveyReport) scan(r io.Reader, base byte) error {
 				}
 				c.Symbol, c.Alt, c.Status = string(v.Symbol()), string(v.SecurityAltID()), v.TradingStatus().String()
 				c.Definitions[leg]++
+				c.DefinitionNS[leg] = report.EndNS
 				c.terms[leg] = definitionTerms(v)
 				c.MarginBuy, c.MarginSell, c.Tick = v.InitialMarginOnBuy(), v.InitialMarginOnSell(), v.MinPriceIncrement()
 			}
