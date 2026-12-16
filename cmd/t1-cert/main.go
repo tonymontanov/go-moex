@@ -35,12 +35,12 @@ func tunnel0(ctx context.Context, addr string) (net.Conn, error) {
 	return new(net.Dialer).DialContext(ctx, "unix", "t0-phase/"+port)
 }
 
-func login0(home, account string) (string, error) {
-	invalid := errors.New("invalid T0 profile")
-	if account != "FZ0002X" && account != "FZ0002Y" {
+func profileLogin(home, stand, account string) (string, error) {
+	invalid := errors.New("invalid test profile")
+	if !(stand == "t0" && (account == "FZ0002X" || account == "FZ0002Y") || stand == "t1" && (account == "FZ0001v" || account == "FZ0001x")) {
 		return "", invalid
 	}
-	path := filepath.Join(home, ".config", "bdpb", "moex-spectra-t0", account+".env")
+	path := filepath.Join(home, ".config", "bdpb", "moex-spectra-"+stand, account+".env")
 	info, err := os.Lstat(path)
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
 		return "", invalid
@@ -220,23 +220,36 @@ func run() error {
 	t0 := len(args) == 4 && args[0] == "--t0"
 	login := os.Getenv("MOEX_TWIME_LOGIN")
 	dial := tunnel
-	if t0 {
+	if t0 || len(args) == 4 && args[0] == "--t1" {
 		if login != "" {
-			return errors.New("ambient login forbidden for T0")
+			return errors.New("ambient login forbidden for selected profile")
 		}
 		home, err := os.UserHomeDir()
 		if err != nil {
 			return err
 		}
-		login, err = login0(home, args[1])
+		login, err = profileLogin(home, args[0][2:], args[1])
 		if err != nil {
 			return err
 		}
 		args = args[2:]
-		dial = tunnel0
+		if t0 {
+			dial = tunnel0
+		} else {
+			dial = func(ctx context.Context, addr string) (net.Conn, error) {
+				if addr != trade && addr != recovery {
+					return nil, errors.New("unexpected T1 address")
+				}
+				_, port, err := net.SplitHostPort(addr)
+				if err != nil {
+					return nil, err
+				}
+				return new(net.Dialer).DialContext(ctx, "unix", "t1-phase/"+port)
+			}
+		}
 	}
 	if len(args) != 2 || (args[0] != "session" && args[0] != "last-five" && args[0] != "recovery") {
-		return errors.New("usage: t1-cert [--t0 ACCOUNT] session|last-five|recovery NEW_LOG_FILE")
+		return errors.New("usage: t1-cert [--t0 ACCOUNT | --t1 ACCOUNT] session|last-five|recovery NEW_LOG_FILE")
 	}
 	if login == "" || len(login) > twime.CredentialsLen {
 		return errors.New("missing or invalid login")

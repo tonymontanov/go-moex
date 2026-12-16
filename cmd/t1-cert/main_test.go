@@ -118,7 +118,7 @@ func TestT0(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, a+".env"), []byte("MOEX_TWIME_LOGIN='"+a+"'\n"), 0600); err != nil {
 			t.Fatal(err)
 		}
-		got, err := login0(home, a)
+		got, err := profileLogin(home, "t0", a)
 		if strings.HasPrefix(a, "FZ0002") {
 			if err != nil || got != a {
 				t.Fatal(a, err)
