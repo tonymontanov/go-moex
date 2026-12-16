@@ -52,6 +52,7 @@ type Instrument struct {
 	ContractMultiplierExact  decimal.Decimal // Zero when absent in v8/v9.
 	TradingStatus            simba.SecurityTradingStatus
 	Currency                 string
+	SettlCurrency            string // SIMBA 120. Пустое поле не заменять валютой котировки.
 	MarketSegmentID          byte
 	TradingSessionID         uint8
 	ExchangeTradingSessionID int32
@@ -461,6 +462,7 @@ func (s *InstrumentSession) onDefinition(v simba.SecurityDefinitionView, version
 		ContractMultiplierExact:  multiplier,
 		TradingStatus:            v.TradingStatus(),
 		Currency:                 string(v.Currency()),
+		SettlCurrency:            string(v.SettlCurrency()),
 		MarketSegmentID:          v.MarketSegmentID(),
 		TradingSessionID:         v.TradingSessionID(),
 		ExchangeTradingSessionID: v.ExchangeTradingSessionID(),
@@ -634,3 +636,6 @@ func (mc *MarketDataClient) WatchInstruments(ctx context.Context, cfg Instrument
 	}()
 	return s, nil
 }
+
+// SettlementCurrency даёт валюту расчётов только при наличии поля SIMBA 120.
+func (i *Instrument) SettlementCurrency() string { return i.SettlCurrency }

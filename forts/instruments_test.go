@@ -224,3 +224,42 @@ func TestInstrumentSessionMassStatus(t *testing.T) {
 		t.Fatal("malformed group accepted")
 	}
 }
+
+func TestInstrumentSettlementCurrency(t *testing.T) {
+	for _, buf := range loadInfoFixture(t) {
+		packet, err := simba.ParsePacket(buf, 8)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for {
+			msg, ok, err := packet.Next()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !ok {
+				break
+			}
+			if msg.Kind != simba.KindSecurityDefinition {
+				continue
+			}
+			session := NewInstrumentSession(InstrumentSessionConfig{})
+			for _, value := range []string{"EUR", ""} {
+				// В версии 8 поле 120 начинается с байта 242 корневого блока.
+				dst := msg.Body()[242:245]
+				clear(dst)
+				copy(dst, value)
+				view, ok := msg.SecurityDefinitionView()
+				if !ok {
+					t.Fatal("definition")
+				}
+				session.onDefinition(view, msg.Header.Version, 1)
+				i, ok := session.Get(view.SecurityID())
+				if !ok || i.SettlementCurrency() != value || i.Currency == value {
+					t.Fatal(i.Currency, i.SettlementCurrency())
+				}
+			}
+			return
+		}
+	}
+	t.Fatal("no definitions")
+}
