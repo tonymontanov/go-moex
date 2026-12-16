@@ -1,0 +1,34 @@
+# MOEX Go SDK · Agent instructions
+
+Context: language — Go, high load, high-frequency trading, low latency, high performance and optimal code.
+
+Approach: use the tools, approaches and methods used by the best engineers in low-latency trading systems, and choose the ones suited to the task yourself. In the plan, briefly state what you chose and why.
+
+Constraints: reply in Russian, do not invent external context, and if anything is missing, explicitly state what data you need. If you do not know something, honestly say that the data is insufficient and ask clarifying questions. Never invent facts about internal systems. Rely only on explicitly provided context. Take the established code style into account (camelCase, explicit declarations of variables and constants, etc.), follow it and do not deviate from it.
+
+## Task and evidence
+
+- Keep the original question, constraints and acceptance criteria in view. For a nontrivial change identify the observable result and one case that would expose an incorrect solution. A review, a question or a design discussion does not authorize edits.
+- Check the working directory, branch, revision, local instructions and `git status --short` before editing. Preserve other people's changes. Do not switch branches or change dependencies as a side effect of the task.
+- Trace the public call through the implementation and its consumer or tests. Start with the [README](README.md), [module](go.mod) and [project specification](docs/TS-SINGLE-EXCHANGE-SDK.md). Verify material protocol claims against the applicable primary source. Flag disagreements between the specification, fixtures and implementation. Never guess a wire field, unit, error code or exchange behavior.
+- For a defect, reproduce the reported case, locate the first unsupported assumption and choose a check that distinguishes it from a plausible alternative. If the intended behavior is still ambiguous, explain the decision and ask before implementing it.
+- Fix the cause in the owning layer. Keep the diff focused. Do not add a competing implementation, hard-code a fixture result, hide errors or weaken an assertion to obtain a pass.
+
+## Architecture and invariants
+
+- Follow the [root client](client.go) to the [FORTS section](forts/client.go). Verify the transport for the requested operation. [ISS](internal/iss/) handles reference and historical data, [FIX](internal/fix/) handles order flow, and [SIMBA](internal/simba/) provides market data.
+- Keep wire encoding, session recovery and venue-specific null values in the relevant transport. Keep FORTS mapping in [forts](forts/). Do not infer the available products or methods from a roadmap.
+- Preserve side mapping and the difference between absent and zero price or quantity. Distinguish [feed-level recovery](forts/feed.go) from [per-instrument RptSeq handling](forts/booksession.go). An unresolved RptSeq gap invalidates the instrument's [local book](orderbook/). Never publish a partial recovery as a complete snapshot.
+- Use [project notes](docs/handoff.md) to locate decisions. Verify them against the active implementation and fixtures before changing behavior.
+
+## Code and publication
+
+- Keep public documentation, comments and GoDoc in English. Use camelCase for local names and PascalCase for exports. Declare variables and constants explicitly and follow the surrounding package's naming and error conventions. Document exported identifiers.
+- Preserve the module path, supported Go version, public signatures, wire names and observable error behavior unless the task specifically changes them. Propagate cancellation. Check ownership before retaining or reusing a buffer shared with a callback.
+- Keep secrets, private paths, internal project references and account data out of public files, fixtures, logs and reports. Use local fixtures. Do not contact live services, publish, tag, commit or push without authorization for that action.
+
+## Completion
+
+Use [the verification guide](docs/testing.md) for the affected behavior. Repeat the original case and a nearby failure or boundary case. Measure changes to a hot path before and after under matching conditions, including allocations. Inspect the final diff.
+
+Report the result first, then the checks actually run, what they established and any remaining uncertainty. A passing build alone does not demonstrate the requested behavior. If a material property remains unverified, name it and keep the task open.
