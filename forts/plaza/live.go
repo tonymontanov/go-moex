@@ -257,6 +257,8 @@ func readStreams(ctx context.Context, account, dir, ini string, port int, emit f
 					break
 				}
 				secondary = &accountCheckReader{request: request, start: time.Now().UTC(), replica: NewParticipantReplica(account)}
+				secondary.progress, _ = request.Context.Value(progressKey{}).(*CheckProgress)
+				secondary.progress.mark(checkOpening, secondary.replica)
 				if err := secondary.open(conn, account, dir); err != nil {
 					secondary.close()
 					secondary = nil
@@ -285,6 +287,9 @@ func readStreams(ctx context.Context, account, dir, ini string, port int, emit f
 		if secondary != nil {
 			if done, err := secondary.poll(); done {
 				request := secondary.request
+				if err == nil {
+					secondary.progress.mark(checkClosing, secondary.replica)
+				}
 				secondary.close()
 				secondary = nil
 				request.Done <- err
@@ -607,6 +612,7 @@ func ReadFuturesRate(ctx context.Context, dir, ini string, port int, session, in
 // Дополнительные слушатели получают свой начальный снимок и переходят
 // ONLINE. Первичные подписки обрабатываются всё это время и не закрываются.
 type accountCheckReader struct {
+	progress  *CheckProgress
 	request   AccountCheck
 	replica   *Replica
 	start     time.Time
@@ -643,6 +649,7 @@ func (a *accountCheckReader) poll() (bool, error) {
 	if e := a.request.Context.Err(); e != nil {
 		return true, e
 	}
+	a.progress.mark(checkPolling, a.replica)
 	for _, l := range a.listeners {
 		if l.err != nil {
 			return true, l.err
@@ -657,10 +664,12 @@ func (a *accountCheckReader) poll() (bool, error) {
 	}
 	funds, ok := a.replica.ParticipantFunds()
 	if !ok {
+		a.progress.mark(checkFunds, a.replica)
 		return false, nil
 	}
 	s, why := a.replica.Snapshot()
 	if why != "" && why != EmptyVisibility {
+		a.progress.mark(checkSnapshot, a.replica)
 		return false, nil
 	}
 	return a.confirm(s, why, funds)
@@ -670,9 +679,11 @@ func (a *accountCheckReader) confirm(s Snapshot, why string, funds FundsSnapshot
 	if err := a.request.Context.Err(); err != nil {
 		return true, err
 	}
+	a.progress.mark(checkComparing, a.replica)
 	err := a.request.Confirm(s, why, funds, a.start)
 	// Пока первая реплика ждёт commit или rollback, сохраняем вторую подписку и исходный срок.
 	if err == ErrPrimaryTransaction {
+		a.progress.mark(checkPrimary, a.replica)
 		return false, nil
 	}
 	return true, err

@@ -190,3 +190,20 @@ func TestPrimaryTransactionBoundary(t *testing.T) {
 		cancel()
 	}
 }
+
+func TestCheckProgress(t *testing.T) {
+	ctx, p := WithCheckProgress(t.Context())
+	r := NewParticipantReplica("FZ0002X")
+	r.states[Book].life = 1
+	r.states[Positions].life = 2
+	r.states[Positions].tx = true
+	r.states[Participant].life = 1
+	r.states[Participant].online = true
+	reader := accountCheckReader{request: AccountCheck{Context: ctx, Confirm: func(Snapshot, string, FundsSnapshot, time.Time) error { return ErrPrimaryTransaction }}, progress: p, replica: r}
+	if done, e := reader.poll(); done || e != nil || p.Code() != checkFunds<<8|225 {
+		t.Fatal(done, e, p.Code())
+	}
+	if done, e := reader.confirm(Snapshot{}, "", FundsSnapshot{}); done || e != nil || p.Code() != checkPrimary<<8|225 {
+		t.Fatal(done, e, p.Code())
+	}
+}
