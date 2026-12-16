@@ -379,14 +379,21 @@ func (a *AccountGateway) RequireOrderPermitWithMarket(id uint64, revision int64,
 // WriteCapture сериализует три потока в формате plaza.Replay из состояния
 // шлюза. Снимок согласован на одной ревизии с журналом.
 func (a *AccountGateway) WriteCapture(w io.Writer) error {
-	a.mu.Lock()
-	rows := append([]plaza.Row(nil), a.rows...)
-	deals, position := append([]plaza.Row(nil), a.deals...), a.position
-	a.mu.Unlock()
 	enc := json.NewEncoder(w)
 	if err := enc.Encode(plaza.RecordHeader{Version: 1, Account: a.account}); err != nil {
 		return err
 	}
+	if err := a.writeEvents(func(e plaza.Event) error { return enc.Encode(e) }); err != nil {
+		return err
+	}
+	return enc.Encode(plaza.Event{Kind: "end"})
+}
+
+func (a *AccountGateway) writeEvents(emit func(plaza.Event) error) error {
+	a.mu.Lock()
+	rows := append([]plaza.Row(nil), a.rows...)
+	deals, position := append([]plaza.Row(nil), a.deals...), a.position
+	a.mu.Unlock()
 	for _, s := range []plaza.Stream{plaza.Book, plaza.Trades, plaza.Positions} {
 		events := []plaza.Event{{Stream: s, Kind: "life", Value: a.life}, {Stream: s, Kind: "begin"}}
 		row := func(table string, r plaza.Row) {
@@ -408,12 +415,12 @@ func (a *AccountGateway) WriteCapture(w io.Writer) error {
 		}
 		events = append(events, plaza.Event{Stream: s, Kind: "commit"}, plaza.Event{Stream: s, Kind: "online"})
 		for _, e := range events {
-			if err := enc.Encode(e); err != nil {
+			if err := emit(e); err != nil {
 				return err
 			}
 		}
 	}
-	return enc.Encode(plaza.Event{Kind: "end"})
+	return nil
 }
 
 // RecordSessionReady добавляет служебное сообщение до входа клиента.
