@@ -12,10 +12,14 @@ import (
 // Только диагностическая сборка. События одного listener идут последовательно
 // на потоке cg_conn_process. Содержимое строк и идентификаторы не сохраняем.
 type streamProbe struct {
-	online bool
-	kind   uint32
-	total  byMessage
-	live   byMessage
+	online              bool
+	onlineAt, lastEvent time.Time
+	gap                 time.Duration
+	tables              map[string]uint64
+	rows, emptyCommits  uint64
+	kind                uint32
+	total               byMessage
+	live                byMessage
 }
 
 type messageCounts struct {
@@ -42,6 +46,8 @@ func (p *streamProbe) record(kind uint32, at time.Time) {
 	p.total.add(kind, at)
 	if p.online {
 		p.live.add(kind, at)
+		p.gap = max(p.gap, at.Sub(p.lastEvent))
+		p.lastEvent = at
 	}
 }
 
@@ -81,16 +87,50 @@ func (p *streamProbe) delivered(event string) {
 	switch event {
 	case "online":
 		p.online = true
+		p.onlineAt = p.total[p.kind].last
+		p.lastEvent = p.onlineAt
+	case "begin":
+		p.rows = 0
+	case "row":
+		p.rows++
+	case "commit":
+		if p.online && p.rows == 0 {
+			p.emptyCommits++
+		}
 	case "close", "life":
 		p.online = false
 	}
 }
 
+func (p *streamProbe) table(name string) {
+	if !p.online {
+		return
+	}
+	switch name {
+	case "info", "heartbeat", "sys_events", "part", "part_sa", "position", "orders_log", "user_deal", "orders":
+	default:
+		name = "other"
+	}
+	if p.tables == nil {
+		p.tables = make(map[string]uint64)
+	}
+	p.tables[name]++
+}
+
 func (p *streamProbe) finish(stream Stream) {
+	now := time.Now()
+	var tail, duration time.Duration
+	if !p.onlineAt.IsZero() {
+		tail = now.Sub(p.lastEvent)
+		duration = now.Sub(p.onlineAt)
+	}
 	b, err := json.Marshal(struct {
-		Stream             Stream
-		Total, AfterOnline byMessage
-	}{stream, p.total, p.live})
+		Stream                         Stream
+		Total, AfterOnline             byMessage
+		Tables                         map[string]uint64
+		EmptyCommits                   uint64
+		OnlineNS, MaxSilenceNS, TailNS int64
+	}{stream, p.total, p.live, p.tables, p.emptyCommits, duration.Nanoseconds(), max(p.gap, tail).Nanoseconds(), tail.Nanoseconds()})
 	if err == nil {
 		fmt.Fprintf(os.Stderr, "plaza diagnostics: %s\n", b)
 	}

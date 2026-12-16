@@ -28,3 +28,20 @@ func TestProbeTracksDelivery(t *testing.T) {
 		t.Fatal("incorrect raw and delivered counts")
 	}
 }
+
+func TestProbeIdle(t *testing.T) {
+	var p streamProbe
+	t0 := time.Unix(1, 0)
+	p.record(2, t0)
+	p.delivered("online")
+	p.record(3, t0.Add(time.Second))
+	p.delivered("begin")
+	p.record(1, t0.Add(2*time.Second))
+	p.table("heartbeat")
+	p.record(4, t0.Add(9*time.Second))
+	p.delivered("commit")
+	p.table("private")
+	if p.gap != 7*time.Second || p.emptyCommits != 1 || p.tables["heartbeat"] != 1 || p.tables["other"] != 1 || len(p.tables) != 2 {
+		t.Fatal("неверная статистика потока")
+	}
+}

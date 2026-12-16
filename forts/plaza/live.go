@@ -331,6 +331,7 @@ func (l *listener) receive(native *C.cg_listener_t, m *C.struct_cg_msg_t) error 
 	case C.CG_MSG_STREAM_DATA:
 		msg := (*C.struct_cg_msg_streamdata_t)(unsafe.Pointer(m))
 		e.Table = C.GoString(msg.msg_name)
+		l.probe.table(e.Table)
 		if !observedTable(l.name, e.Table, l.withClearing) {
 			return nil
 		}
