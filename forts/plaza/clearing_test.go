@@ -140,7 +140,7 @@ func TestClearingDiagnostics(t *testing.T) {
 	tx := clearTxn(Clearing, "sys_events", clr(2))
 	tx[2].Kind = "rollback"
 	apply(tx...)
-	if o.Diagnostics() != (ClearingDiagnostics{}) {
+	if o.Diagnostics() != (ClearingDiagnostics{PartOnline: true, CLROnline: true}) {
 		t.Fatal("snapshot or rollback counted")
 	}
 	apply(clearTxn(Participant, "sys_events", mark(1, 10, 305, "19:12", "session_data_ready"))...)
@@ -154,7 +154,7 @@ func TestClearingDiagnostics(t *testing.T) {
 	bad.exchangeMoment = "2026-12-07T19:13:00.000"
 	apply(clearTxn(Clearing, "sys_events", bad)...)
 	apply(Event{Stream: Clearing, Kind: "begin"}, Event{Stream: Clearing, Kind: "commit"})
-	want := ClearingDiagnostics{CLREvents: 2, CLRType3: 1, InvalidID: 1, WrongName: 1, WrongSession: 1, WrongDate: 1, PARTType1: 1}
+	want := ClearingDiagnostics{PartOnline: true, CLROnline: true, CLREvents: 2, CLRType3: 1, InvalidID: 1, WrongName: 1, WrongSession: 1, WrongDate: 1, PARTType1: 1}
 	if got := o.Diagnostics(); got != want {
 		t.Fatalf("diagnostics %+v", got)
 	}
@@ -167,5 +167,41 @@ func TestClearingDiagnostics(t *testing.T) {
 	}
 	if _, ok := o.Proof(); ok {
 		t.Fatal("diagnostics granted readiness")
+	}
+}
+
+func TestStartDiagnostics(t *testing.T) {
+	o, err := NewClearingObservation("TEST001", clearingDay, 304, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	send := func(es ...Event) {
+		for _, e := range es {
+			if err := o.Apply(e); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	send(Event{Stream: Clearing, Kind: "life", Value: 1}, Event{Stream: Participant, Kind: "life", Value: 1})
+	start := func(rev int64) []Event {
+		return clearTxn(Participant, "sys_events", mark(5, rev, 304, "16:00", "clearing_started"))
+	}
+	rolled := start(1)
+	rolled[2].Kind = "rollback"
+	send(rolled...)
+	send(start(2)...)
+	send(Event{Stream: Participant, Kind: "online"})
+	crossing := start(3)
+	send(crossing[:2]...)
+	send(Event{Stream: Clearing, Kind: "online"})
+	send(crossing[2])
+	send(clearTxn(Participant, "sys_events", mark(5, 4, 305, "16:00", "other"))...)
+	d := o.Diagnostics()
+	if d.Started || !d.PartOnline || !d.CLROnline || d.SnapshotStarts != 1 || d.BetweenStarts != 1 || d.LiveStarts != 1 || d.StartWrongSession != 1 || d.StartWrongName != 1 {
+		t.Fatal(d)
+	}
+	send(start(5)...)
+	if !o.Diagnostics().Started {
+		t.Fatal(o.Diagnostics())
 	}
 }

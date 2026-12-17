@@ -50,7 +50,15 @@ func TestClearingProgressReportsTransitionsOnly(t *testing.T) {
 	}
 	report()
 	report()
-	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	var lines []string
+	for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+		if strings.Contains(line, " clearing: ") {
+			lines = append(lines, line)
+		}
+	}
+	if strings.Count(buf.String(), " clearing progress: ") != 2 {
+		t.Fatal(buf.String())
+	}
 	if len(lines) != 3 {
 		t.Fatalf("status count %d", len(lines))
 	}

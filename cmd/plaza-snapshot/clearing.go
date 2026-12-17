@@ -18,8 +18,13 @@ import (
 // локального наблюдения. В stdout остаётся единственный итоговый JSON.
 func clearingProgress(w io.Writer, obs *plaza.ClearingObservation) func() {
 	previous := ""
+	var prior plaza.ClearingDiagnostics
 	return func() {
 		status := obs.Status()
+		if d := obs.Diagnostics(); d != prior {
+			fmt.Fprintf(w, "%s clearing progress: %+v\n", time.Now().UTC().Format(time.RFC3339Nano), d)
+			prior = d
+		}
 		if status != previous {
 			fmt.Fprintf(w, "%s clearing: %s\n", time.Now().UTC().Format(time.RFC3339Nano), status)
 			previous = status

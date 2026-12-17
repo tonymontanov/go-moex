@@ -30,9 +30,12 @@ type ClearingEvent struct {
 	Time string `json:"server_time"`
 }
 
-// ClearingDiagnostics учитывает только подтверждённые события после ONLINE
-// обеих подписок. Одно событие может иметь несколько несовпадений.
+// ClearingDiagnostics различает строки старта из снимка, между ONLINE
+// и в живом потоке. Первые две группы не участвуют в доказательстве.
 type ClearingDiagnostics struct {
+	PartOnline, CLROnline                                              bool
+	SnapshotStarts, BetweenStarts, LiveStarts                          uint64
+	StartInvalidID, StartWrongName, StartWrongSession, StartWrongDate  uint64
 	CLREvents, CLRType3, InvalidID, WrongName, WrongSession, WrongDate uint64
 	PARTType1                                                          uint64
 	Started, CLRReady, MoneyCaptured, PARTReady                        bool
@@ -40,6 +43,7 @@ type ClearingDiagnostics struct {
 
 func (o *ClearingObservation) Diagnostics() ClearingDiagnostics {
 	d := o.diagnostics
+	d.PartOnline, d.CLROnline = o.replica.states[Participant].online, o.replica.states[Clearing].online
 	d.Started = o.start.seq != 0
 	d.CLRReady = o.clrReady.seq != 0
 	d.MoneyCaptured = o.money.seq != 0
@@ -48,6 +52,7 @@ func (o *ClearingObservation) Diagnostics() ClearingDiagnostics {
 }
 
 type ClearingObservation struct {
+	early                             [2]uint64
 	diagnostics                       ClearingDiagnostics
 	replica                           *Replica
 	date                              string
@@ -99,6 +104,24 @@ func (o *ClearingObservation) apply(e Event) error {
 	if err := o.replica.Apply(e); err != nil {
 		return err
 	}
+	if e.Stream == Participant {
+		switch e.Kind {
+		case "row":
+			if e.Table == "sys_events" && e.Row.eventType == 5 && !e.Row.Removed && e.Row.seq == 0 {
+				if s.online || o.replica.states[Clearing].online {
+					o.early[1]++
+				} else {
+					o.early[0]++
+				}
+			}
+		case "commit":
+			o.diagnostics.SnapshotStarts += o.early[0]
+			o.diagnostics.BetweenStarts += o.early[1]
+			o.early = [2]uint64{}
+		case "rollback":
+			o.early = [2]uint64{}
+		}
+	}
 	if e.Kind != "commit" {
 		return nil
 	}
@@ -115,6 +138,20 @@ func (o *ClearingObservation) apply(e Event) error {
 		// Встреченный до начала целевого клиринга архив не участвует.
 		switch {
 		case e.Stream == Participant && event.eventType == 5:
+			d := &o.diagnostics
+			d.LiveStarts++
+			if event.eventID <= 0 {
+				d.StartInvalidID++
+			}
+			if event.eventName != "clearing_started" {
+				d.StartWrongName++
+			}
+			if event.Session != o.closing {
+				d.StartWrongSession++
+			}
+			if !o.onDate(event) {
+				d.StartWrongDate++
+			}
 			if o.start.seq != 0 || o.partReady.seq != 0 {
 				return fmt.Errorf("another clearing started during observation")
 			}
