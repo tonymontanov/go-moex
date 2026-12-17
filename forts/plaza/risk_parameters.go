@@ -28,6 +28,7 @@ type RiskParameter struct {
 }
 
 var riskFields = map[string]string{
+	"multileg_dictionary":           "isin_id:i4 isin_id_leg:i4 leg_order_no:i1",
 	"currency_params":               "currency_id:i4 radius:f",
 	"base_contracts_params":         "base_contract_code:c25 code_mcs:c25 volat_num:i1 has_options:i1 percent_rate:d16.5 somc:f msp_type:i1 currency_id:i4 spot_price:f mr1:f mr2:f mr3:f mr1_lrc:f mr2_lrc:f mr3_lrc:f mr1_mrc:f mr2_mrc:f mr3_mrc:f mr1_hrc:f mr2_hrc:f mr3_hrc:f mr1_erc:f mr2_erc:f mr3_erc:f lk1:i8 lk2:i8 risk_points_n:i4 window_size:f option_model:i1 asset_class:i4 cf_risk:f signs:i4",
 	"futures_params":                "isin:c25 isin_id:i4 base_contract_code:c25 risk_range_center:d16.5 spread_aspect:i1 step_price:f exp_date:t settlement_price:d16.5 min_step:f lot:i4 xlot_volume:f attribute:i4 interest_rate_risk_up:f interest_rate_risk_down:f time_to_expiration:f normalized_spot:f mr_addon_up:f mr_addon_down:f enforce_ims_half_netting:i1 tas_base_fut_isin_id:i4",
