@@ -209,7 +209,7 @@ func readStreams(ctx context.Context, account, dir, ini string, port int, emit f
 		if name == positionIndex {
 			stream = Positions
 		}
-		if name == directory || name == settlementIndex {
+		if name == directory || name == settlementIndex || name == riskReference {
 			stream = Profile
 		}
 		url := "p2repl://" + string(stream) + ";scheme=|FILE|" + filepath.Join(dir, schemas[stream]) + "|CustReplScheme"
@@ -369,8 +369,8 @@ func (l *listener) scheme(native *C.cg_listener_t) error {
 			desc[C.GoString(f.name)] = field{int(f.offset), int(f.size), C.GoString(f._type)}
 		}
 		required := fields[name]
-		if l.name == riskInfo {
-			required = riskFields[name]
+		if l.name == riskInfo || l.name == riskReference {
+			required = riskLayout(l.name)[name]
 		}
 		if l.name == positionIndex && name == "info" {
 			required = "trades_rev:i8 trades_lifenum:i8 server_time:t"
@@ -390,8 +390,8 @@ func (l *listener) scheme(native *C.cg_listener_t) error {
 		l.layout[name] = desc
 	}
 	requiredTables := fields
-	if l.name == riskInfo {
-		requiredTables = riskFields
+	if l.name == riskInfo || l.name == riskReference {
+		requiredTables = riskLayout(l.name)
 	}
 	for name := range requiredTables {
 		if observedTable(l.name, name, l.withClearing) && l.layout[name] == nil {
@@ -522,7 +522,7 @@ func (l *listener) decode(name string, data []byte) (Row, error) {
 	if r.Removed {
 		return r, nil
 	}
-	if l.name == riskInfo {
+	if l.name == riskInfo || l.name == riskReference && name != "user" {
 		return l.decodeRisk(name, r, value)
 	}
 	if name == "fut_vcb" || name == "fut_sess_contents" {

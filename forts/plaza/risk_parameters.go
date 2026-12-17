@@ -15,10 +15,11 @@ const riskInfo Stream = "FORTS_INFO_REPL"
 // Параметры фьючерсов для диагностики покрытия. Это не результат расчёта
 // начальной маржи. Отсутствие строки клиента не означает нулевой риск.
 type RiskParameters struct {
-	Life   int64                      `json:"life"`
-	Online time.Time                  `json:"online_at"`
-	Tables map[string][]RiskParameter `json:"tables"`
-	Digest string                     `json:"sha256"`
+	ReferenceLife int64                      `json:"reference_life,omitempty"`
+	Life          int64                      `json:"life"`
+	Online        time.Time                  `json:"online_at"`
+	Tables        map[string][]RiskParameter `json:"tables"`
+	Digest        string                     `json:"sha256"`
 }
 
 type RiskParameter struct {
@@ -36,27 +37,50 @@ var riskFields = map[string]string{
 	"brokers_base_contracts_params": "broker_code:c4 base_contract_code:c25 coeff_im:d16.5",
 }
 
-func riskSnapshot(ctx context.Context, read func(func(Event) error) error) (RiskParameters, error) {
+const riskReference Stream = "risk_reference"
+
+var referenceRiskFields = map[string]string{
+	"user":              "client_code:c7 login:c20",
+	"investor":          riskFields["investor"],
+	"fut_sess_contents": "sess_id:i4 isin_id:i4 isin:c25 base_contract_code:c25 buy_deposit_lrc:d16.2 sell_deposit_lrc:d16.2 buy_deposit_mrc:d16.2 sell_deposit_mrc:d16.2 buy_deposit_hrc:d16.2 sell_deposit_hrc:d16.2 buy_deposit_erc:d16.2 sell_deposit_erc:d16.2",
+}
+
+func riskLayout(stream Stream) map[string]string {
+	if stream == riskReference {
+		return referenceRiskFields
+	}
+	return riskFields
+}
+
+func riskSnapshot(ctx context.Context, pair bool, read func(func(Event) error) error) (RiskParameters, error) {
 	var out RiskParameters
 	replica := &Replica{states: make(map[Stream]*streamState)}
 	replica.reset(riskInfo, 0)
+	if pair {
+		replica.reset(riskReference, 0)
+	}
 	done := errors.New("risk snapshot complete")
 	type key struct {
-		table string
-		rev   int64
+		stream Stream
+		table  string
+		rev    int64
 	}
 	seen := make(map[key]Row)
 	err := read(func(e Event) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if e.Stream != riskInfo || e.Kind == "close" {
+		if replica.states[e.Stream] == nil || e.Kind == "close" {
 			return fmt.Errorf("risk stream closed before ONLINE: life=%d rows=%d", replica.states[riskInfo].life, len(seen))
 		}
 		if e.Kind == "life" {
-			clear(seen)
+			for k := range seen {
+				if k.stream == e.Stream {
+					delete(seen, k)
+				}
+			}
 		}
-		s := replica.states[riskInfo]
+		s := replica.states[e.Stream]
 		// В исходном снимке INFO биржа может очистить таблицу до
 		// заполнения. Сброс применяем в той же транзакции, что и данные.
 		reset := func(change Event) bool {
@@ -64,7 +88,7 @@ func riskSnapshot(ctx context.Context, read func(func(Event) error) error) (Risk
 				return false
 			}
 			for k := range seen {
-				if k.table == change.Table {
+				if k.stream == e.Stream && k.table == change.Table {
 					delete(seen, k)
 				}
 			}
@@ -79,7 +103,7 @@ func riskSnapshot(ctx context.Context, read func(func(Event) error) error) (Risk
 					continue
 				}
 				row := *change.Row
-				k := key{change.Table, row.Rev}
+				k := key{e.Stream, change.Table, row.Rev}
 				if old, ok := seen[k]; ok && old != row {
 					return errors.New("conflicting risk parameters")
 				}
@@ -89,21 +113,41 @@ func riskSnapshot(ctx context.Context, read func(func(Event) error) error) (Risk
 		if err := replica.Apply(e); err != nil {
 			return err
 		}
-		if e.Kind != "online" {
-			return nil
+		for _, state := range replica.states {
+			if !state.online || state.tx {
+				return nil
+			}
+		}
+		if pair && len(replica.states[riskReference].rows("user")) == 0 {
+			return errors.New("risk profile not confirmed")
 		}
 		tables := make(map[string][]RiskParameter)
-		for name := range riskFields {
-			tables[name] = []RiskParameter{}
-			for _, row := range s.rows(name) {
-				if !row.selectedClient {
+		for stream, state := range replica.states {
+			for name := range riskLayout(stream) {
+				if name == "user" {
 					continue
 				}
-				var values map[string]string
-				if json.Unmarshal([]byte(row.riskData), &values) != nil || len(values) == 0 {
-					return errors.New("invalid risk row")
+				label := name
+				if stream == riskReference {
+					label = "reference_" + name
 				}
-				tables[name] = append(tables[name], RiskParameter{row.Rev, values})
+				tables[label] = []RiskParameter{}
+				for _, row := range state.rows(name) {
+					if !row.selectedClient {
+						continue
+					}
+					var values map[string]string
+					if json.Unmarshal([]byte(row.riskData), &values) != nil || len(values) == 0 {
+						return errors.New("invalid risk row")
+					}
+					tables[label] = append(tables[label], RiskParameter{row.Rev, values})
+				}
+			}
+		}
+		if pair {
+			out.ReferenceLife = replica.states[riskReference].life
+			if len(tables["reference_fut_sess_contents"]) == 0 {
+				return errors.New("missing risk reference")
 			}
 		}
 		if len(tables["futures_params"]) == 0 || len(tables["base_contracts_params"]) == 0 {
@@ -113,7 +157,7 @@ func riskSnapshot(ctx context.Context, read func(func(Event) error) error) (Risk
 		if err != nil {
 			return err
 		}
-		out = RiskParameters{s.life, time.Now().UTC(), tables, fmt.Sprintf("%x", sha256.Sum256(raw))}
+		out.Life, out.Online, out.Tables, out.Digest = replica.states[riskInfo].life, time.Now().UTC(), tables, fmt.Sprintf("%x", sha256.Sum256(raw))
 		return done
 	})
 	if errors.Is(err, done) {

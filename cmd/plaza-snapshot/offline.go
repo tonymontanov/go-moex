@@ -26,3 +26,5 @@ func readPositionIndex(context.Context, string, string, string, string, int) (pl
 func readRiskParameters(context.Context, string, string, string, int) (plaza.RiskParameters, error) {
 	return plaza.RiskParameters{}, errors.New("risk parameters require CGate")
 }
+
+var readRiskPair = readRiskParameters

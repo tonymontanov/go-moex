@@ -14,7 +14,7 @@ import (
 )
 
 func ReadRiskParameters(ctx context.Context, account, dir, ini string, port int) (RiskParameters, error) {
-	return riskSnapshot(ctx, func(emit func(Event) error) error {
+	return riskSnapshot(ctx, false, func(emit func(Event) error) error {
 		return readStreams(ctx, account, dir, ini, port, emit, []Stream{riskInfo}, "", false)
 	})
 }
@@ -35,7 +35,7 @@ func (l *listener) decodeRisk(name string, r Row, value func(string) []byte) (Ro
 	}
 	values := make(map[string]string)
 	invalid := errors.New("invalid risk parameter")
-	for _, spec := range strings.Fields(riskFields[name]) {
+	for _, spec := range strings.Fields(riskLayout(l.name)[name]) {
 		k, kind, _ := strings.Cut(spec, ":")
 		if k == "client_code" || k == "broker_code" {
 			continue
@@ -84,4 +84,15 @@ func (l *listener) decodeRisk(name string, r Row, value func(string) []byte) (Ro
 	raw, err := json.Marshal(values)
 	r.selectedClient, r.riskData = true, string(raw)
 	return r, err
+}
+
+// ReadRiskPair получает INFO и REFDATA на одном соединении. Границы
+// потоков независимы, поэтому возвращаются оба номера жизни.
+func ReadRiskPair(ctx context.Context, account, login, dir, ini string, port int) (RiskParameters, error) {
+	if login == "" {
+		return RiskParameters{}, errors.New("missing risk profile")
+	}
+	return riskSnapshot(ctx, true, func(emit func(Event) error) error {
+		return readStreams(ctx, account, dir, ini, port, emit, []Stream{riskInfo, riskReference}, login, false)
+	})
 }
