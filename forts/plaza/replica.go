@@ -365,6 +365,11 @@ func ordered(rows map[int64]Row) []Row {
 	return result
 }
 
+// OrderPublicationInProgress — единственная строка info со статусом 0
+// на текущей жизни FORTS_TRADE_REPL. До следующей публикации orders
+// несогласован, снимок нельзя использовать для операций.
+const OrderPublicationInProgress = "order publication in progress"
+
 // EmptyVisibility означает, что потоки синхронизированы, но собственных строк нет.
 const EmptyVisibility = "no private rows corroborate the selected account"
 
@@ -391,6 +396,9 @@ func (r *Replica) Snapshot() (Snapshot, string) {
 	}
 	book, trade := r.states[Book], r.states[Trades]
 	info := book.rows("info")
+	if len(info) == 1 && info[0].Publication == 0 && info[0].TradesLife == trade.life && trade.life > 0 && info[0].TradesRev >= 0 {
+		return out, OrderPublicationInProgress
+	}
 	if len(info) != 1 || info[0].Publication != 1 {
 		return out, "waiting for completed order publication"
 	}

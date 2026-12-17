@@ -218,3 +218,36 @@ func TestVisiblePositions(t *testing.T) {
 		}
 	}
 }
+
+func TestOrderPublicationInProgress(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		id, life int64
+		state    int8
+	}{
+		{"refresh", 2, 20, 0}, {"other_life", 2, 21, 0}, {"duplicate", 3, 20, 0}, {"invalid", 2, 20, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := recorded(t)
+			apply := func(row Row) {
+				t.Helper()
+				for _, event := range []Event{{Stream: Book, Kind: "begin"}, {Stream: Book, Kind: "row", Table: "info", Row: &row}, {Stream: Book, Kind: "commit"}} {
+					if err := r.Apply(event); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			apply(Row{ID: tc.id, Rev: 3, Publication: tc.state, TradesLife: tc.life, TradesRev: 50})
+			s, why := r.Snapshot()
+			if why == "" || s.Complete() || (why == "order publication in progress") != (tc.name == "refresh") {
+				t.Fatal(why)
+			}
+			if tc.name == "refresh" {
+				apply(Row{ID: 2, Rev: 4, Publication: 1, TradesLife: 20, TradesRev: 50})
+				if s, why = r.Snapshot(); why != "" || !s.Complete() {
+					t.Fatal(why)
+				}
+			}
+		})
+	}
+}
