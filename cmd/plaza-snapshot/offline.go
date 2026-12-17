@@ -2,6 +2,8 @@
 
 package main
 
+import "time"
+
 import (
 	"context"
 	"errors"
@@ -29,3 +31,7 @@ func readRiskParameters(context.Context, string, string, string, int) (plaza.Ris
 
 var readRiskPair = readRiskParameters
 var readRiskMonitor = readRiskParameters
+
+func observeRiskMonitor(ctx context.Context, account, dir, ini string, port int, duration time.Duration) (plaza.RiskParameters, error) {
+	return readRiskMonitor(ctx, account, dir, ini, port)
+}

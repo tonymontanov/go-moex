@@ -18,6 +18,7 @@ var monitorFields = map[string]string{"rmt_im": "client_code:c7 rev_heartbeat:i8
 // Параметры фьючерсов для диагностики покрытия. Это не результат расчёта
 // начальной маржи. Отсутствие строки клиента не означает нулевой риск.
 type RiskParameters struct {
+	Window        *RiskWindow                `json:"window,omitempty"`
 	MonitorLife   int64                      `json:"monitor_life,omitempty"`
 	ReferenceLife int64                      `json:"reference_life,omitempty"`
 	Life          int64                      `json:"life"`
@@ -60,7 +61,24 @@ func riskLayout(stream Stream) map[string]string {
 	return riskFields
 }
 
+// RiskWindow описывает наблюдение после совместного ONLINE. Счётчик RMT
+// учитывает только строки выбранного клиента в завершённых транзакциях.
+type RiskWindow struct {
+	Started        time.Time       `json:"started_at"`
+	Initial        *RiskParameters `json:"initial"`
+	MonitorCommits uint64          `json:"monitor_commits"`
+	Commits        uint64          `json:"commits"`
+	Rollbacks      uint64          `json:"rollbacks"`
+	MonitorRows    uint64          `json:"monitor_rows"`
+}
+
 func riskSnapshot(ctx context.Context, pair, monitor bool, read func(func(Event) error) error) (RiskParameters, error) {
+	return observeRisk(ctx, pair, monitor, 0, time.Now, func(emit func(Event) error, _ func() error) error { return read(emit) })
+}
+
+func observeRisk(ctx context.Context, pair, monitor bool, duration time.Duration, now func() time.Time, read func(func(Event) error, func() error) error) (RiskParameters, error) {
+	var started time.Time
+	var window RiskWindow
 	var out RiskParameters
 	replica := &Replica{states: make(map[Stream]*streamState)}
 	replica.reset(riskInfo, 0)
@@ -77,61 +95,8 @@ func riskSnapshot(ctx context.Context, pair, monitor bool, read func(func(Event)
 		rev    int64
 	}
 	seen := make(map[key]Row)
-	err := read(func(e Event) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if replica.states[e.Stream] == nil || e.Kind == "close" {
-			return fmt.Errorf("risk stream closed before ONLINE: life=%d rows=%d", replica.states[riskInfo].life, len(seen))
-		}
-		if e.Kind == "life" {
-			for k := range seen {
-				if k.stream == e.Stream {
-					delete(seen, k)
-				}
-			}
-		}
-		s := replica.states[e.Stream]
-		// В исходном снимке INFO биржа может очистить таблицу до
-		// заполнения. Сброс применяем в той же транзакции, что и данные.
-		reset := func(change Event) bool {
-			if change.Kind != "clear" || change.Value != math.MaxInt64 {
-				return false
-			}
-			for k := range seen {
-				if k.stream == e.Stream && k.table == change.Table {
-					delete(seen, k)
-				}
-			}
-			return true
-		}
-		if !s.tx {
-			reset(e)
-		}
-		if e.Kind == "commit" {
-			for _, change := range s.pending {
-				if reset(change) || change.Kind != "row" {
-					continue
-				}
-				row := *change.Row
-				k := key{e.Stream, change.Table, row.Rev}
-				if old, ok := seen[k]; ok && old != row {
-					return errors.New("conflicting risk parameters")
-				}
-				seen[k] = row
-			}
-		}
-		if err := replica.Apply(e); err != nil {
-			return err
-		}
-		for _, state := range replica.states {
-			if !state.online || state.tx {
-				return nil
-			}
-		}
-		if pair && len(replica.states[riskReference].rows("user")) == 0 {
-			return errors.New("risk profile not confirmed")
-		}
+	required := map[Stream][]string{riskInfo: {"futures_params", "base_contracts_params"}, riskReference: {"user", "fut_sess_contents"}}
+	capture := func() error {
 		tables := make(map[string][]RiskParameter)
 		for stream, state := range replica.states {
 			for name := range riskLayout(stream) {
@@ -171,9 +136,150 @@ func riskSnapshot(ctx context.Context, pair, monitor bool, read func(func(Event)
 		if err != nil {
 			return err
 		}
-		out.Life, out.Online, out.Tables, out.Digest = replica.states[riskInfo].life, time.Now().UTC(), tables, fmt.Sprintf("%x", sha256.Sum256(raw))
+		out.Life, out.Online, out.Tables, out.Digest = replica.states[riskInfo].life, now().UTC(), tables, fmt.Sprintf("%x", sha256.Sum256(raw))
+		return nil
+	}
+	err := read(func(e Event) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if replica.states[e.Stream] == nil || e.Kind == "close" {
+			return fmt.Errorf("risk stream closed before ONLINE: life=%d rows=%d", replica.states[riskInfo].life, len(seen))
+		}
+		if e.Kind == "life" {
+			if !started.IsZero() {
+				return errors.New("risk stream generation reset")
+			}
+			for k := range seen {
+				if k.stream == e.Stream {
+					delete(seen, k)
+				}
+			}
+		}
+		s := replica.states[e.Stream]
+		// В исходном снимке INFO биржа может очистить таблицу до
+		// заполнения. Сброс применяем в той же транзакции, что и данные.
+		reset := func(change Event) bool {
+			if change.Kind != "clear" || change.Value != math.MaxInt64 {
+				return false
+			}
+			for k := range seen {
+				if k.stream == e.Stream && k.table == change.Table {
+					delete(seen, k)
+				}
+			}
+			return true
+		}
+		if !started.IsZero() && e.Kind == "clear" && e.Value == math.MaxInt64 && !s.tx {
+			return errors.New("risk table reset")
+		}
+		if !s.tx {
+			reset(e)
+		}
+		if e.Kind == "commit" {
+			for _, change := range s.pending {
+				if reset(change) {
+					if !started.IsZero() {
+						return errors.New("risk table reset")
+					}
+					continue
+				}
+				if change.Kind != "row" {
+					continue
+				}
+				row := *change.Row
+				k := key{e.Stream, change.Table, row.Rev}
+				if old, ok := seen[k]; ok && old != row {
+					return errors.New("conflicting risk parameters")
+				}
+				if _, exists := seen[k]; duration > 0 && len(seen) >= 250000 && !exists {
+					return errors.New("risk observation revision limit")
+				}
+				seen[k] = row
+			}
+		}
+		if duration > 0 && len(s.pending) >= 250000 && (e.Kind == "row" || e.Kind == "clear") {
+			return errors.New("risk transaction limit")
+		}
+		var prior int64
+		if t := s.tables["rmt_im"]; t != nil {
+			prior = t.rev
+		}
+		if err := replica.Apply(e); err != nil {
+			return err
+		}
+		if !started.IsZero() {
+			switch e.Kind {
+			case "commit":
+				window.Commits++
+				if e.Stream == riskMonitor {
+					window.MonitorCommits++
+					if table := s.tables["rmt_im"]; table != nil && table.rev > prior {
+						for _, row := range table.rows {
+							if row.selectedClient && row.Rev > prior {
+								window.MonitorRows++
+							}
+						}
+					}
+				}
+			case "rollback":
+				window.Rollbacks++
+			}
+			if e.Kind == "commit" || (e.Kind == "clear" && !s.tx) {
+				for _, name := range required[e.Stream] {
+					t := s.tables[name]
+					if t == nil || len(t.rows) == 0 {
+						return fmt.Errorf("risk table lost: %s", name)
+					}
+				}
+			}
+		}
+		for _, state := range replica.states {
+			if !state.online || state.tx {
+				return nil
+			}
+		}
+		if pair && len(replica.states[riskReference].rows("user")) == 0 {
+			return errors.New("risk profile not confirmed")
+		}
+		if duration == 0 {
+			if err := capture(); err != nil {
+				return err
+			}
+			return done
+		}
+		return nil
+	}, func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		for _, state := range replica.states {
+			if !state.online || state.tx {
+				return nil
+			}
+		}
+		if started.IsZero() {
+			if err := capture(); err != nil {
+				return err
+			}
+			started = now()
+			initial := out
+			window.Started, window.Initial = started.UTC(), &initial
+			out = RiskParameters{}
+			return nil
+		}
+		if now().Sub(started) < duration {
+			return nil
+		}
+		if err := capture(); err != nil {
+			return err
+		}
+		out.Window = &window
 		return done
 	})
+	if ctx.Err() != nil {
+		return RiskParameters{}, ctx.Err()
+	}
 	if errors.Is(err, done) {
 		return out, nil
 	}

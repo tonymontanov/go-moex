@@ -10,6 +10,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -105,5 +106,16 @@ func ReadRiskMonitor(ctx context.Context, account, login, dir, ini string, port 
 	}
 	return riskSnapshot(ctx, true, true, func(emit func(Event) error) error {
 		return readStreams(ctx, account, dir, ini, port, emit, []Stream{riskInfo, riskReference, riskMonitor}, login, false)
+	})
+}
+
+// ObserveRiskMonitor возвращает конечный согласованный срез и статистику
+// непрерывной подписки после первого снимка. Не выдаёт разрешение на торги.
+func ObserveRiskMonitor(ctx context.Context, account, login, dir, ini string, port int, duration time.Duration) (RiskParameters, error) {
+	if login == "" || duration <= 0 {
+		return RiskParameters{}, errors.New("invalid risk observation")
+	}
+	return observeRisk(ctx, true, true, duration, time.Now, func(emit func(Event) error, poll func() error) error {
+		return pollStreams(ctx, account, dir, ini, port, emit, []Stream{riskInfo, riskReference, riskMonitor}, login, false, poll)
 	})
 }

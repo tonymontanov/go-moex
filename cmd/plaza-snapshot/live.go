@@ -2,6 +2,8 @@
 
 package main
 
+import "time"
+
 import "context"
 import "os"
 import "github.com/tonymontanov/go-moex/forts/plaza"
@@ -26,4 +28,8 @@ func readRiskPair(ctx context.Context, account, dir, ini string, port int) (plaz
 
 func readRiskMonitor(ctx context.Context, account, dir, ini string, port int) (plaza.RiskParameters, error) {
 	return plaza.ReadRiskMonitor(ctx, account, os.Getenv("MOEX_PLAZA2_LOGIN"), dir, ini, port)
+}
+
+func observeRiskMonitor(ctx context.Context, account, dir, ini string, port int, duration time.Duration) (plaza.RiskParameters, error) {
+	return plaza.ObserveRiskMonitor(ctx, account, os.Getenv("MOEX_PLAZA2_LOGIN"), dir, ini, port, duration)
 }

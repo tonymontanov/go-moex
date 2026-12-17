@@ -69,7 +69,7 @@ func run() error {
 		*pair = true
 	}
 	if *index || *risk || *pair {
-		if *pair && (*index || *risk) || *index && *risk || *history || explicit || *replay != "" || *record != "" || *baseline || *watch || *observe != 0 || *member || *profile || *funds || *clearingDate != "" || *closing != 0 || *opening != 0 {
+		if *pair && (*index || *risk) || *index && *risk || *history || explicit || *replay != "" || *record != "" || *baseline || *watch || (!*monitor && *observe != 0) || *member || *profile || *funds || *clearingDate != "" || *closing != 0 || *opening != 0 {
 			return errors.New("invalid position index mode")
 		}
 		if *risk || *pair {
@@ -78,6 +78,11 @@ func run() error {
 				read = readRiskPair
 				if *monitor {
 					read = readRiskMonitor
+					if *observe > 0 {
+						read = func(ctx context.Context, account, dir, ini string, port int) (plaza.RiskParameters, error) {
+							return observeRiskMonitor(ctx, account, dir, ini, port, *observe)
+						}
+					}
 				}
 			}
 			result, err := read(ctx, *account, *scheme, *ini, *port)

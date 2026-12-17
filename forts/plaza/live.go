@@ -173,6 +173,10 @@ func ReadAccountWithChecks(ctx context.Context, account, dir, ini string, port i
 }
 
 func readStreams(ctx context.Context, account, dir, ini string, port int, emit func(Event) error, subscriptions []Stream, login string, withFunds bool, requests ...<-chan AccountCheck) error {
+	return pollStreams(ctx, account, dir, ini, port, emit, subscriptions, login, withFunds, nil, requests...)
+}
+
+func pollStreams(ctx context.Context, account, dir, ini string, port int, emit func(Event) error, subscriptions []Stream, login string, withFunds bool, poll func() error, requests ...<-chan AccountCheck) error {
 	public := len(subscriptions) == 1 && (subscriptions[0] == FeeRate || subscriptions[0] == directory)
 	if (!public && len(account) != 7) || (public && account != "") || emit == nil || port < 1 || port > 65535 || dir == "" || ini == "" || strings.ContainsAny(dir+ini, ";|\x00") {
 		return fmt.Errorf("invalid CGate reader configuration")
@@ -300,6 +304,7 @@ func readStreams(ctx context.Context, account, dir, ini string, port int, emit f
 			}
 		}
 		rc := C.process_events(conn)
+		active := true
 		for _, l := range listeners {
 			if l.err != nil {
 				return failed("decode", l.name, 0, l.err)
@@ -307,6 +312,7 @@ func readStreams(ctx context.Context, account, dir, ini string, port int, emit f
 			if err := checked("lsn_getstate "+string(l.name), C.cg_lsn_getstate(l.native, &state)); err != nil {
 				return err
 			}
+			active = active && state == C.CG_STATE_ACTIVE
 			l.probe.processed(uint32(state), state == C.CG_STATE_ACTIVE, rc == C.CG_ERR_TIMEOUT)
 			if state == C.CG_STATE_ERROR || state == C.CG_STATE_CLOSED {
 				return failed("listener_lost", l.name, uint32(state), fmt.Errorf("%s: listener lost (state %d)", l.name, state))
@@ -314,6 +320,17 @@ func readStreams(ctx context.Context, account, dir, ini string, port int, emit f
 		}
 		if rc != C.CG_ERR_TIMEOUT {
 			if err := checked("conn_process", rc); err != nil {
+				return err
+			}
+		}
+		if poll != nil && active {
+			if err := checked("conn_getstate", C.cg_conn_getstate(conn, &state)); err != nil {
+				return err
+			}
+			if state != C.CG_STATE_ACTIVE {
+				return fmt.Errorf("risk connection not active (state %d)", state)
+			}
+			if err := poll(); err != nil {
 				return err
 			}
 		}
