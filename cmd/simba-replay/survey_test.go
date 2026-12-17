@@ -72,3 +72,12 @@ func TestQuoteWithdrawn(t *testing.T) {
 		}
 	}
 }
+
+func TestSurveyHeartbeatWithoutSession(t *testing.T) {
+	r := surveyReport{Instruments: map[int32]*candidate{}}
+	archive := replayArchive(replayWire(11, 99, simba.NullUint32, 1), replayWire(12, 101, simba.NullUint32, 1))
+	err := r.scan(bytes.NewReader(archive), 81)
+	if err == nil || err.Error() != "нет подтверждения сессии из определений или обновлений" || r.Session != 0 || r.First != 11 || r.Last != 12 {
+		t.Fatal(err, r.Session, r.First, r.Last)
+	}
+}

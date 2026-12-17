@@ -431,8 +431,13 @@ func (report *surveyReport) scan(r io.Reader, base byte) error {
 
 		}
 	}
-	if report.Session == 0 || report.First == 0 || report.Last-report.First > 500000 || report.Last == simba.NullUint32 {
+	if report.First == 0 || report.Last-report.First > 500000 || report.Last == simba.NullUint32 {
 		return errors.New("нет ограниченного диапазона")
+	}
+	// Во время клиринга обе линии могут передавать только heartbeat
+	// и служебные сообщения. Сессия снимка не заменяет справочник.
+	if report.Session == 0 {
+		return errors.New("нет подтверждения сессии из определений или обновлений")
 	}
 	for i := len(early) - 1; i >= 0; i-- {
 		item := early[i]
