@@ -11,7 +11,7 @@ func TestRiskSnapshot(t *testing.T) {
 		return Event{Stream: riskInfo, Kind: "row", Table: table, Row: &Row{ID: id, Rev: rev, selectedClient: own, riskData: value}}
 	}
 	read := func(extra ...Event) (RiskParameters, error) {
-		return riskSnapshot(context.Background(), false, func(emit func(Event) error) error {
+		return riskSnapshot(context.Background(), false, false, func(emit func(Event) error) error {
 			events := []Event{{Stream: riskInfo, Kind: "life", Value: 7}, {Stream: riskInfo, Kind: "begin"},
 				row("futures_params", 1, 1, `{"isin_id":"55"}`, true),
 				row("base_contracts_params", 2, 3, `{"base_contract_code":"BR"}`, true),
@@ -49,10 +49,17 @@ func TestRiskSnapshot(t *testing.T) {
 }
 
 func TestRiskPair(t *testing.T) {
-	read := func(login bool, unfinished bool) (RiskParameters, error) {
-		return riskSnapshot(context.Background(), true, func(emit func(Event) error) error {
-			for i, stream := range []Stream{riskInfo, riskReference} {
+	read := func(login bool, unfinished bool, monitor bool) (RiskParameters, error) {
+		return riskSnapshot(context.Background(), true, monitor, func(emit func(Event) error) error {
+			streams := []Stream{riskInfo, riskReference}
+			if monitor {
+				streams = append(streams, riskMonitor)
+			}
+			for i, stream := range streams {
 				rows := []string{"investor", "base_contracts_params", "futures_params"}
+				if stream == riskMonitor {
+					rows = []string{"rmt_im"}
+				}
 				if i == 1 {
 					rows = []string{"investor", "fut_sess_contents"}
 					if login {
@@ -81,11 +88,15 @@ func TestRiskPair(t *testing.T) {
 		})
 	}
 	for _, args := range [][2]bool{{false, false}, {true, true}} {
-		if _, err := read(args[0], args[1]); err == nil {
+		if _, err := read(args[0], args[1], false); err == nil {
 			t.Fatal("нет подтверждения двух потоков")
 		}
 	}
-	out, err := read(true, false)
+	mon, err := read(true, false, true)
+	if err != nil || mon.MonitorLife != 7 || len(mon.Tables["rmt_im"]) != 1 {
+		t.Fatal(mon, err)
+	}
+	out, err := read(true, false, false)
 	if err != nil || out.Life != 5 || out.ReferenceLife != 6 || out.Tables["investor"][0].Values["x"] != "1" || out.Tables["reference_investor"][0].Values["x"] != "2" {
 		t.Fatal(err)
 	}

@@ -11,10 +11,14 @@ import (
 )
 
 const riskInfo Stream = "FORTS_INFO_REPL"
+const riskMonitor Stream = "FORTS_RMT_REPL"
+
+var monitorFields = map[string]string{"rmt_im": "client_code:c7 rev_heartbeat:i8 sess_id:i4 im_time:t client_risk_level:i4 rmt_im:d16.2 rmt_posrisk:d16.2 rmt_posrisk_at_settl:d16.2 rmt_vm:d26.2 rmt_vm_at_settl:d26.2 rmt_nov:d26.2 rmt_premium:d26.2"}
 
 // Параметры фьючерсов для диагностики покрытия. Это не результат расчёта
 // начальной маржи. Отсутствие строки клиента не означает нулевой риск.
 type RiskParameters struct {
+	MonitorLife   int64                      `json:"monitor_life,omitempty"`
 	ReferenceLife int64                      `json:"reference_life,omitempty"`
 	Life          int64                      `json:"life"`
 	Online        time.Time                  `json:"online_at"`
@@ -47,16 +51,22 @@ var referenceRiskFields = map[string]string{
 }
 
 func riskLayout(stream Stream) map[string]string {
+	if stream == riskMonitor {
+		return monitorFields
+	}
 	if stream == riskReference {
 		return referenceRiskFields
 	}
 	return riskFields
 }
 
-func riskSnapshot(ctx context.Context, pair bool, read func(func(Event) error) error) (RiskParameters, error) {
+func riskSnapshot(ctx context.Context, pair, monitor bool, read func(func(Event) error) error) (RiskParameters, error) {
 	var out RiskParameters
 	replica := &Replica{states: make(map[Stream]*streamState)}
 	replica.reset(riskInfo, 0)
+	if monitor {
+		replica.reset(riskMonitor, 0)
+	}
 	if pair {
 		replica.reset(riskReference, 0)
 	}
@@ -146,6 +156,9 @@ func riskSnapshot(ctx context.Context, pair bool, read func(func(Event) error) e
 			}
 		}
 		if pair {
+			if monitor {
+				out.MonitorLife = replica.states[riskMonitor].life
+			}
 			out.ReferenceLife = replica.states[riskReference].life
 			if len(tables["reference_fut_sess_contents"]) == 0 {
 				return errors.New("missing risk reference")

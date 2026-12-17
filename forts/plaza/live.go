@@ -70,7 +70,7 @@ type listener struct {
 }
 
 var nativeEnv sync.Mutex
-var schemas = map[Stream]string{riskInfo: "info.ini", FeeRate: "feerate.ini", Book: "userorderbook.ini", Trades: "trades.ini", Positions: "pos.ini", Participant: "part.ini", Profile: "refdata.ini", Clearing: "clr.ini"}
+var schemas = map[Stream]string{riskMonitor: "rmt.ini", riskInfo: "info.ini", FeeRate: "feerate.ini", Book: "userorderbook.ini", Trades: "trades.ini", Positions: "pos.ini", Participant: "part.ini", Profile: "refdata.ini", Clearing: "clr.ini"}
 var fields = map[string]string{
 	"fut_settlement_account": "code:c7 type:i1 settlement_account:c12",
 	"position_sa":            "client_code:c12 isin_id:i4",
@@ -369,7 +369,7 @@ func (l *listener) scheme(native *C.cg_listener_t) error {
 			desc[C.GoString(f.name)] = field{int(f.offset), int(f.size), C.GoString(f._type)}
 		}
 		required := fields[name]
-		if l.name == riskInfo || l.name == riskReference {
+		if l.name == riskMonitor || l.name == riskInfo || l.name == riskReference {
 			required = riskLayout(l.name)[name]
 		}
 		if l.name == positionIndex && name == "info" {
@@ -390,7 +390,7 @@ func (l *listener) scheme(native *C.cg_listener_t) error {
 		l.layout[name] = desc
 	}
 	requiredTables := fields
-	if l.name == riskInfo || l.name == riskReference {
+	if l.name == riskMonitor || l.name == riskInfo || l.name == riskReference {
 		requiredTables = riskLayout(l.name)
 	}
 	for name := range requiredTables {
@@ -522,7 +522,7 @@ func (l *listener) decode(name string, data []byte) (Row, error) {
 	if r.Removed {
 		return r, nil
 	}
-	if l.name == riskInfo || l.name == riskReference && name != "user" {
+	if l.name == riskMonitor || l.name == riskInfo || l.name == riskReference && name != "user" {
 		return l.decodeRisk(name, r, value)
 	}
 	if name == "fut_vcb" || name == "fut_sess_contents" {

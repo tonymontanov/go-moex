@@ -14,7 +14,7 @@ import (
 )
 
 func ReadRiskParameters(ctx context.Context, account, dir, ini string, port int) (RiskParameters, error) {
-	return riskSnapshot(ctx, false, func(emit func(Event) error) error {
+	return riskSnapshot(ctx, false, false, func(emit func(Event) error) error {
 		return readStreams(ctx, account, dir, ini, port, emit, []Stream{riskInfo}, "", false)
 	})
 }
@@ -24,7 +24,7 @@ func (l *listener) decodeRisk(name string, r Row, value func(string) []byte) (Ro
 		return Row{}, errors.New("missing risk account")
 	}
 	switch name {
-	case "investor", "dealer":
+	case "investor", "dealer", "rmt_im":
 		if fieldText(value("client_code")) != l.account {
 			return r, nil
 		}
@@ -92,7 +92,18 @@ func ReadRiskPair(ctx context.Context, account, login, dir, ini string, port int
 	if login == "" {
 		return RiskParameters{}, errors.New("missing risk profile")
 	}
-	return riskSnapshot(ctx, true, func(emit func(Event) error) error {
+	return riskSnapshot(ctx, true, false, func(emit func(Event) error) error {
 		return readStreams(ctx, account, dir, ini, port, emit, []Stream{riskInfo, riskReference}, login, false)
+	})
+}
+
+// ReadRiskMonitor добавляет к параметрам биржевую оценку без заявок.
+// Доступ к RMT проверяется отдельно от обычного чтения INFO и REFDATA.
+func ReadRiskMonitor(ctx context.Context, account, login, dir, ini string, port int) (RiskParameters, error) {
+	if login == "" {
+		return RiskParameters{}, errors.New("missing risk profile")
+	}
+	return riskSnapshot(ctx, true, true, func(emit func(Event) error) error {
+		return readStreams(ctx, account, dir, ini, port, emit, []Stream{riskInfo, riskReference, riskMonitor}, login, false)
 	})
 }

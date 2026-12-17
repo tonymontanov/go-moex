@@ -28,3 +28,4 @@ func readRiskParameters(context.Context, string, string, string, int) (plaza.Ris
 }
 
 var readRiskPair = readRiskParameters
+var readRiskMonitor = readRiskParameters

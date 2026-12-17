@@ -152,7 +152,7 @@ func observedTable(s Stream, name string, clearing bool) bool {
 
 func validTable(s Stream, name string) bool {
 	switch s {
-	case riskInfo, riskReference:
+	case riskInfo, riskReference, riskMonitor:
 		return riskLayout(s)[name] != ""
 	case settlementIndex:
 		return name == "user" || name == "fut_settlement_account"

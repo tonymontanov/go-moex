@@ -23,3 +23,7 @@ var readRiskParameters = plaza.ReadRiskParameters
 func readRiskPair(ctx context.Context, account, dir, ini string, port int) (plaza.RiskParameters, error) {
 	return plaza.ReadRiskPair(ctx, account, os.Getenv("MOEX_PLAZA2_LOGIN"), dir, ini, port)
 }
+
+func readRiskMonitor(ctx context.Context, account, dir, ini string, port int) (plaza.RiskParameters, error) {
+	return plaza.ReadRiskMonitor(ctx, account, os.Getenv("MOEX_PLAZA2_LOGIN"), dir, ini, port)
+}
