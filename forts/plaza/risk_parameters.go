@@ -48,7 +48,7 @@ const riskReference Stream = "risk_reference"
 var referenceRiskFields = map[string]string{
 	"user":              "client_code:c7 login:c20",
 	"investor":          riskFields["investor"],
-	"fut_sess_contents": "sess_id:i4 isin_id:i4 isin:c25 base_contract_code:c25 buy_deposit_lrc:d16.2 sell_deposit_lrc:d16.2 buy_deposit_mrc:d16.2 sell_deposit_mrc:d16.2 buy_deposit_hrc:d16.2 sell_deposit_hrc:d16.2 buy_deposit_erc:d16.2 sell_deposit_erc:d16.2",
+	"fut_sess_contents": "sess_id:i4 isin_id:i4 isin:c25 base_contract_code:c25 buy_deposit:d16.2 sell_deposit:d16.2 buy_deposit_lrc:d16.2 sell_deposit_lrc:d16.2 buy_deposit_mrc:d16.2 sell_deposit_mrc:d16.2 buy_deposit_hrc:d16.2 sell_deposit_hrc:d16.2 buy_deposit_erc:d16.2 sell_deposit_erc:d16.2",
 }
 
 func riskLayout(stream Stream) map[string]string {
