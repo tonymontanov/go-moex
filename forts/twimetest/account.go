@@ -426,5 +426,5 @@ func (a *AccountGateway) writeEvents(emit func(plaza.Event) error) error {
 // RecordSessionReady добавляет служебное сообщение до входа клиента.
 // Нужен для проверки пересечения хвоста из пяти сообщений с полной историей.
 func (a *AccountGateway) RecordSessionReady(id int64) {
-	a.Record(twime.SystemEvent{EventID: id, TradingSessionID: AccountSession, TradSesEvent: twime.TradSesEventSessionDataReady})
+	a.Record(twime.SystemEvent{Timestamp: twime.TimestampOf(time.Now()), EventID: id, TradingSessionID: AccountSession, TradSesEvent: twime.TradSesEventSessionDataReady})
 }
