@@ -636,7 +636,8 @@ func (l *twimeLeg) handleFrame(f twime.Frame) {
 	case twime.TemplateBusinessMessageReject:
 		if r, err := f.BusinessMessageReject(); err == nil {
 			l.onReject(r.ClOrdID, moex.NewError(moex.TransportTWIME, moex.ErrorKindExchange, strconv.Itoa(int(r.OrdRejReason)),
-				fmt.Sprintf("forts: TWIME BusinessMessageReject OrdRejReason=%d", r.OrdRejReason), nil))
+				fmt.Sprintf("forts: TWIME BusinessMessageReject OrdRejReason=%d", r.OrdRejReason),
+				&types.TWIMEBusinessReject{ClOrdID: r.ClOrdID, Timestamp: r.Timestamp, OrdRejReason: r.OrdRejReason}))
 		}
 	case twime.TemplateSessionReject:
 		if r, err := f.SessionReject(); err == nil {
@@ -996,6 +997,11 @@ func (l *twimeLeg) onReplace(r twime.OrderReplaceResponse) {
 func (l *twimeLeg) onReject(clOrdID uint64, err error) {
 	key := clOrdKey(clOrdID)
 	p, ok := l.takePending(clOrdID)
+	if response, valid := err.(*moex.Error); valid && ok && p.kind == twimeReqNew {
+		if reject, typed := response.Cause.(*types.TWIMEBusinessReject); typed && reject.ClOrdID == clOrdID {
+			reject.NewOrder = true
+		}
+	}
 	if !l.orderCorrelator.Resolve(key, nil, err) {
 		if !l.cancelCorrelator.Resolve(key, nil, err) {
 			l.massCancelCorrelator.Resolve(key, massCancelResult{}, err)
