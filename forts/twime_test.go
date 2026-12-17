@@ -264,15 +264,19 @@ func TestTWIMERejectsBecomeErrors(t *testing.T) {
 		if f.Template() != twime.TemplateNewOrderSingle {
 			return false
 		}
-		g.Write(twime.BusinessMessageReject{ClOrdID: twimetest.ClOrdID(f), OrdRejReason: 4103}.Append(nil))
+		g.Write(twime.BusinessMessageReject{ClOrdID: twimetest.ClOrdID(f), Timestamp: 123456, OrdRejReason: 4103}.Append(nil))
 		return true
 	})
 	_, err := c.Trading().CreateOrder(ctx, types.CreateOrderRequest{
-		Symbol: twSymbol, Side: types.SideBuy, Price: decimal.NewFromInt(1), Quantity: 1,
+		ClientOrderID: "65537", Symbol: twSymbol, Side: types.SideBuy, Price: decimal.NewFromInt(1), Quantity: 1,
 	})
 	var me *moex.Error
 	if !errors.As(err, &me) || me.Transport != moex.TransportTWIME || me.Code != "4103" || !moex.IsExchange(err) {
 		t.Fatalf("business reject: %v", err)
+	}
+	var proof *types.TWIMEBusinessReject
+	if !errors.As(err, &proof) || !proof.NewOrder || proof.ClOrdID != 65537 || proof.Timestamp != 123456 || proof.OrdRejReason != 4103 {
+		t.Fatal("неполный отказ 5009")
 	}
 	if u := nextUpdate(t, updates); u.Status != types.OrdStatusRejected || u.Symbol != twSymbol {
 		t.Fatalf("rejected update %+v", u)
@@ -288,7 +292,7 @@ func TestTWIMERejectsBecomeErrors(t *testing.T) {
 	_, err = c.Trading().CreateOrder(ctx, types.CreateOrderRequest{
 		Symbol: twSymbol, Side: types.SideBuy, Price: decimal.NewFromInt(1), Quantity: 1,
 	})
-	if !moex.IsInvalidRequest(err) {
+	if errors.As(err, &proof) || !moex.IsInvalidRequest(err) {
 		t.Fatalf("session reject: %v", err)
 	}
 	nextUpdate(t, updates)
@@ -298,7 +302,7 @@ func TestTWIMERejectsBecomeErrors(t *testing.T) {
 	_, err = c.Trading().CreateOrder(ctx, types.CreateOrderRequest{
 		Symbol: twSymbol, Side: types.SideBuy, Price: decimal.NewFromInt(1), Quantity: 1,
 	})
-	if !moex.IsRateLimit(err) {
+	if errors.As(err, &proof) || !moex.IsRateLimit(err) {
 		t.Fatalf("flood reject: %v", err)
 	}
 }
