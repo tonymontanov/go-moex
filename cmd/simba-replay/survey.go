@@ -141,13 +141,7 @@ func survey(args []string) error {
 			if prices, ok := m.BestPrices(); ok {
 				for i := 0; i < prices.Len(); i++ {
 					v := prices.Entry(i)
-					if v.MktBidPx > 0 && v.MktOfferPx > v.MktBidPx && v.MktOfferPx != simba.NullDecimalMantissa && v.MktBidSize > 0 && v.MktOfferSize > 0 {
-						c := report.get(v.SecurityID)
-						c.Quotes++
-						c.LastQuoteNS = h.SendingTime
-						c.LastQuoteSeq = n
-						c.Bid, c.Ask, c.BidSize, c.AskSize = v.MktBidPx, v.MktOfferPx, v.MktBidSize, v.MktOfferSize
-					}
+					report.get(v.SecurityID).observeQuote(v, n, h.SendingTime)
 				}
 			}
 
@@ -198,6 +192,20 @@ func survey(args []string) error {
 	}
 	report.CheckedNS = uint64(time.Now().UnixNano())
 	return json.NewEncoder(os.Stdout).Encode(report)
+}
+
+func (c *candidate) observeQuote(v simba.BestPricesEntry, seq uint32, sent uint64) {
+	// Новая запись относится только к этому инструменту. Односторонняя
+	// котировка отзывает прежнюю цену, счётчик сохраняет историю.
+	c.LastQuoteSeq, c.LastQuoteNS = 0, 0
+	c.Bid, c.Ask, c.BidSize, c.AskSize = 0, 0, 0, 0
+	c.QuoteAtTransactionEnd = false
+	if v.MktBidPx > 0 && v.MktOfferPx > v.MktBidPx && v.MktOfferPx != simba.NullDecimalMantissa && v.MktBidSize > 0 && v.MktOfferSize > 0 {
+		c.Quotes++
+		c.LastQuoteNS = sent
+		c.LastQuoteSeq = seq
+		c.Bid, c.Ask, c.BidSize, c.AskSize = v.MktBidPx, v.MktOfferPx, v.MktBidSize, v.MktOfferSize
+	}
 }
 
 func checkBook(c *candidate, s fragmentSet, inc map[uint32][]byte, last uint32) string {

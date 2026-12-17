@@ -52,3 +52,23 @@ func TestSurveySnapshotBeforeSession(t *testing.T) {
 		}
 	}
 }
+
+func TestQuoteWithdrawn(t *testing.T) {
+	valid := simba.BestPricesEntry{SecurityID: 42, MktBidPx: 100, MktOfferPx: 101, MktBidSize: 2, MktOfferSize: 3}
+	for _, bad := range []simba.BestPricesEntry{
+		{SecurityID: 42, MktBidPx: 100, MktOfferPx: simba.NullDecimalMantissa, MktBidSize: 2, MktOfferSize: simba.NullInt64},
+		{SecurityID: 42, MktBidPx: 100, MktOfferPx: 101, MktBidSize: 0, MktOfferSize: 3},
+		{SecurityID: 42},
+	} {
+		var c candidate
+		c.observeQuote(valid, 11, 101)
+		c.observeQuote(bad, 12, 102)
+		if c.Quotes != 1 || c.LastQuoteSeq != 0 || c.LastQuoteNS != 0 || c.Bid != 0 || c.Ask != 0 || c.BidSize != 0 || c.AskSize != 0 {
+			t.Fatalf("оставлена отозванная котировка %+v", c)
+		}
+		c.observeQuote(valid, 13, 103)
+		if c.Quotes != 2 || c.LastQuoteSeq != 13 || c.Ask != 101 {
+			t.Fatal(c)
+		}
+	}
+}
