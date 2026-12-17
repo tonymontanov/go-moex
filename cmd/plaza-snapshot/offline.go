@@ -19,3 +19,7 @@ var readProfile = readLive
 var readWithFunds = readLive
 
 var readClearing = readLive
+
+func readPositionIndex(context.Context, string, string, string, string, int) (plaza.PositionIndex, error) {
+	return plaza.PositionIndex{}, errors.New("position index requires CGate")
+}

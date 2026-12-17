@@ -32,7 +32,9 @@ var streams = []Stream{Book, Trades, Positions}
 // Row содержит выбранные поля таблиц, без логинов, комментариев и чужих клиентских кодов.
 // Price — точное десятичное значение. В user_deal сохраняются только стороны своего раздела.
 type Row struct {
-	directory *directoryRow
+	settlement     string
+	selectedClient bool
+	directory      *directoryRow
 	// Только для наблюдателя клиринга. Не входят в обычный JSON-журнал.
 	seq            uint64
 	exchangeMoment string
@@ -148,6 +150,10 @@ func observedTable(s Stream, name string, clearing bool) bool {
 
 func validTable(s Stream, name string) bool {
 	switch s {
+	case settlementIndex:
+		return name == "user" || name == "fut_settlement_account"
+	case positionIndex:
+		return name == "info" || name == "position_sa" || name == "position"
 	case directory:
 		return name == "fut_sess_contents" || name == "fut_vcb"
 	case FeeRate:

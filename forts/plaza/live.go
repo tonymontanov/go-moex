@@ -72,19 +72,21 @@ type listener struct {
 var nativeEnv sync.Mutex
 var schemas = map[Stream]string{FeeRate: "feerate.ini", Book: "userorderbook.ini", Trades: "trades.ini", Positions: "pos.ini", Participant: "part.ini", Profile: "refdata.ini", Clearing: "clr.ini"}
 var fields = map[string]string{
-	"fut_sess_contents": "sess_id:i4 isin_id:i4 short_isin:c25 isin:c25 base_contract_code:c25 min_step:d16.5 step_price:d16.5 step_price_clr:d16.5 step_price_curr:d16.5 xlot_volume:d16.8 last_trade_date:t trade_mode_id:i4 state:i4",
-	"fut_vcb":           "base_contract_code:c25 curr:c3 rate_id:i4",
-	"futures_rate":      "isin_id:i4 sess_id:i4 exchange_fee:d26.2 clearing_fee:d26.2",
-	"fut_pos":           "client_code:c7 account_type:i1 isin_id:i4 sess_id:i4 xpos_beg:i8 xpos_end:i8 date_money_clearing:t",
-	"money_clearing":    "client_code:c7 date_money_clearing:t go:d16.2 amount_end:d21.2 free:d22.2",
-	"user":              "client_code:c7 login:c20",
-	"part":              "client_code:c7",
-	"sys_events":        "sess_id:i4",
-	"orders":            "client_code:c7 sess_id:i4 isin_id:i4 private_order_id:i8 private_amount_rest:i8 private_action:i1 ext_id:i4 dir:i1 price:d16.5",
-	"orders_log":        "xstatus:i8 client_code:c7 sess_id:i4 isin_id:i4 private_order_id:i8 private_amount_rest:i8 private_action:i1 ext_id:i4 dir:i1 price:d16.5",
-	"user_deal":         "code_buy:c7 code_sell:c7 sess_id:i4 isin_id:i4 id_deal:i8 private_order_id_buy:i8 private_order_id_sell:i8 xamount:i8 price:d16.5",
-	"position":          "client_code:c7 isin_id:i4 xpos:i8",
-	"info":              "publication_state:i1 trades_rev:i8 trades_lifenum:i8",
+	"fut_settlement_account": "code:c7 type:i1 settlement_account:c12",
+	"position_sa":            "client_code:c12 isin_id:i4",
+	"fut_sess_contents":      "sess_id:i4 isin_id:i4 short_isin:c25 isin:c25 base_contract_code:c25 min_step:d16.5 step_price:d16.5 step_price_clr:d16.5 step_price_curr:d16.5 xlot_volume:d16.8 last_trade_date:t trade_mode_id:i4 state:i4",
+	"fut_vcb":                "base_contract_code:c25 curr:c3 rate_id:i4",
+	"futures_rate":           "isin_id:i4 sess_id:i4 exchange_fee:d26.2 clearing_fee:d26.2",
+	"fut_pos":                "client_code:c7 account_type:i1 isin_id:i4 sess_id:i4 xpos_beg:i8 xpos_end:i8 date_money_clearing:t",
+	"money_clearing":         "client_code:c7 date_money_clearing:t go:d16.2 amount_end:d21.2 free:d22.2",
+	"user":                   "client_code:c7 login:c20",
+	"part":                   "client_code:c7",
+	"sys_events":             "sess_id:i4",
+	"orders":                 "client_code:c7 sess_id:i4 isin_id:i4 private_order_id:i8 private_amount_rest:i8 private_action:i1 ext_id:i4 dir:i1 price:d16.5",
+	"orders_log":             "xstatus:i8 client_code:c7 sess_id:i4 isin_id:i4 private_order_id:i8 private_amount_rest:i8 private_action:i1 ext_id:i4 dir:i1 price:d16.5",
+	"user_deal":              "code_buy:c7 code_sell:c7 sess_id:i4 isin_id:i4 id_deal:i8 private_order_id_buy:i8 private_order_id_sell:i8 xamount:i8 price:d16.5",
+	"position":               "client_code:c7 isin_id:i4 xpos:i8",
+	"info":                   "publication_state:i1 trades_rev:i8 trades_lifenum:i8",
 }
 
 func checked(op string, rc C.CG_RESULT) error {
@@ -204,7 +206,10 @@ func readStreams(ctx context.Context, account, dir, ini string, port int, emit f
 		h := cgo.NewHandle(l)
 		defer h.Delete()
 		stream := name
-		if name == directory {
+		if name == positionIndex {
+			stream = Positions
+		}
+		if name == directory || name == settlementIndex {
 			stream = Profile
 		}
 		url := "p2repl://" + string(stream) + ";scheme=|FILE|" + filepath.Join(dir, schemas[stream]) + "|CustReplScheme"
@@ -364,6 +369,9 @@ func (l *listener) scheme(native *C.cg_listener_t) error {
 			desc[C.GoString(f.name)] = field{int(f.offset), int(f.size), C.GoString(f._type)}
 		}
 		required := fields[name]
+		if l.name == positionIndex && name == "info" {
+			required = "trades_rev:i8 trades_lifenum:i8 server_time:t"
+		}
 		if l.withClearing && name == "sys_events" {
 			required += " event_type:i4 event_id:i8 message:c64 server_time:t"
 		}
@@ -554,6 +562,15 @@ func (l *listener) decode(name string, data []byte) (Row, error) {
 		}
 		return r, nil
 	}
+	if name == "fut_settlement_account" {
+		r.selectedClient = match("code") && value("type")[0] == 2
+		r.settlement = fieldText(value("settlement_account"))
+		return r, nil
+	}
+	if name == "position_sa" {
+		r.settlement = fieldText(value("client_code"))
+		return r, nil
+	}
 	if name == "user" {
 		r.Removed = !match("client_code") || fieldText(value("login")) != l.login
 		return r, nil
@@ -627,7 +644,15 @@ func (l *listener) decode(name string, data []byte) (Row, error) {
 		return r, nil
 	}
 	if name == "info" {
-		r.Publication = int8(value("publication_state")[0])
+		if l.name == positionIndex {
+			var err error
+			r.exchangeMoment, err = exchangeTime(value("server_time"))
+			if err != nil {
+				return Row{}, err
+			}
+		} else {
+			r.Publication = int8(value("publication_state")[0])
+		}
 		r.TradesRev = i64("trades_rev")
 		r.TradesLife = i64("trades_lifenum")
 		return r, nil
@@ -811,4 +836,15 @@ func (f *feeReader) finish(ok bool) {
 		rate, _ = f.data.result(f.scope.Session, f.scope.Instrument)
 	}
 	f.scope.Publish(rate, f.start)
+}
+
+// ReadPositionIndex читает только привязки и наличие явных строк.
+// Идентификаторы расчётных кодов и количества контрактов не выдаются.
+func ReadPositionIndex(ctx context.Context, account, login, dir, ini string, port int) (PositionIndex, error) {
+	if login == "" {
+		return PositionIndex{}, fmt.Errorf("missing selected profile")
+	}
+	return positionSurvey(ctx, func(emit func(Event) error) error {
+		return readStreams(ctx, account, dir, ini, port, emit, []Stream{settlementIndex, positionIndex}, login, false)
+	})
 }

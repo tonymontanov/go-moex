@@ -16,3 +16,5 @@ func readProfile(ctx context.Context, account, dir, ini string, port int, emit f
 }
 
 var readClearing = plaza.ReadClearing
+
+var readPositionIndex = plaza.ReadPositionIndex
