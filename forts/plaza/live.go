@@ -202,7 +202,7 @@ func readStreams(ctx context.Context, account, dir, ini string, port int, emit f
 	defer C.cg_conn_close(conn)
 	listeners := make([]*listener, 0, len(subscriptions))
 	for _, name := range subscriptions {
-		l := &listener{withClearing: slices.Contains(subscriptions, Clearing), withFunds: withFunds && name == Participant, name: name, account: account, login: login, emit: emit}
+		l := &listener{withClearing: slices.Contains(subscriptions, Clearing) || (name == Trades && slices.Contains(subscriptions, positionIndex)), withFunds: withFunds && name == Participant, name: name, account: account, login: login, emit: emit}
 		h := cgo.NewHandle(l)
 		defer h.Delete()
 		stream := name
@@ -855,6 +855,6 @@ func ReadPositionIndex(ctx context.Context, account, login, dir, ini string, por
 		return PositionIndex{}, fmt.Errorf("missing selected profile")
 	}
 	return positionSurvey(ctx, func(emit func(Event) error) error {
-		return readStreams(ctx, account, dir, ini, port, emit, []Stream{settlementIndex, positionIndex}, login, false)
+		return readStreams(ctx, account, dir, ini, port, emit, []Stream{settlementIndex, positionIndex, Trades}, login, false)
 	})
 }

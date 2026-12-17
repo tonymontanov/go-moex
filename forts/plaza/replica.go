@@ -80,9 +80,10 @@ type Event struct {
 }
 
 type table struct {
-	rows  map[int64]Row
-	rev   int64
-	floor int64
+	fullReset bool
+	rows      map[int64]Row
+	rev       int64
+	floor     int64
 }
 
 type streamState struct {
@@ -269,6 +270,7 @@ func (s *streamState) apply(e Event) {
 	if e.Kind == "clear" {
 		if e.Value == math.MaxInt64 {
 			clear(t.rows)
+			t.fullReset = true
 			t.rev = 0
 			t.floor = 0
 			return
