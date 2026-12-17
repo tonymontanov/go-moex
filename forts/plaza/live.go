@@ -70,7 +70,7 @@ type listener struct {
 }
 
 var nativeEnv sync.Mutex
-var schemas = map[Stream]string{FeeRate: "feerate.ini", Book: "userorderbook.ini", Trades: "trades.ini", Positions: "pos.ini", Participant: "part.ini", Profile: "refdata.ini", Clearing: "clr.ini"}
+var schemas = map[Stream]string{riskInfo: "info.ini", FeeRate: "feerate.ini", Book: "userorderbook.ini", Trades: "trades.ini", Positions: "pos.ini", Participant: "part.ini", Profile: "refdata.ini", Clearing: "clr.ini"}
 var fields = map[string]string{
 	"fut_settlement_account": "code:c7 type:i1 settlement_account:c12",
 	"position_sa":            "client_code:c12 isin_id:i4",
@@ -369,6 +369,9 @@ func (l *listener) scheme(native *C.cg_listener_t) error {
 			desc[C.GoString(f.name)] = field{int(f.offset), int(f.size), C.GoString(f._type)}
 		}
 		required := fields[name]
+		if l.name == riskInfo {
+			required = riskFields[name]
+		}
 		if l.name == positionIndex && name == "info" {
 			required = "trades_rev:i8 trades_lifenum:i8 server_time:t"
 		}
@@ -386,7 +389,11 @@ func (l *listener) scheme(native *C.cg_listener_t) error {
 		}
 		l.layout[name] = desc
 	}
-	for name := range fields {
+	requiredTables := fields
+	if l.name == riskInfo {
+		requiredTables = riskFields
+	}
+	for name := range requiredTables {
 		if observedTable(l.name, name, l.withClearing) && l.layout[name] == nil {
 			return fmt.Errorf("%s: missing table %s", l.name, name)
 		}
@@ -514,6 +521,9 @@ func (l *listener) decode(name string, data []byte) (Row, error) {
 	r := Row{ID: i64("replID"), Rev: i64("replRev"), Removed: i64("replAct") != 0}
 	if r.Removed {
 		return r, nil
+	}
+	if l.name == riskInfo {
+		return l.decodeRisk(name, r, value)
 	}
 	if name == "fut_vcb" || name == "fut_sess_contents" {
 		text := func(k string) string { return fieldText(value(k)) }

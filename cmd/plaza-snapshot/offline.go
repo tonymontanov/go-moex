@@ -23,3 +23,6 @@ var readClearing = readLive
 func readPositionIndex(context.Context, string, string, string, string, int) (plaza.PositionIndex, error) {
 	return plaza.PositionIndex{}, errors.New("position index requires CGate")
 }
+func readRiskParameters(context.Context, string, string, string, int) (plaza.RiskParameters, error) {
+	return plaza.RiskParameters{}, errors.New("risk parameters require CGate")
+}

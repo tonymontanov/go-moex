@@ -35,6 +35,7 @@ func run() error {
 	opening := flag.Int64("part-session", 0, "sess_id загрузки следующего торгового дня; 0 — взять из первого PART type=1 после целевого type=5")
 	position := flag.Int64("explicit-position", 0, "только явная позиция по isin_id с началом торгового и календарного дня")
 	history := flag.Bool("cleared-positions", false, "только исторические позиции клиентского раздела по CLR")
+	risk := flag.Bool("risk-parameters", false, "параметры фьючерсов и выбранного клиента FORTS_INFO_REPL")
 	index := flag.Bool("position-index", false, "только диагностика привязки и явных строк POS")
 	flag.Parse()
 	explicit := false
@@ -59,9 +60,16 @@ func run() error {
 	defer stop()
 	ctx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
-	if *index {
-		if *history || explicit || *replay != "" || *record != "" || *baseline || *watch || *observe != 0 || *member || *profile || *funds || *clearingDate != "" || *closing != 0 || *opening != 0 {
+	if *index || *risk {
+		if *index && *risk || *history || explicit || *replay != "" || *record != "" || *baseline || *watch || *observe != 0 || *member || *profile || *funds || *clearingDate != "" || *closing != 0 || *opening != 0 {
 			return errors.New("invalid position index mode")
+		}
+		if *risk {
+			result, err := readRiskParameters(ctx, *account, *scheme, *ini, *port)
+			if err != nil {
+				return err
+			}
+			return json.NewEncoder(os.Stdout).Encode(result)
 		}
 		result, err := readPositionIndex(ctx, *account, os.Getenv("MOEX_PLAZA2_LOGIN"), *scheme, *ini, *port)
 		if err != nil {
