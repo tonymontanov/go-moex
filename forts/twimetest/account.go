@@ -20,22 +20,23 @@ import (
 // одного раздела принимает дневные лимитные заявки.
 type AccountGateway struct {
 	*Gateway
-	account     string
-	instrument  int32
-	life        int64
-	mu          sync.Mutex
-	active      map[int64]plaza.Row
-	working     map[int64]WorkingOrder
-	links       map[int32]int64
-	cancels     map[uint64]WorkingOrder
-	used        map[uint64]bool
-	permits     map[uint64]orderPermit
-	rows        []plaza.Row
-	loseAck     bool
-	loseReplace bool
-	fillOne     bool
-	deals       []plaza.Row
-	position    plaza.Row
+	account      string
+	instrument   int32
+	life         int64
+	mu           sync.Mutex
+	active       map[int64]plaza.Row
+	working      map[int64]WorkingOrder
+	links        map[int32]int64
+	cancels      map[uint64]WorkingOrder
+	used         map[uint64]bool
+	permits      map[uint64]orderPermit
+	rows         []plaza.Row
+	rejectCreate bool
+	loseAck      bool
+	loseReplace  bool
+	fillOne      bool
+	deals        []plaza.Row
+	position     plaza.Row
 }
 
 const AccountSession int32 = 6543
@@ -129,6 +130,14 @@ func (a *AccountGateway) LoseNextReplaceAck() {
 	a.loseReplace = true
 }
 
+// RejectNextCreate отвечает на одну корректную постановку ненумерованным
+// отказом, сохраняя исходные позиции и журнал операций раздела.
+func (a *AccountGateway) RejectNextCreate() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.rejectCreate = true
+}
+
 func (a *AccountGateway) handle(g *Gateway, f twime.Frame) bool {
 	if !twime.IsTradingTemplate(f.Template()) {
 		return false
@@ -136,7 +145,10 @@ func (a *AccountGateway) handle(g *Gateway, f twime.Frame) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	id := ClOrdID(f)
-	reject := func() bool { g.Push(twime.BusinessMessageReject{ClOrdID: id, OrdRejReason: 1}); return true }
+	reject := func() bool {
+		g.Push(twime.BusinessMessageReject{ClOrdID: id, Timestamp: twime.TimestampOf(time.Now()), OrdRejReason: 1})
+		return true
+	}
 	if a.used[id] || id == 0 {
 		return reject()
 	}
@@ -153,10 +165,14 @@ func (a *AccountGateway) handle(g *Gateway, f twime.Frame) bool {
 		if price <= 0 || qty == 0 || side != twime.SideBuy && side != twime.SideSell {
 			return reject()
 		}
+		if a.rejectCreate {
+			a.rejectCreate = false
+			return reject()
+		}
 		if p, ok := a.permits[id]; ok {
 			delete(a.permits, id)
 			if p.revision != int64(len(a.rows)) || (p.marketCurrent != nil && !p.marketCurrent()) || !time.Now().Before(p.expires) {
-				g.Push(twime.BusinessMessageReject{ClOrdID: id, OrdRejReason: AdmissionReject})
+				g.Push(twime.BusinessMessageReject{ClOrdID: id, Timestamp: twime.TimestampOf(time.Now()), OrdRejReason: AdmissionReject})
 				return true
 			}
 		}
@@ -198,7 +214,7 @@ func (a *AccountGateway) handle(g *Gateway, f twime.Frame) bool {
 		p, allowed := a.permits[id]
 		delete(a.permits, id)
 		if !allowed || p.revision != int64(len(a.rows)) || (p.marketCurrent != nil && !p.marketCurrent()) || !time.Now().Before(p.expires) {
-			g.Push(twime.BusinessMessageReject{ClOrdID: id, OrdRejReason: AdmissionReject})
+			g.Push(twime.BusinessMessageReject{ClOrdID: id, Timestamp: twime.TimestampOf(time.Now()), OrdRejReason: AdmissionReject})
 			return true
 		}
 		next := old
