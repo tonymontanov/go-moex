@@ -87,3 +87,74 @@ line nor its absence resolves a request. The SDK cannot recover the
 gateway's permits, exposure or CHASE budget from this transcript. Start
 a new process with the gateway guard closed and keep entry disabled until
 independent reconciliation. Never replay attempts from the file.
+
+## Confirming application
+
+Call `client.SetTWIMEApply(fn)` before the first connection to enable managed
+delivery. The function receives an owned `forts.TWIMEApplication` value for
+each numbered response, including recovery. Inspect `TemplateID` and the
+corresponding field, such as `Execution` for 7019. Return `event.SeqNo, nil`
+only after committing the effect. Return an error on rejection, including
+capacity exhaustion. Merely putting work in an asynchronous queue cannot
+confirm application. The callback runs on the reader. Keep it bounded and
+never wait for a trade, disconnect or another frame there.
+
+`client.TWIMEState()` exposes inclusive sequence numbers for the current
+session and retains the final state and `Err` after disconnect.
+
+| Field | Meaning |
+| --- | --- |
+| Received | Last complete numbered frame, including a short SBE root block |
+| Decoded | Last reply successfully decoded with the template decoder |
+| Applied | Contiguous prefix accepted by the owner and processed locally |
+| Next | Next live number during the session, then Applied + 1 after disconnect |
+
+At fresh login the starting prefix is the gateway's initial next number
+minus one. This assumes a starting point and proves nothing about earlier
+history. Automatic recovery starts at the same client's saved `Applied + 1`.
+Session rejects do not advance these fields. A malformed reply, a missing
+execution identity, a wrong acknowledgement or an application error ends
+managed delivery at the first unconfirmed number. Inspect the error with
+`errors.Is(state.Err, forts.ErrTWIMEApply)` for application failures.
+A sender waiting on recovery cannot pass its final write check on failure.
+A successful send guard may have consumed its permit before a gap became
+visible. Never reuse that permit.
+
+Seed the instrument mapping and starting positions before managed delivery.
+The client retains unresolved creation and replacement terms across reconnects.
+A replayed replacement can therefore create its successor after the original
+waiter has failed. The uncertain request ID remains reserved. Retirement
+waits for a local commit already in progress. It does not wait for the owner
+callback, whose late result is discarded if its session has ended.
+
+Before invoking the owner, the client checks early fills against the pending
+order and rejects missing quantities in creation and cancellation replies.
+Zero is a valid quantity. The validated symbol is used for both the order and
+the position even if the mapping changes during the callback.
+
+The execution key is trading session, security, order and trade match ID.
+A changed report type or a changed leg price on a multileg report is a conflict.
+An exact repeat has `Duplicate == true` and still needs its own sequence
+acknowledgement. Two distinct match IDs represent separate executions even
+when price and quantity match. The owner callback precedes local publication.
+Keep the owner's effects idempotent by identity. If the connection ends after
+the owner committed but before acknowledgement, replay can arrive with
+`Duplicate == false`. A late acknowledgement cannot advance a retired
+session. Synchronize owner state across reconnects if callbacks can overlap.
+The SDK keeps its cursor and execution map in memory for one client lifetime.
+
+For a socket-free integration test use `twimetest.NewPipe(t)`, configure
+`TWIME.Addr` with the gateway's `Addr()` and pass the stream to
+`client.ConnectTWIMEConn(ctx, conn)`. The client owns the stream. See
+[the downstream example](../forts/twimetest/managed_test.go) for a missed
+execution followed by normal trading through this same connection.
+
+## Rollback
+
+Stop submissions, close the session and preserve the journal, owner state,
+last applied number and uncertain IDs. Reconcile any unconfirmed effects
+before resuming. To restore automatic delivery create a fresh client without
+`SetTWIMEApply`. To revert the SDK version also remove the new API calls and
+rebuild against the previous revision. A fresh client does not inherit the
+old cursor, execution identities or reservations. Keep admission closed until
+the reconciled state and the owner's send restrictions have been restored.

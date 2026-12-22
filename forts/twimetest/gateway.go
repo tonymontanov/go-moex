@@ -29,6 +29,26 @@ import (
 	"github.com/tonymontanov/go-moex/internal/twime"
 )
 
+// Frame lets external tests install scripts without importing internal/twime.
+type Frame = twime.Frame
+
+// ExecutionSingleReport is the same 7019 encoder used by the gateway.
+// Use Push for live delivery or Record for a missed response.
+type ExecutionSingleReport = twime.ExecutionSingleReport
+
+// Sequence announces the next live number, including a gap after Record.
+type Sequence = twime.Sequence
+
+// Script and execution constants from the gateway schema.
+const (
+	SideBuy                       = twime.SideBuy
+	SideSell                      = twime.SideSell
+	TemplateEstablish             = twime.TemplateEstablish
+	TemplateRetransmitRequest     = twime.TemplateRetransmitRequest
+	TemplateNewOrderSingle        = twime.TemplateNewOrderSingle
+	TemplateExecutionSingleReport = twime.TemplateExecutionSingleReport
+)
+
 // Script — optional per-request override. Return true to suppress the
 // default response; use g.Push / g.Write to answer yourself.
 type Script func(g *Gateway, f twime.Frame) (handled bool)

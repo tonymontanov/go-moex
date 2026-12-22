@@ -7,19 +7,29 @@ import (
 	"io"
 	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/tonymontanov/go-moex/forts/twimetest"
+	"github.com/tonymontanov/go-moex/internal/moexlog"
 	"github.com/tonymontanov/go-moex/internal/twime"
 )
+
+func recoveryPipe(t *testing.T, next uint64) (*twimetest.Gateway, twime.Config) {
+	t.Helper()
+	g, conn := twimetest.NewPipe(t)
+	return g, twime.Config{Addr: g.Addr(), Credentials: "TEST", NextSeqNo: next,
+		Dialer: func(context.Context, string) (net.Conn, error) { return conn, nil }}
+}
 
 func TestRecoveryInvalidReply(t *testing.T) {
 	for _, name := range []string{"start", "timestamp", "empty", "short", "long", "nested", "disconnect", "heartbeat"} {
 		t.Run(name, func(t *testing.T) {
-			g := twimetest.New(t)
+			g, cfg := recoveryPipe(t, 5)
+			cfg.KeepaliveInterval = time.Minute
 			g.SetNextSeq(7)
 			g.SetScript(func(_ *twimetest.Gateway, f twime.Frame) bool { return f.Template() == twime.TemplateRetransmitRequest })
-			s, frames := dialTest(t, g, twime.Config{NextSeqNo: 5, KeepaliveInterval: time.Minute})
+			s, frames := dialTest(t, g, cfg)
 			g.Expect(twime.TemplateEstablish, time.Second)
 			req := g.Expect(twime.TemplateRetransmitRequest, time.Second)
 			reply := twime.Retransmission{NextSeqNo: 5, Count: 2, RequestTimestamp: binary.LittleEndian.Uint64(req.Body)}
@@ -92,10 +102,9 @@ func (c failReplayWrite) Write(b []byte) (int, error) {
 }
 
 func TestRecoveryWriteFailure(t *testing.T) {
-	g := twimetest.New(t)
-	cfg := twime.Config{Dialer: func(ctx context.Context, addr string) (net.Conn, error) {
-		c, err := new(net.Dialer).DialContext(ctx, "tcp", addr)
-		return failReplayWrite{c}, err
+	g, conn := twimetest.NewPipe(t)
+	cfg := twime.Config{Dialer: func(context.Context, string) (net.Conn, error) {
+		return failReplayWrite{conn}, nil
 	}}
 	s, _ := dialTest(t, g, cfg)
 	g.Expect(twime.TemplateEstablish, time.Second)
@@ -111,7 +120,7 @@ func TestRecoveryWriteFailure(t *testing.T) {
 }
 
 func TestRecoveryWaitsForFinalHandler(t *testing.T) {
-	g := twimetest.New(t)
+	g, cfg := recoveryPipe(t, 1)
 	g.Record(twime.ExecutionSingleReport{ClOrdID: 1})
 	entered, release := make(chan struct{}), make(chan struct{})
 	defer func() {
@@ -121,12 +130,13 @@ func TestRecoveryWaitsForFinalHandler(t *testing.T) {
 			close(release)
 		}
 	}()
-	s, err := twime.Dial(context.Background(), twime.Config{Addr: g.Addr(), Credentials: "TEST", NextSeqNo: 1, Handler: func(f twime.Frame) {
+	cfg.Handler = func(f twime.Frame) {
 		if f.Retransmitted {
 			close(entered)
 			<-release
 		}
-	}})
+	}
+	s, err := twime.Dial(t.Context(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,13 +213,215 @@ func TestRecoveryResumeAfterDisconnect(t *testing.T) {
 }
 
 func TestRecoveryCannotTerminateAsSuccess(t *testing.T) {
-	g := twimetest.New(t)
+	g, cfg := recoveryPipe(t, 1)
 	g.SetNextSeq(2)
 	g.SetScript(func(_ *twimetest.Gateway, f twime.Frame) bool { return f.Template() == twime.TemplateRetransmitRequest })
-	s, _ := dialTest(t, g, twime.Config{NextSeqNo: 1})
+	s, _ := dialTest(t, g, cfg)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	if err := s.Terminate(ctx); !errors.Is(err, twime.ErrRecovery) || s.NextSeqNo() != 1 {
 		t.Fatalf("incomplete termination: %v", err)
+	}
+}
+
+func TestRecoveryShort7019(t *testing.T) {
+	g, cfg := recoveryPipe(t, 1)
+	g.SetNextSeq(2)
+	g.SetScript(func(_ *twimetest.Gateway, f twime.Frame) bool { return f.Template() == twime.TemplateRetransmitRequest })
+	s, err := twime.Dial(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	g.Expect(twime.TemplateEstablish, time.Second)
+	req := g.Expect(twime.TemplateRetransmitRequest, time.Second)
+	reply := twime.Retransmission{NextSeqNo: 1, Count: 1, RequestTimestamp: binary.LittleEndian.Uint64(req.Body)}
+	raw := twime.ExecutionSingleReport{}.Append(nil)
+	binary.LittleEndian.PutUint16(raw, twime.BlockLengthExecutionSingleReport-1)
+	g.Write(append(reply.Append(nil), raw[:len(raw)-1]...))
+	select {
+	case <-s.Recovered():
+	case <-time.After(time.Second):
+		t.Fatal("no recovery outcome")
+	}
+	if got := s.Progress(); got != (twime.Progress{Received: 1}) {
+		t.Fatalf("short 7019 progress %+v", got)
+	}
+	var short *twime.ErrShortBlock
+	if !errors.As(s.Err(), &short) || s.NextSeqNo() != 1 {
+		t.Fatalf("short 7019: err=%v next=%d", s.Err(), s.NextSeqNo())
+	}
+}
+
+func TestRecoveryFinalApply(t *testing.T) {
+	for _, outcome := range []string{"success", "failure", "close"} {
+		t.Run(outcome, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				g, conn := twimetest.NewPipe(t)
+				g.SetNextSeq(5)
+				g.Record(twime.SystemEvent{EventID: 1})
+				g.Record(twime.SystemEvent{EventID: 2})
+				refused := errors.New("owner refused reply")
+				release := make(chan struct{})
+				s, err := twime.Dial(t.Context(), twime.Config{
+					NextSeqNo: 5, Dialer: func(context.Context, string) (net.Conn, error) { return conn, nil },
+					Apply: func(a twime.Application) error {
+						if a.SeqNo == 6 {
+							if !a.Retransmitted || a.SystemEvent.EventID != 2 {
+								t.Error("wrong final response")
+							}
+							<-release
+							if outcome == "failure" {
+								return refused
+							}
+						}
+						return nil
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer s.Close()
+				g.Expect(twime.TemplateEstablish, time.Second)
+				g.Expect(twime.TemplateRetransmitRequest, time.Second)
+				sent := make(chan error, 1)
+				go func() { sent <- s.Send(t.Context(), nos(42)) }()
+				synctest.Wait()
+				want := twime.Progress{Received: 6, Decoded: 6, Applied: 5}
+				if got := s.Progress(); got != want || !s.Recovering() || len(g.Inbound()) != 0 || len(sent) != 0 {
+					t.Errorf("premature recovery: %+v", got)
+				}
+				if outcome == "close" {
+					_ = s.Close()
+				}
+				close(release)
+				synctest.Wait()
+				err = <-sent
+				if outcome == "success" {
+					g.Expect(twime.TemplateNewOrderSingle, time.Second)
+					if err != nil || s.Progress().Applied != 7 || s.Recovering() {
+						t.Fatal(err, s.Progress())
+					}
+					return
+				}
+				if err == nil || s.NextSeqNo() != 6 || s.Progress() != want || len(g.Inbound()) != 0 {
+					t.Fatal(err, s.Progress(), s.NextSeqNo())
+				}
+				if outcome == "failure" && (!errors.Is(s.Err(), refused) || !errors.Is(s.Err(), twime.ErrRecovery)) {
+					t.Fatal(s.Err())
+				}
+			})
+		})
+	}
+}
+
+func TestApplicationFrameBoundaries(t *testing.T) {
+	for _, mode := range []string{"short", "truncated", "extended", "overflow", "unknown"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				g, conn := twimetest.NewPipe(t)
+				start := uint64(1)
+				if mode == "overflow" {
+					start = twime.NullUint64 - 1
+				}
+				g.SetNextSeq(start)
+				calls := 0
+				s, err := twime.Dial(t.Context(), twime.Config{
+					Dialer: func(context.Context, string) (net.Conn, error) { return conn, nil },
+					Apply:  func(a twime.Application) error { calls++; return nil },
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer s.Close()
+				g.Expect(twime.TemplateEstablish, time.Second)
+				raw := twime.ExecutionSingleReport{}.Append(nil)
+				want := twime.Progress{Received: start, Decoded: start - 1, Applied: start - 1}
+				switch mode {
+				case "short":
+					raw = raw[:len(raw)-1]
+					binary.LittleEndian.PutUint16(raw, twime.BlockLengthExecutionSingleReport-1)
+				case "truncated":
+					raw = raw[:len(raw)-1]
+					want.Received--
+				case "extended":
+					raw = append(raw, 1)
+					binary.LittleEndian.PutUint16(raw, twime.BlockLengthExecutionSingleReport+1)
+					want.Decoded, want.Applied = start, start
+				case "overflow":
+					want.Decoded = start
+				case "unknown":
+					binary.LittleEndian.PutUint16(raw[2:], 7999)
+				}
+				g.Write(raw)
+				if mode == "truncated" {
+					g.Drop()
+				}
+				synctest.Wait()
+				if s.Progress() != want {
+					t.Fatal(s.Progress(), want)
+				}
+				if mode == "extended" {
+					if calls != 1 || s.Err() != nil {
+						t.Fatal(calls, s.Err())
+					}
+				} else if calls != 0 || s.Err() == nil || s.NextSeqNo() != start || s.TrySend(nos(1)) == nil || len(g.Inbound()) != 0 {
+					t.Fatal(calls, s.Err(), s.NextSeqNo())
+				}
+			})
+		})
+	}
+}
+
+type recoveryNotice struct {
+	moexlog.Logger
+	started chan struct{}
+}
+
+func (n recoveryNotice) Warn(_ string, _ ...moexlog.Field) {
+	select {
+	case n.started <- struct{}{}:
+	default:
+	}
+}
+
+func TestRecoveryOvertakesPreparedOrder(t *testing.T) {
+	g, conn := twimetest.NewPipe(t)
+	notice := recoveryNotice{moexlog.Noop(), make(chan struct{}, 1)}
+	failed := errors.New("owner refused execution")
+	s, err := twime.Dial(t.Context(), twime.Config{
+		Dialer: func(context.Context, string) (net.Conn, error) { return conn, nil },
+		Logger: notice,
+		Apply:  func(twime.Application) error { return failed },
+		SendGuard: func(context.Context, uint16, uint64) bool {
+			// Pause after encoding while the reader discovers a live gap.
+			// The recovery request has to wait for this write lock.
+			g.Push(twime.Sequence{NextSeqNo: 2})
+			select {
+			case <-notice.started:
+			case <-time.After(time.Second):
+				t.Error("recovery did not start")
+			}
+			return true
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	g.Expect(twime.TemplateEstablish, time.Second)
+	g.Record(twime.ExecutionSingleReport{})
+	n, err := s.SendTracked(t.Context(), nos(42))
+	if n != 0 || !errors.Is(err, twime.ErrRecovering) {
+		t.Fatal(n, err)
+	}
+	g.Expect(twime.TemplateRetransmitRequest, time.Second)
+	select {
+	case <-s.Done():
+	case <-time.After(time.Second):
+		t.Fatal("no application failure")
+	}
+	if !errors.Is(s.Err(), failed) || s.Progress().Applied != 0 || len(g.Inbound()) != 0 || s.Pacer().InFlight() != 0 {
+		t.Fatal(s.Err(), s.Progress())
 	}
 }

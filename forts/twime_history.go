@@ -119,8 +119,8 @@ func (c *Client) RestoreTWIMEExecutions(h TWIMEHistory, symbol string, session i
 		if r.OrderID <= 0 || r.TrdMatchID <= 0 || r.LastPx <= 0 || r.LastQty == 0 || r.LastQty == twime.NullUint32 || r.OrderQty == twime.NullUint32 || r.Side != twime.SideBuy && r.Side != twime.SideSell {
 			return invalid
 		}
-		k := twimeFillKey{r.OrderID, r.TrdMatchID, session, security}
-		v := twimeFillValue{r.ClOrdID, r.ClOrdLinkID, r.LastPx, r.LastQty, r.OrderQty, r.Side}
+		fill := singleFill(r)
+		k, v := fill.key, fill.value
 		if prev, seen := fills[k]; seen {
 			if prev != v {
 				return invalid

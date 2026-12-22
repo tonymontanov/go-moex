@@ -63,6 +63,14 @@ func sendTWIMERequest[T any](ctx context.Context, l *twimeLeg, corr *correlator[
 	if c.twimeRequests == nil {
 		c.twimeRequests = make(map[uint64]bool)
 	}
+	// The next leg may receive the reply before this waiter has returned
+	// from SendTracked. Publish the terms with the ID reservation.
+	if c.twimeApply != nil && (p.kind == twimeReqNew || p.kind == twimeReqReplace) {
+		if c.twimeIntents == nil {
+			c.twimeIntents = make(map[uint64]twimePending)
+		}
+		c.twimeIntents[id] = p
+	}
 	c.twimeRequests[id] = false
 	c.twimeRequestsMu.Unlock()
 
@@ -92,6 +100,7 @@ func sendTWIMERequest[T any](ctx context.Context, l *twimeLeg, corr *correlator[
 		c.twimeRequests[id] = true
 	} else {
 		delete(c.twimeRequests, id)
+		delete(c.twimeIntents, id)
 	}
 	c.twimeRequestsMu.Unlock()
 	return result, err

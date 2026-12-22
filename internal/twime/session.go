@@ -184,7 +184,14 @@ type Config struct {
 	// MaxRecoverMessages — largest gap recovered automatically. Default
 	// DefaultMaxRecoverMessages; negative disables recovery.
 	MaxRecoverMessages int
-	// Handler — required for anything useful; nil drops every frame.
+	// Apply replaces Handler for numbered replies. Return nil only after
+	// successful application. An error terminates the session at this reply.
+	// Handler still receives unnumbered rejects.
+	Apply func(Application) error
+	// OnApplication receives decoded replies in automatic mode (no Apply).
+	// A normal return implies success, as with the raw Handler.
+	OnApplication func(Application)
+	// Handler receives unnumbered rejects and, by default, raw replies.
 	Handler Handler
 	Logger  moexlog.Logger
 	Metrics moexmet.CounterFactory
@@ -234,6 +241,13 @@ func (c Config) validate() error {
 	return nil
 }
 
+// Progress holds the inclusive sequence numbers of the last complete frame,
+// decoded reply and contiguous applied prefix. The starting prefix is the
+// resume point minus one. Historical Replay never rewinds these counters.
+type Progress struct {
+	Received, Decoded, Applied uint64
+}
+
 // Session — one established TWIME session.
 type Session struct {
 	cfg   Config
@@ -249,11 +263,16 @@ type Session struct {
 	lastSent atomic.Int64 // unix nanos
 	lastRecv atomic.Int64
 
+	decoded Application // reader-owned scratch, supplied to callbacks by value
+
 	initialNext     uint64 // неизменяемый курсор из EstablishmentAck
 	serverKeepalive time.Duration
 	nextSeq         atomic.Uint64 // next expected LIVE application seq
 
 	recMu        sync.Mutex
+	progress     Progress
+	sendBlocked  atomic.Bool   // recovery or managed application, checked immediately before Write
+	applyWait    chan struct{} // allocated only when a sender waits on live delivery
 	recActive    bool
 	recFrom      uint64 // next seq to request
 	recTo        uint64 // exclusive end of the gap
@@ -340,6 +359,14 @@ func (s *Session) establish(ctx context.Context) error {
 			if ack.RequestTimestamp != req.Timestamp {
 				return &ProtocolError{Template: f.Template(), Phase: "establish timestamp"}
 			}
+			if ack.NextSeqNo == 0 || ack.NextSeqNo == NullUint64 {
+				return fmt.Errorf("%w: invalid initial sequence", ErrRecovery)
+			}
+			start := ack.NextSeqNo
+			if want := s.cfg.NextSeqNo; want != 0 && want < start {
+				start = want
+			}
+			s.progress = Progress{Received: start - 1, Decoded: start - 1, Applied: start - 1}
 			s.initialNext = ack.NextSeqNo
 			s.serverKeepalive = time.Duration(ack.KeepaliveInterval) * time.Millisecond
 			if s.serverKeepalive <= 0 {
@@ -405,6 +432,7 @@ func (s *Session) planRecovery(serverNext uint64) error {
 
 // startRecoveryLocked — recMu held.
 func (s *Session) startRecoveryLocked(from, to uint64) {
+	s.sendBlocked.Store(true)
 	s.recActive = true
 	s.recFrom = from
 	s.recTo = to
@@ -442,6 +470,7 @@ func (s *Session) finishRecoveryLocked() {
 		return
 	}
 	s.recActive = false
+	s.sendBlocked.Store(false)
 	s.recRemaining = 0
 	close(s.recovered)
 	s.log.Info("twime: recovery complete", moexlog.Int("next_seq_no", int64(s.nextSeq.Load())))
@@ -464,9 +493,23 @@ func (s *Session) Recovering() bool {
 	return s.recActive
 }
 
-// NextSeqNo — next server application sequence number expected on the
-// live stream. Persist it and pass as Config.NextSeqNo to the next
-// session of this login to recover what was missed while disconnected.
+// Progress returns a consistent snapshot, including after Done.
+func (s *Session) Progress() Progress {
+	s.recMu.Lock()
+	defer s.recMu.Unlock()
+	return s.progress
+}
+
+// SequenceState samples progress and recovery under the same lock so
+// callers never see a completed recovery alongside a stale prefix.
+func (s *Session) SequenceState() (Progress, uint64, bool) {
+	s.recMu.Lock()
+	defer s.recMu.Unlock()
+	return s.progress, s.nextSeq.Load(), s.recActive
+}
+
+// NextSeqNo is the live stream cursor. Only after Done is it the resume
+// point for Config.NextSeqNo, the first reply still requiring application.
 func (s *Session) NextSeqNo() uint64 { return s.nextSeq.Load() }
 
 // InitialNextSeqNo возвращает курсор именно из ответа на вход.
@@ -503,11 +546,11 @@ func (s *Session) send(m Marshaler) error {
 }
 
 func (s *Session) writeLocked(msgs ...Marshaler) error {
-	_, err := s.writeLockedContext(context.Background(), msgs...)
+	_, err := s.writeLockedContext(context.Background(), false, msgs...)
 	return err
 }
 
-func (s *Session) writeLockedContext(ctx context.Context, msgs ...Marshaler) (int, error) {
+func (s *Session) writeLockedContext(ctx context.Context, application bool, msgs ...Marshaler) (int, error) {
 	select {
 	case <-s.done:
 		return 0, s.closedErr()
@@ -531,7 +574,13 @@ func (s *Session) writeLockedContext(ctx context.Context, msgs ...Marshaler) (in
 	}
 	// All waits and attempt registration precede the local grant. There
 	// are no journal locks or calls to user encoders after the grant.
-	if err := s.authorize(ctx); err != nil {
+	err := s.authorize(ctx)
+	// Encoding, journal admission and the guard may have overlapped the
+	// start of recovery or a managed delivery. Session traffic must pass.
+	if err == nil && application && s.sendBlocked.Load() {
+		err = ErrRecovering
+	}
+	if err != nil {
 		if j != nil {
 			j.aborted(len(msgs))
 		}
@@ -588,6 +637,21 @@ func tradingCount(msgs []Marshaler) int {
 	return n
 }
 
+// A caller awakened by a matched reply may submit the next request while
+// its handler is still returning. Wait for that decision without allocating
+// a channel for each delivery. Recovery already has its own barrier.
+func (s *Session) sendReady() <-chan struct{} {
+	s.recMu.Lock()
+	defer s.recMu.Unlock()
+	if !s.recActive && s.sendBlocked.Load() {
+		if s.applyWait == nil {
+			s.applyWait = make(chan struct{})
+		}
+		return s.applyWait
+	}
+	return s.recovered
+}
+
 // Send writes msgs as one TCP write (pipelining: N frames, one syscall,
 // still N transactions for the budget). It blocks while sequence
 // recovery is pending and while the pacer or a FloodReject penalty
@@ -615,11 +679,16 @@ func (s *Session) SendTracked(ctx context.Context, msgs ...Marshaler) (int, erro
 	default:
 	}
 	select {
-	case <-s.recoveredCh():
+	case <-s.sendReady():
 	case <-s.done:
 		return 0, s.closedErr()
 	case <-ctx.Done():
 		return 0, ctx.Err()
+	}
+	select {
+	case <-s.done:
+		return 0, s.closedErr()
+	default:
 	}
 	n := tradingCount(msgs)
 	for {
@@ -676,14 +745,14 @@ func (s *Session) TrySend(msgs ...Marshaler) error {
 // Порядок блокировок совпадает с requestNextChunkLocked.
 func (s *Session) writeApplication(ctx context.Context, ticket uint64, msgs ...Marshaler) (int, error) {
 	s.recMu.Lock()
-	if s.recActive {
+	if s.sendBlocked.Load() {
 		s.recMu.Unlock()
 		s.pacer.refund(ticket)
 		return 0, ErrRecovering
 	}
 	s.writeMu.Lock()
 	s.recMu.Unlock()
-	n, err := s.writeLockedContext(ctx, msgs...)
+	n, err := s.writeLockedContext(ctx, true, msgs...)
 	transportFailure := s.writeErr != nil
 	s.writeMu.Unlock()
 	if err != nil {
@@ -743,15 +812,16 @@ func (s *Session) fail(err error) {
 	s.closeOnce.Do(func() {
 		_ = s.conn.Close()
 		s.recMu.Lock()
-		if err == nil && s.recActive {
+		if err == nil && s.sendBlocked.Load() {
 			err = ErrRecovery
 		}
 		s.errMu.Lock()
 		s.err = err
 		s.errMu.Unlock()
+		if s.initialNext != 0 {
+			s.nextSeq.Store(s.progress.Applied + 1)
+		}
 		if s.recActive {
-			// Сохранить первый ещё не обработанный номер для повторного входа.
-			s.nextSeq.Store(s.recFrom)
 			s.recActive = false
 			close(s.recovered)
 		}
@@ -864,43 +934,51 @@ func (s *Session) dispatch(f Frame) bool {
 			s.log.Warn("twime: unknown session-layer frame", moexlog.Int("template", int64(f.Template())))
 			return true
 		}
-		if !s.assignSeq(&f) {
+		if err := s.deliver(f); err != nil {
+			s.fail(err)
 			return false
-		}
-		s.cfg.Handler(f)
-		if f.Retransmitted {
-			if err := s.deliveredReplay(); err != nil {
-				s.fail(err)
-				return false
-			}
 		}
 	}
 	return true
 }
 
-// assignSeq numbers an application frame: retransmitted frames take
-// the numbers announced by Retransmission, live frames advance nextSeq.
-func (s *Session) assignSeq(f *Frame) bool {
+// Number, decode and acknowledge in reader order. Do not hold recMu across
+// application code: shutdown must be able to fence a late acknowledgement.
+func (s *Session) deliver(f Frame) error {
+	s.recMu.Lock()
+	err := s.receiveLocked(&f)
+	s.recMu.Unlock()
+	if err != nil {
+		return err
+	}
+	if s.cfg.Apply != nil {
+		if err := s.cfg.Apply(s.decoded); err != nil {
+			return fmt.Errorf("%w: applying sequence %d: %w", ErrRecovery, f.SeqNo, err)
+		}
+	} else if s.cfg.OnApplication != nil {
+		s.cfg.OnApplication(s.decoded)
+	} else {
+		s.cfg.Handler(f)
+	}
+
 	s.recMu.Lock()
 	defer s.recMu.Unlock()
 	select {
 	case <-s.done:
-		return false
+		return ErrClosed
 	default:
 	}
-	if s.recActive && s.recRemaining > 0 {
-		f.SeqNo, f.Retransmitted = s.recFrom, true
-	} else {
-		f.SeqNo = s.nextSeq.Add(1) - 1
+	if f.SeqNo == s.progress.Applied+1 {
+		s.progress.Applied = f.SeqNo
 	}
-	return true
-}
-
-// Разрешаем отправку только после возврата обработчика последнего ответа.
-func (s *Session) deliveredReplay() error {
-	s.recMu.Lock()
-	defer s.recMu.Unlock()
-	if !s.recActive {
+	if !f.Retransmitted && s.cfg.Apply != nil {
+		s.sendBlocked.Store(false)
+		if s.applyWait != nil {
+			close(s.applyWait)
+			s.applyWait = nil
+		}
+	}
+	if !f.Retransmitted {
 		return nil
 	}
 	s.recFrom++
@@ -908,6 +986,39 @@ func (s *Session) deliveredReplay() error {
 	s.met.retransmitted.Inc()
 	if s.recRemaining == 0 {
 		return s.requestNextChunkLocked()
+	}
+	return nil
+}
+
+func (s *Session) receiveLocked(f *Frame) error {
+	select {
+	case <-s.done:
+		return ErrClosed
+	default:
+	}
+	if s.recActive {
+		if s.recRemaining == 0 {
+			return fmt.Errorf("%w: application before retransmission header", ErrRecovery)
+		}
+		f.SeqNo, f.Retransmitted = s.recFrom, true
+	} else {
+		if s.cfg.Apply != nil {
+			s.sendBlocked.Store(true)
+		}
+		f.SeqNo = s.nextSeq.Load()
+	}
+	s.progress.Received = max(s.progress.Received, f.SeqNo)
+	if err := f.decodeApplication(&s.decoded); err != nil {
+		s.sendBlocked.Store(true)
+		return fmt.Errorf("%w: decoding sequence %d: %w", ErrRecovery, f.SeqNo, err)
+	}
+	s.progress.Decoded = max(s.progress.Decoded, f.SeqNo)
+	if f.SeqNo >= NullUint64-1 || f.SeqNo > s.progress.Applied+1 {
+		s.sendBlocked.Store(true)
+		return fmt.Errorf("%w: invalid application sequence %d", ErrRecovery, f.SeqNo)
+	}
+	if !f.Retransmitted {
+		s.nextSeq.Store(f.SeqNo + 1)
 	}
 	return nil
 }
@@ -940,7 +1051,8 @@ func (s *Session) onServerSequence(serverNext uint64) error {
 		return ErrClosed
 	default:
 	}
-	if serverNext < cur || s.recActive {
+	s.sendBlocked.Store(true)
+	if serverNext == NullUint64 || serverNext < cur || s.recActive {
 		return fmt.Errorf("%w: inconsistent server sequence", ErrRecovery)
 	}
 	gap := serverNext - cur

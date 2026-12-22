@@ -19,7 +19,7 @@ import (
 	"github.com/tonymontanov/go-moex/internal/twime"
 )
 
-func pipeClient(t *testing.T, j *moex.TWIMEJournal, guard TWIMESendGuard) *Client {
+func pipeClient(t testing.TB, j *moex.TWIMEJournal, guard TWIMESendGuard) *Client {
 	t.Helper()
 	cfg := moex.DefaultConfig()
 	cfg.TWIME.Addr = "pipe"
@@ -43,9 +43,7 @@ func connectPipe(t *testing.T, c *Client, g *twimetest.Gateway, conn net.Conn) *
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	if err := c.connectTWIMEWithDialer(ctx, func(context.Context, string) (net.Conn, error) {
-		return conn, nil
-	}); err != nil {
+	if err := c.ConnectTWIMEConn(ctx, conn); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = c.Close() })
