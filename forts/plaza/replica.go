@@ -28,6 +28,7 @@ const (
 )
 
 var streams = []Stream{Book, Trades, Positions}
+var accountStreams = []Stream{Book, Trades, Positions, Participant}
 
 // Row содержит выбранные поля таблиц, без логинов, комментариев и чужих клиентских кодов.
 // Price — точное десятичное значение. В user_deal сохраняются только стороны своего раздела.
@@ -77,6 +78,18 @@ type Event struct {
 	Table  string `json:"table,omitempty"`
 	Value  int64  `json:"value,omitempty"`
 	Row    *Row   `json:"row,omitempty"`
+	// ReceivedNS is the Unix nanosecond timestamp at the account callback.
+	// Only the v2 envelope carries it on disk. Zero means unspecified.
+	ReceivedNS int64 `json:"-"`
+}
+
+// PositionOpening returns the two source quantities even for intermediate
+// rows. Missing fields or a deletion do not imply a zero opening.
+func (r *Row) PositionOpening() (trade, calendar int64, ok bool) {
+	if r == nil || r.Removed || !r.openingKnown {
+		return 0, 0, false
+	}
+	return r.tradeOpening, r.calendarOpening, true
 }
 
 type table struct {
@@ -380,8 +393,13 @@ func (r *Replica) Snapshot() (Snapshot, string) {
 		return Snapshot{}, r.replicaErr.Error()
 	}
 	out := Snapshot{Account: r.account, Cursors: make(map[Stream]Cursor)}
-	for _, name := range streams {
+	// PART has its own cursor. Its readiness is checked by ParticipantFunds
+	// independently of the three streams required for an order snapshot.
+	for _, name := range accountStreams {
 		s := r.states[name]
+		if s == nil {
+			continue
+		}
 		c := Cursor{Life: s.life, Online: s.online, Revisions: make(map[string]int64)}
 		for name, t := range s.tables {
 			c.Revisions[name] = t.rev

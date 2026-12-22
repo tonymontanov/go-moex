@@ -56,6 +56,7 @@ type field struct {
 }
 type listener struct {
 	optional     bool
+	stampAccount bool
 	probe        streamProbe
 	withClearing bool
 	withFunds    bool
@@ -135,7 +136,7 @@ func ReadParticipantFunds(ctx context.Context, account, dir, ini string, port in
 // Получатель проверяет Snapshot и ParticipantFunds по отдельности. Номер
 // сессии из TRADE_REPL не доказывает обновление денежной строки после клиринга.
 func ReadAccountWithFunds(ctx context.Context, account, dir, ini string, port int, emit func(Event) error) error {
-	return readStreams(ctx, account, dir, ini, port, emit, []Stream{Book, Trades, Positions, Participant}, "", true)
+	return readStreams(ctx, account, dir, ini, port, emit, accountStreams, "", true)
 }
 
 // ReadClearing ведёт FORTS_CLR_REPL и FORTS_PART_REPL через одно соединение.
@@ -169,7 +170,7 @@ type AccountCheck struct {
 }
 
 func ReadAccountWithChecks(ctx context.Context, account, dir, ini string, port int, emit func(Event) error, checks <-chan AccountCheck) error {
-	return readStreams(ctx, account, dir, ini, port, emit, []Stream{Book, Trades, Positions, Participant}, "", true, checks)
+	return readStreams(ctx, account, dir, ini, port, emit, accountStreams, "", true, checks)
 }
 
 func readStreams(ctx context.Context, account, dir, ini string, port int, emit func(Event) error, subscriptions []Stream, login string, withFunds bool, requests ...<-chan AccountCheck) error {
@@ -205,8 +206,10 @@ func pollStreams(ctx context.Context, account, dir, ini string, port int, emit f
 	}
 	defer C.cg_conn_close(conn)
 	listeners := make([]*listener, 0, len(subscriptions))
+	stampAccount := withFunds && slices.Contains(subscriptions, Positions)
 	for _, name := range subscriptions {
 		l := &listener{withClearing: slices.Contains(subscriptions, Clearing) || (name == Trades && slices.Contains(subscriptions, positionIndex)), withFunds: withFunds && name == Participant, name: name, account: account, login: login, emit: emit}
+		l.stampAccount = stampAccount
 		h := cgo.NewHandle(l)
 		defer h.Delete()
 		stream := name
@@ -419,8 +422,11 @@ func (l *listener) scheme(native *C.cg_listener_t) error {
 }
 
 func (l *listener) receive(native *C.cg_listener_t, m *C.struct_cg_msg_t) error {
-	l.probe.receive(uint32(m._type))
 	e := Event{Stream: l.name}
+	if l.stampAccount {
+		e.ReceivedNS = time.Now().UnixNano()
+	}
+	l.probe.receive(uint32(m._type))
 	switch m._type {
 	case C.CG_MSG_OPEN:
 		return l.scheme(native)
@@ -752,7 +758,7 @@ type accountCheckReader struct {
 }
 
 func (a *accountCheckReader) open(conn *C.cg_conn_t, account, dir string) error {
-	for _, name := range []Stream{Book, Trades, Positions, Participant} {
+	for _, name := range accountStreams {
 		l := &listener{name: name, account: account, withFunds: name == Participant, emit: a.replica.Apply}
 		if err := a.add(conn, dir, l); err != nil {
 			return err
