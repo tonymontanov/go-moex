@@ -153,40 +153,90 @@ func (mc *MarketDataClient) ResolveSecurityID(ctx context.Context, symbol string
 // WatchOrderBook maintains the book of securityID (snapshot-synchronised
 // via BookSession) and streams depth-limited updates until ctx is
 // canceled. depth <= 0 streams the full book on every change. The channel
-// is best-effort: a slow consumer drops intermediate updates, the next
-// one still reflects the latest state.
+// coalesces intermediate snapshots. A revocation discards queued Live
+// data. A slow reader receives Collecting before the latest recovery.
 func (mc *MarketDataClient) WatchOrderBook(ctx context.Context, securityID int32, symbolLabel string, depth int) (<-chan OrderBookUpdate, error) {
 	var cfg moex.SIMBAConfig = mc.c.cfg.SIMBA
 	if cfg.IncrementalGroupA == "" || cfg.SnapshotGroupA == "" {
 		return nil, moex.NewError(moex.TransportSIMBA, moex.ErrorKindInvalidRequest, "", "forts: Config.SIMBA.IncrementalGroupA and SnapshotGroupA are not set — market data requires exchange colocation, see docs/handoff.md", nil)
 	}
 
-	var out chan OrderBookUpdate = make(chan OrderBookUpdate, 32)
-	// Both callbacks run under the session mutex on the read goroutine:
-	// track the state here instead of calling back into the session.
-	var live bool
-	var session *BookSession = mc.NewBookSession(func(id int32, engine *orderbook.Engine) {
-		var update OrderBookUpdate = OrderBookUpdate{Symbol: symbolLabel, State: BookCollecting}
-		if live {
-			update.State = BookLive
-			update.Bids = levelsToDecimal(engine.Levels(orderbook.SideBid, depth))
-			update.Asks = levelsToDecimal(engine.Levels(orderbook.SideAsk, depth))
-		}
-		select {
-		case out <- update:
-		default:
-		}
-	}, func(id int32, state BookState) { live = state == BookLive })
+	var stream = newBookStream(symbolLabel, depth)
+	var session = mc.NewBookSession(stream.onBook, stream.onState)
 	session.Subscribe(securityID)
 
 	go func() {
-		defer close(out)
+		defer close(stream.updates)
 		var err error = session.Run(ctx)
 		if err != nil {
 			mc.c.logger.Warn("forts: SIMBA book session stopped", moex.Err(err))
 		}
 	}()
-	return out, nil
+	return stream.out, nil
+}
+
+// The dispatcher alone owns pending notifications. An unbuffered
+// output lets it withdraw unsent Live data without racing the reader
+// for a queued Collecting notification. It always accepts new input,
+// even while the reader is stalled.
+type bookStream struct {
+	updates chan OrderBookUpdate
+	out     chan OrderBookUpdate
+	symbol  string
+	depth   int
+	live    bool
+}
+
+func newBookStream(symbol string, depth int) *bookStream {
+	var w = &bookStream{updates: make(chan OrderBookUpdate), out: make(chan OrderBookUpdate), symbol: symbol, depth: depth}
+	go w.dispatch()
+	return w
+}
+
+func (w *bookStream) dispatch() {
+	defer close(w.out)
+	var latest OrderBookUpdate
+	var revoked, pending bool
+	for {
+		var send chan OrderBookUpdate
+		var next OrderBookUpdate
+		if revoked {
+			send, next = w.out, OrderBookUpdate{Symbol: w.symbol, State: BookCollecting}
+		} else if pending {
+			send, next = w.out, latest
+		}
+		select {
+		case u, ok := <-w.updates:
+			if !ok {
+				return
+			}
+			latest, pending = u, u.State == BookLive
+			revoked = revoked || !pending
+		case send <- next:
+			if revoked {
+				revoked = false
+			} else {
+				latest, pending = OrderBookUpdate{}, false
+			}
+		}
+	}
+}
+
+func (w *bookStream) onState(_ int32, state BookState) {
+	w.live = state == BookLive
+	if !w.live {
+		w.updates <- OrderBookUpdate{Symbol: w.symbol, State: BookCollecting}
+	}
+}
+
+func (w *bookStream) onBook(_ int32, e *orderbook.Engine) {
+	if w.live {
+		w.updates <- OrderBookUpdate{
+			Symbol: w.symbol, State: BookLive,
+			Bids: levelsToDecimal(e.Levels(orderbook.SideBid, w.depth)),
+			Asks: levelsToDecimal(e.Levels(orderbook.SideAsk, w.depth)),
+		}
+	}
 }
 
 func sideFromMDEntryType(t simba.MDEntryType) orderbook.Side {

@@ -152,3 +152,18 @@ func mustApply(t *testing.T, e *Engine, orderID int64, side Side, price int64, s
 		t.Fatalf("ApplyDelta(seq=%d): %v", seq, err)
 	}
 }
+
+func TestEngineChangeRequiresRestingOrder(t *testing.T) {
+	var e = NewEngine()
+	if err := e.ApplyDelta(1, SideBid, 100, 4, ActionChange, 10); !errors.Is(err, ErrUnknownOrder) {
+		t.Fatal(err)
+	}
+	if seq, ok := e.LastSeq(); !ok || seq != 10 || e.OrderCount() != 0 {
+		t.Fatal("unknown change must consume only the sequence")
+	}
+	mustApply(t, e, 1, SideBid, 100, 5, ActionUpsert, 11)
+	mustApply(t, e, 1, SideBid, 100, 2, ActionChange, 12)
+	if _, size, ok := e.BestBid(); !ok || size != 2 {
+		t.Fatal("change must replace the absolute size")
+	}
+}

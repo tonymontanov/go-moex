@@ -126,7 +126,10 @@ func TestFeedReplayFailureFallsBackToResync(t *testing.T) {
 	var s, _ = liveSession(t, FeedConfig{GapTimeout: 5 * time.Millisecond, Replayer: fr})
 	s.HandleIncrementalPacket(incPacket(2, simba.FlagLastFragment, upd(42, 1, 1, 100, 1, simba.MDUpdateActionNew, simba.MDEntryTypeBid)))
 	s.HandleIncrementalPacket(incPacket(4, simba.FlagLastFragment, upd(42, 3, 3, 102, 1, simba.MDUpdateActionNew, simba.MDEntryTypeBid)))
-	waitFor(t, func() bool { st, _ := s.State(42); return st == BookCollecting })
+	// Collecting starts when replay is requested. Wait for its result
+	// before checking the failure and the transition to snapshot recovery.
+	waitFor(t, func() bool { return s.Stats().ReplayFailures == 1 })
+	requireBook(t, s, 42, BookCollecting, 0)
 	var st BookSessionStats = s.Stats()
 	if st.Replays != 1 || st.ReplayFailures != 1 || st.IncGaps != 1 || st.Resyncs != 1 {
 		t.Fatalf("stats=%s", st)

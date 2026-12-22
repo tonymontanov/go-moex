@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"sync/atomic"
 	"time"
 
 	"github.com/tonymontanov/go-moex/forts"
@@ -61,7 +62,7 @@ func runSession(rd *pcap.Reader, opts runOptions) error {
 		}
 		feedCfg.Replayer = replayer
 	}
-	var session *forts.BookSession = forts.NewBookSession(forts.BookSessionConfig{Feed: feedCfg})
+	var session *forts.BookSession = forts.NewBookSession(forts.BookSessionConfig{Feed: feedCfg, Offline: true})
 	// deliver hands one incremental datagram to the session through the
 	// simulated legs: each leg drops it with probability opts.loss; with
 	// -ab the packet is offered twice in random order.
@@ -351,6 +352,7 @@ func runSession(rd *pcap.Reader, opts runOptions) error {
 	}
 	deliverInc(0)
 	settle()
+	session.EndOfInput()
 
 	var live, empty int
 	for sec, e := range engines {
@@ -366,7 +368,7 @@ func runSession(rd *pcap.Reader, opts runOptions) error {
 		fmt.Printf("simulation: legs=%d loss=%.4f offered=%d dropped=%d replay=%v\n", map[bool]int{false: 1, true: 2}[opts.ab], opts.loss, offered, dropped, opts.replay)
 	}
 	if replayer != nil {
-		fmt.Printf("capture replayer: requests=%d packets_served=%d\n", replayer.requests, replayer.served)
+		fmt.Printf("capture replayer: requests=%d packets_served=%d\n", replayer.requests.Load(), replayer.served.Load())
 	}
 	fmt.Printf("instruments=%d live=%d empty_books=%d\n", len(engines), live, empty)
 	fmt.Printf("snapshot oracle: compares=%d mismatches=%d skipped_older_than_capture=%d unverifiable(session not caught up at L)=%d rptseq_unchecked(engine counter unknown)=%d\n", compares, mismatches, deferred, unverifiable, seqUnchecked)
@@ -405,18 +407,18 @@ func snapshotView(payload []byte) (simba.PacketHeader, simba.SnapshotView, bool)
 // for the exchange's Replay service in offline runs).
 type captureReplayer struct {
 	packets  map[uint32][]byte
-	requests int
-	served   int
+	requests atomic.Int64
+	served   atomic.Int64
 }
 
 func (r *captureReplayer) Replay(ctx context.Context, beg, end uint32, h func([]byte)) (simba.ReplayResult, error) {
-	r.requests++
+	r.requests.Add(1)
 	var res simba.ReplayResult
 	for seq := beg; seq <= end; seq++ {
 		if p, ok := r.packets[seq]; ok {
 			h(p)
 			res.Packets++
-			r.served++
+			r.served.Add(1)
 		}
 	}
 	return res, nil

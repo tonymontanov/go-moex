@@ -7,7 +7,7 @@ reorders by MsgSeqNum and recovers small gaps through the TCP Replay
 service before declaring them lost.
 
 	packet from A or B ──► seq == expected?  ──yes──► process, drain pending
-	                        │ seq < expected ──────► duplicate, drop
+	                        │ seq < expected ──────► verify duplicate
 	                        └ seq > expected ──────► hold a copy in pending,
 	                                                 arm the gap timer
 
@@ -16,7 +16,7 @@ both feeds. If a Replay endpoint is configured and the gap is within the
 service limit (1000 packets), a replay is requested in the background;
 replayed packets enter through the same path. Otherwise — or if the
 replay fails — the gap is skipped: the pending packets are processed and
-the instruments whose RptSeq jumped resync from the Snapshot feed.
+all books require covering snapshots, including quiet instruments.
 
 SequenceReset is handled before any of this (its packet is numbered in
 the new sequence): pending packets of the old numbering are dropped.
@@ -24,6 +24,7 @@ the new sequence): pending packets of the old numbering are dropped.
 package forts
 
 import (
+	"bytes"
 	"context"
 	"time"
 
@@ -40,7 +41,8 @@ type Replayer interface {
 // FeedConfig — reordering/recovery knobs of BookSession.
 type FeedConfig struct {
 	// GapTimeout — how long a missing packet may stay missing on both
-	// feeds before recovery starts. A/B skew on production is well below a
+	// feeds before recovery starts. Also bounds the wait for the next
+	// fragment of an open transaction. A/B skew on production is well below a
 	// millisecond; default 20ms.
 	GapTimeout time.Duration
 	// MaxPending — cap on held-back packets while a gap is open (copies of
@@ -53,7 +55,40 @@ type FeedConfig struct {
 	ReplayTimeout time.Duration
 }
 
+// Retain exact bytes across the A/B skew window. Listener buffers are
+// borrowed. Preallocate space for normal datagrams and reuse larger slots.
+type packetCopies [256][]byte
+
+func (c *packetCopies) remember(seq uint32, buf []byte) {
+	if c[0] == nil {
+		const stride = 1500
+		var backing = make([]byte, len(c)*stride)
+		for i := range c {
+			c[i] = backing[:0:stride]
+			backing = backing[stride:]
+		}
+	}
+	var i = seq % uint32(len(c))
+	c[i] = append(c[i][:0], buf...)
+}
+
+func (c *packetCopies) get(seq uint32) []byte {
+	var buf = c[seq%uint32(len(c))]
+	if simba.PacketHeaderSeq(buf) == seq {
+		return buf
+	}
+	return nil
+}
+
+func (c *packetCopies) reset() {
+	for i := range c {
+		c[i] = c[i][:0]
+	}
+}
+
 type feedState struct {
+	copies       packetCopies
+	resetPacket  []byte
 	have         bool
 	lastReset    uint64
 	expected     uint32
@@ -80,59 +115,75 @@ func (s *BookSession) feedInit() {
 // HandleIncrementalPacket is the entry point for datagrams of the
 // Incremental feed (either leg). Exposed for replay/testing.
 func (s *BookSession) HandleIncrementalPacket(buf []byte) {
-	if newSeq, isReset := simba.SequenceResetIn(buf); isReset {
-		// SequenceResetIn уже проверил заголовок. Вторая линия может
-		// прислать копию сброса после начала новой нумерации.
-		packet, _ := simba.ParsePacket(buf, 0)
-		sent := packet.Header().SendingTime
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if s.feed.lastReset != 0 && sent <= s.feed.lastReset {
-			s.stats.IncDuplicates++
-			s.metricInc(s.metrics.dups)
-			return
-		}
-		s.feed.lastReset = sent
-		s.feedResetLocked()
-		s.onSequenceReset(newSeq)
-		s.feed.have, s.feed.expected = true, newSeq
-		s.notifyChangedLocked()
-		return
-	}
-	var seq uint32 = simba.PacketHeaderSeq(buf)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.feedAcceptLocked(seq, buf)
+	s.feedAcceptLocked(buf)
 }
 
-// feedAcceptLocked copies only datagrams held for reordering.
-func (s *BookSession) feedAcceptLocked(seq uint32, buf []byte) {
-	var f *feedState = &s.feed
-	// Номер мог повториться после Reset. Проверка общая для UDP и Replay
-	// и предшествует изменению очереди и ожидаемого номера.
-	if f.lastReset != 0 {
-		packet, err := simba.ParsePacket(buf, 0)
-		if err != nil || packet.Header().SendingTime < f.lastReset {
-			s.stats.IncDuplicates++
-			s.metricInc(s.metrics.dups)
+func (s *BookSession) feedAcceptLocked(buf []byte) {
+	var f = &s.feed
+	var p, err = simba.ParsePacket(buf, 0)
+	var h = p.Header()
+	if err != nil || !h.IsIncremental() || h.MsgSeqNum == 0 || h.IsStartOfSnapshot() || h.IsEndOfSnapshot() {
+		// Even a truncated header can identify a loss beyond expected.
+		s.corruptLocked(max(f.expected, simba.PacketHeaderSeq(buf)))
+		return
+	}
+	if h.SendingTime < f.lastReset {
+		s.countDuplicateLocked()
+		return
+	}
+	var first, ok, firstErr = p.Next()
+	if first.Kind == simba.KindSequenceReset {
+		var newSeq, valid = first.SequenceReset()
+		var _, more, tailErr = p.Next()
+		if !valid || newSeq == 0 || !h.IsLastFragment() || more || tailErr != nil {
+			s.corruptLocked(max(f.expected, h.MsgSeqNum))
 			return
 		}
+		if f.resetPacket != nil && h.SendingTime == f.lastReset {
+			s.checkCopyLocked(f.resetPacket, buf, s.lastPacketLocked())
+			return
+		}
+		s.feedResetLocked()
+		f.lastReset = h.SendingTime
+		f.resetPacket = append(f.resetPacket[:0], buf...)
+		f.have, f.expected = true, newSeq
+		s.onSequenceReset()
+		return
 	}
+	var seq = h.MsgSeqNum
 	if !f.have {
-		f.have = true
-		f.expected = seq
+		f.have, f.expected = true, seq
+		s.lossThrough = max(s.lossThrough, seq-1)
 	}
 	switch {
 	case seq == f.expected:
-		s.processIncrementalLocked(buf)
-		f.expected = seq + 1
+		f.copies.remember(seq, buf)
+		f.expected++
+		if firstErr != nil || !ok {
+			s.corruptLocked(seq)
+		} else {
+			s.processIncrementalLocked(&p, first)
+		}
 		s.feedDrainLocked()
 	case seq < f.expected:
-		s.stats.IncDuplicates++
-		s.metricInc(s.metrics.dups)
+		var prev = f.copies.get(seq)
+		if prev == nil && seq <= s.lossThrough {
+			// Outside the observed stream or already covered by recovery.
+			s.countDuplicateLocked()
+			return
+		}
+		s.checkCopyLocked(prev, buf, s.lastPacketLocked())
 	default:
-		if _, held := f.pending[seq]; held {
-			s.stats.IncDuplicates++
+		if held, found := f.pending[seq]; found {
+			if held != nil && !bytes.Equal(held, buf) {
+				// Neither copy is authoritative, even if one is EmptyBook.
+				f.pending[seq] = nil
+				s.corruptLocked(seq)
+				return
+			}
+			s.countDuplicateLocked()
 			return
 		}
 		f.pending[seq] = append([]byte(nil), buf...)
@@ -149,6 +200,26 @@ func (s *BookSession) feedAcceptLocked(seq uint32, buf []byte) {
 	}
 }
 
+func (s *BookSession) lastPacketLocked() uint32 {
+	if !s.feed.have {
+		return 0
+	}
+	return s.feed.expected - 1
+}
+
+func (s *BookSession) countDuplicateLocked() {
+	s.stats.IncDuplicates++
+	s.metricInc(s.metrics.dups)
+}
+
+func (s *BookSession) checkCopyLocked(prev, buf []byte, through uint32) {
+	if !bytes.Equal(prev, buf) {
+		s.corruptLocked(through)
+		return
+	}
+	s.countDuplicateLocked()
+}
+
 // feedDrainLocked processes consecutive pending packets from expected on.
 func (s *BookSession) feedDrainLocked() {
 	var f *feedState = &s.feed
@@ -160,8 +231,20 @@ func (s *BookSession) feedDrainLocked() {
 			break
 		}
 		delete(f.pending, f.expected)
-		s.processIncrementalLocked(buf)
+		if buf == nil {
+			s.invalidateFeedLocked(f.expected)
+			f.expected++
+			continue
+		}
+		f.copies.remember(f.expected, buf)
 		f.expected++
+		var p, _ = simba.ParsePacket(buf, 0) // checked before queueing
+		var first, valid, err = p.Next()
+		if err != nil || !valid {
+			s.corruptLocked(f.expected - 1)
+			continue
+		}
+		s.processIncrementalLocked(&p, first)
 	}
 	f.minPend = 0
 	for k := range f.pending {
@@ -222,6 +305,7 @@ func (s *BookSession) startReplayLocked(beg, end uint32) {
 	var cancel context.CancelFunc
 	ctx, cancel = context.WithTimeout(context.Background(), s.cfg.Feed.ReplayTimeout)
 	f.replayCtx, f.replayCancel = ctx, cancel
+	s.publishReadinessLocked()
 	s.logger.Warn("forts: Incremental feed gap, requesting TCP replay", moex.Int("from", int64(beg)), moex.Int("to", int64(end)))
 	go func() {
 		defer cancel()
@@ -235,7 +319,7 @@ func (s *BookSession) startReplayLocked(beg, end uint32) {
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			if f.replayCtx == ctx && ctx.Err() == nil {
-				s.feedAcceptLocked(seq, buf)
+				s.feedAcceptLocked(buf)
 			}
 		})
 		s.mu.Lock()
@@ -245,6 +329,7 @@ func (s *BookSession) startReplayLocked(beg, end uint32) {
 			return
 		}
 		f.replayCtx, f.replayCancel = nil, nil
+		defer s.publishReadinessLocked()
 		if err != nil {
 			s.stats.ReplayFailures++
 			s.metricInc(s.metrics.replayFailures)
@@ -275,22 +360,30 @@ func (s *BookSession) feedSkipGapLocked(reason string) {
 	_ = reason
 	s.logger.Warn("forts: Incremental feed gap declared lost", moex.Int("from", int64(f.expected)), moex.Int("to", int64(f.minPend-1)), moex.Int("pending", int64(len(f.pending))))
 	f.expected = f.minPend
-	s.lossWindow = true
-	s.lossCycleStarted = false
-	s.lossThrough = f.expected - 1
-	for _, b := range s.books {
-		b.lossChecked = false
+	s.invalidateFeedLocked(f.expected - 1)
+	// The missing range may contain a clearing EmptyBook. A sessionless
+	// heartbeat gives us a time boundary for a new snapshot generation.
+	if p, err := simba.ParsePacket(f.pending[f.expected], 0); err == nil {
+		var inc, _ = p.Incremental()
+		if m, ok, _ := p.Next(); ok && m.Kind == simba.KindHeartbeat && inc.ExchangeTradingSessionID == simba.NullUint32 {
+			s.postGapHeartbeat = p.Header().SendingTime
+		}
 	}
-	s.ensureSnapshotListenerLocked()
 	s.feedDrainLocked()
 }
 
 // feedResetLocked drops everything held (numbering restarted).
 func (s *BookSession) feedResetLocked() {
 	var f *feedState = &s.feed
-	for k := range f.pending {
-		delete(f.pending, k)
-	}
+	s.stopRecoveryLocked()
+	f.copies.reset()
+	f.have = false
+	f.expected = 0
+}
+
+func (s *BookSession) stopRecoveryLocked() {
+	var f = &s.feed
+	clear(f.pending)
 	f.minPend = 0
 	if f.timer != nil {
 		f.timer.Stop()
