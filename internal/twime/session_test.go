@@ -1,6 +1,7 @@
 package twime_test
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/tonymontanov/go-moex/forts/twimetest"
+	"github.com/tonymontanov/go-moex/internal/sbe"
 	"github.com/tonymontanov/go-moex/internal/twime"
 )
 
@@ -475,9 +477,26 @@ func TestSessionSchemaMismatchEndsSession(t *testing.T) {
 	}
 }
 
+// Buffer the measured burst in memory so AllocsPerRun does not also
+// count the simulator's decoding and reply allocations. Deliver and
+// check the entire burst after the measurement.
+type burstConn struct {
+	net.Conn
+	out *bufio.Writer
+}
+
+func (c *burstConn) Write(b []byte) (int, error) {
+	if h, err := sbe.DecodeHeader(b); err == nil && h.TemplateID == twime.TemplateNewOrderSingle {
+		return c.out.Write(b)
+	}
+	return c.Conn.Write(b)
+}
+
 func TestSessionSendZeroAlloc(t *testing.T) {
-	g := twimetest.New(t)
-	s, _ := dialTest(t, g, twime.Config{TradingRate: 3000})
+	g, pipe := twimetest.NewPipe(t)
+	c := &burstConn{Conn: pipe, out: bufio.NewWriterSize(pipe, 16384)}
+	s, l := dialTest(t, g, twime.Config{TradingRate: 3000, KeepaliveInterval: time.Minute,
+		Dialer: func(context.Context, string) (net.Conn, error) { return c, nil }})
 	g.Expect(twime.TemplateEstablish, time.Second)
 	order := nos(1)
 	allocs := testing.AllocsPerRun(200, func() {
@@ -487,5 +506,16 @@ func TestSessionSendZeroAlloc(t *testing.T) {
 	})
 	if allocs > 1 {
 		t.Errorf("TrySend allocs = %v (variadic boxing of one twime.Marshaler is the only allowed one)", allocs)
+	}
+
+	if err := c.out.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i <= 200; i++ { // includes the AllocsPerRun warm-up
+		f := g.Expect(twime.TemplateNewOrderSingle, time.Second)
+		r, err := l.next(t, time.Second).NewOrderSingleResponse()
+		if err != nil || twimetest.ClOrdID(f) != order.ClOrdID || r.ClOrdID != order.ClOrdID {
+			t.Fatal("lost order in measured burst")
+		}
 	}
 }

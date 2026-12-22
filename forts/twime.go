@@ -91,6 +91,10 @@ type twimePending struct {
 }
 
 func (c *Client) connectTWIME(ctx context.Context) error {
+	return c.connectTWIMEWithDialer(ctx, nil)
+}
+
+func (c *Client) connectTWIMEWithDialer(ctx context.Context, dial func(context.Context, string) (net.Conn, error)) error {
 	c.twimeMu.Lock()
 	defer c.twimeMu.Unlock()
 	if c.twimeLeg != nil {
@@ -111,7 +115,6 @@ func (c *Client) connectTWIME(ctx context.Context) error {
 	tc := c.cfg.TWIME
 	leg := &twimeLeg{c: c, pending: make(map[uint64]twimePending), retired: make(chan struct{}),
 		orderCorrelator: newCorrelator[*types.OrderInfo](), cancelCorrelator: newCorrelator[*types.OrderInfo](), massCancelCorrelator: newCorrelator[massCancelResult]()}
-	var dial func(context.Context, string) (net.Conn, error)
 	if tc.UnixSocket != "" {
 		if !filepath.IsAbs(tc.UnixSocket) {
 			return moex.NewError(moex.TransportTWIME, moex.ErrorKindInvalidRequest, "", "TWIME tunnel requires an absolute path", nil)
@@ -124,6 +127,7 @@ func (c *Client) connectTWIME(ctx context.Context) error {
 	sess, err := twime.Dial(ctx, twime.Config{
 		Dialer:             dial,
 		Journal:            tc.Journal,
+		SendGuard:          c.twimeGuard,
 		Addr:               tc.Addr,
 		Credentials:        tc.Credentials,
 		KeepaliveInterval:  tc.KeepaliveInterval,
@@ -166,13 +170,6 @@ func (l *twimeLeg) watch() {
 		l.c.twimeLeg = nil
 	}
 	l.c.twimeMu.Unlock()
-	close(l.retired)
-
-	if err != nil {
-		l.c.logger.Warn("forts: TWIME session ended", moex.Err(err), moex.Int("next_seq_no", int64(l.sess.NextSeqNo())))
-	} else {
-		l.c.logger.Info("forts: TWIME session terminated", moex.Int("next_seq_no", int64(l.sess.NextSeqNo())))
-	}
 	fail := moex.NewError(moex.TransportTWIME, moex.ErrorKindNetwork, "", "forts: TWIME session ended before the reply arrived", err)
 	l.orderCorrelator.failAll(fail)
 	l.cancelCorrelator.failAll(fail)
@@ -180,6 +177,15 @@ func (l *twimeLeg) watch() {
 	l.pendingMu.Lock()
 	l.pending = make(map[uint64]twimePending)
 	l.pendingMu.Unlock()
+	// Publish retirement after all waiter and request metadata cleanup.
+	// Logging may block independently of the session lifecycle.
+	close(l.retired)
+
+	if err != nil {
+		l.c.logger.Warn("forts: TWIME session ended", moex.Err(err), moex.Int("next_seq_no", int64(l.sess.NextSeqNo())))
+	} else {
+		l.c.logger.Info("forts: TWIME session terminated", moex.Int("next_seq_no", int64(l.sess.NextSeqNo())))
+	}
 }
 
 func (l *twimeLeg) close() error {
@@ -294,6 +300,8 @@ func twimeExpireDate(yyyymmdd string) (uint64, error) {
 func (l *twimeLeg) sendErr(err error) error {
 	var be *twime.BudgetError
 	switch {
+	case errors.Is(err, twime.ErrSendRevoked):
+		return moex.NewError(moex.TransportTWIME, moex.ErrorKindInvalidRequest, "SendRevoked", "forts: TWIME not sent", err)
 	case errors.Is(err, twime.ErrJournalBlocked):
 		return moex.NewError(moex.TransportTWIME, moex.ErrorKindProtocol, "JournalBlocked", "forts: TWIME not sent", err)
 	case errors.Is(err, twime.ErrBatchTooLarge), errors.As(err, &be):
@@ -302,12 +310,6 @@ func (l *twimeLeg) sendErr(err error) error {
 		return err
 	}
 	return moex.NewError(moex.TransportTWIME, moex.ErrorKindNetwork, "", "forts: TWIME send", err)
-}
-
-func (l *twimeLeg) setPending(id uint64, p twimePending) {
-	l.pendingMu.Lock()
-	l.pending[id] = p
-	l.pendingMu.Unlock()
 }
 
 func (l *twimeLeg) takePending(id uint64) (twimePending, bool) {
@@ -375,15 +377,7 @@ func (l *twimeLeg) createOrder(ctx context.Context, req types.CreateOrderRequest
 		Side:         side,
 		Account:      account,
 	}
-	key := clOrdKey(clOrdID)
-	l.setPending(clOrdID, twimePending{kind: twimeReqNew, symbol: req.Symbol, side: req.Side, account: account, price: req.Price, qty: req.Quantity})
-	ch := l.orderCorrelator.Register(key)
-	if err := l.sess.Send(ctx, msg); err != nil {
-		l.orderCorrelator.Resolve(key, nil, nil)
-		l.takePending(clOrdID)
-		return nil, l.sendErr(err)
-	}
-	return l.orderCorrelator.Wait(ctx, key, ch)
+	return sendTWIMERequest(ctx, l, l.orderCorrelator, clOrdID, msg, twimePending{kind: twimeReqNew, symbol: req.Symbol, side: req.Side, account: account, price: req.Price, qty: req.Quantity})
 }
 
 // orderByRequest — locate the tracked order for a cancel/modify request.
@@ -435,15 +429,7 @@ func (l *twimeLeg) cancelOrder(ctx context.Context, req types.CancelOrderRequest
 		return nil, err
 	}
 	msg := twime.OrderCancelRequest{ClOrdID: clOrdID, OrderID: orderID, SecurityID: sid, Account: account}
-	key := clOrdKey(clOrdID)
-	l.setPending(clOrdID, twimePending{kind: twimeReqCancel, symbol: symbol, side: req.Side, account: account, orderID: orderID})
-	ch := l.cancelCorrelator.Register(key)
-	if err := l.sess.Send(ctx, msg); err != nil {
-		l.cancelCorrelator.Resolve(key, nil, nil)
-		l.takePending(clOrdID)
-		return nil, l.sendErr(err)
-	}
-	return l.cancelCorrelator.Wait(ctx, key, ch)
+	return sendTWIMERequest(ctx, l, l.cancelCorrelator, clOrdID, msg, twimePending{kind: twimeReqCancel, symbol: symbol, side: req.Side, account: account, orderID: orderID})
 }
 
 func (l *twimeLeg) modifyOrder(ctx context.Context, req types.ModifyOrderRequest) (*types.OrderInfo, error) {
@@ -507,15 +493,7 @@ func (l *twimeLeg) modifyOrder(ctx context.Context, req types.ModifyOrderRequest
 		Mode:         mode,
 		Account:      account,
 	}
-	key := clOrdKey(clOrdID)
-	l.setPending(clOrdID, twimePending{kind: twimeReqReplace, securityID: sid, linkID: req.ClOrdLinkID, symbol: symbol, side: req.Side, account: account, price: req.NewPrice, qty: req.NewQuantity, orderID: orderID})
-	ch := l.orderCorrelator.Register(key)
-	if err := l.sess.Send(ctx, msg); err != nil {
-		l.orderCorrelator.Resolve(key, nil, nil)
-		l.takePending(clOrdID)
-		return nil, l.sendErr(err)
-	}
-	return l.orderCorrelator.Wait(ctx, key, ch)
+	return sendTWIMERequest(ctx, l, l.orderCorrelator, clOrdID, msg, twimePending{kind: twimeReqReplace, securityID: sid, linkID: req.ClOrdLinkID, symbol: symbol, side: req.Side, account: account, price: req.NewPrice, qty: req.NewQuantity, orderID: orderID})
 }
 
 func (l *twimeLeg) cancelAll(ctx context.Context, symbol string, side types.Side, account string) error {
@@ -580,15 +558,7 @@ func (l *twimeLeg) cancelGroup(ctx context.Context, symbol string, side types.Si
 		Side:         ts,
 		Account:      account,
 	}
-	key := clOrdKey(clOrdID)
-	l.setPending(clOrdID, twimePending{kind: twimeReqMassCancel, symbol: symbol, side: side, account: account})
-	ch := l.massCancelCorrelator.Register(key)
-	if err := l.sess.Send(ctx, msg); err != nil {
-		l.massCancelCorrelator.Resolve(key, massCancelResult{}, nil)
-		l.takePending(clOrdID)
-		return 0, l.sendErr(err)
-	}
-	res, err := l.massCancelCorrelator.Wait(ctx, key, ch)
+	res, err := sendTWIMERequest(ctx, l, l.massCancelCorrelator, clOrdID, msg, twimePending{kind: twimeReqMassCancel, symbol: symbol, side: side, account: account})
 	if err != nil {
 		return 0, err
 	}

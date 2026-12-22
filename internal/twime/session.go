@@ -60,6 +60,7 @@ import (
 
 	"github.com/tonymontanov/go-moex/internal/moexlog"
 	"github.com/tonymontanov/go-moex/internal/moexmet"
+	"github.com/tonymontanov/go-moex/internal/sbe"
 )
 
 // Protocol constants from the spec.
@@ -148,9 +149,19 @@ func (e *BudgetError) Error() string {
 // Не ждать Send или Recovered в обработчике. Восстановление завершается после его возврата.
 type Handler func(Frame)
 
+// ErrSendRevoked means the local guard refused the batch before Write.
+var ErrSendRevoked = errors.New("twime: send permission revoked")
+
+// SendGuard atomically consumes a one-shot permit or refuses a trading
+// frame. It must serialize the check with revocation, never block or call
+// back into the session. A granted permit is never reused, even if a
+// subsequent frame causes the entire batch to be abandoned.
+type SendGuard func(ctx context.Context, template uint16, clOrdID uint64) bool
+
 // Config — session parameters.
 type Config struct {
-	Journal *Journal
+	Journal   *Journal
+	SendGuard SendGuard
 	// Addr — host:port of the transactional gateway.
 	Addr string
 	// Credentials — TWIME login (Establish.Credentials, String20). There
@@ -317,7 +328,7 @@ func (s *Session) establish(ctx context.Context) error {
 		}
 		s.lastRecv.Store(time.Now().UnixNano())
 		if j := s.cfg.Journal; j != nil {
-			j.received(f)
+			j.received(s.done, f)
 		}
 		s.met.onReceived(f.Template())
 		switch f.Template() {
@@ -492,15 +503,21 @@ func (s *Session) send(m Marshaler) error {
 }
 
 func (s *Session) writeLocked(msgs ...Marshaler) error {
-	return s.writeLockedContext(context.Background(), msgs...)
+	_, err := s.writeLockedContext(context.Background(), msgs...)
+	return err
 }
 
-func (s *Session) writeLockedContext(ctx context.Context, msgs ...Marshaler) error {
+func (s *Session) writeLockedContext(ctx context.Context, msgs ...Marshaler) (int, error) {
+	select {
+	case <-s.done:
+		return 0, s.closedErr()
+	default:
+	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return 0, err
 	}
 	if s.writeErr != nil {
-		return s.writeErr
+		return 0, s.writeErr
 	}
 	s.wbuf = s.wbuf[:0]
 	for _, m := range msgs {
@@ -508,49 +525,57 @@ func (s *Session) writeLockedContext(ctx context.Context, msgs ...Marshaler) err
 	}
 	j := s.cfg.Journal
 	if j != nil {
-		// Фиксируем попытку до записи. Не удерживаем блокировку журнала
-		// на сетевом вызове. При неполной записи весь журнал непригоден.
-		j.mu.Lock()
-		if err := ctx.Err(); err != nil {
-			j.mu.Unlock()
-			return err
-		}
-		j.sent(s.wbuf, msgs)
-		blocked := j.blocks(msgs)
-		j.mu.Unlock()
-		if blocked {
-			return ErrJournalBlocked
+		if err := j.sent(s.wbuf, msgs); err != nil {
+			return 0, err
 		}
 	}
-	// Запись попытки могла занять весь оставшийся срок запроса.
-	if err := ctx.Err(); err != nil {
+	// All waits and attempt registration precede the local grant. There
+	// are no journal locks or calls to user encoders after the grant.
+	if err := s.authorize(ctx); err != nil {
 		if j != nil {
-			j.mu.Lock()
-			if j.err == nil {
-				j.err = errors.New("twime: attempt aborted before transport write")
-			}
-			j.mu.Unlock()
+			j.aborted(len(msgs))
 		}
-		return err
+		return 0, err
 	}
 	n, err := s.conn.Write(s.wbuf)
 	if err == nil && n != len(s.wbuf) {
 		err = io.ErrShortWrite
 	}
+	if j != nil {
+		j.transmitted(s.wbuf, len(msgs), n, err)
+	}
 	if err != nil {
-		if j != nil {
-			j.mu.Lock()
-			j.err = errors.New("twime: incomplete transport write")
-			j.mu.Unlock()
-		}
 		s.writeErr = err
-		return err
+		return n, err
 	}
 	s.lastSent.Store(time.Now().UnixNano())
 	for _, m := range msgs {
 		s.met.onSent(m.Template())
 	}
-	return nil
+	return n, nil
+}
+
+func (s *Session) authorize(ctx context.Context) error {
+	if guard := s.cfg.SendGuard; guard != nil {
+		for b := s.wbuf; len(b) > 0; {
+			h, err := sbe.DecodeHeader(b)
+			end := sbe.HeaderSize + int(h.BlockLength)
+			if err != nil || end > len(b) {
+				return ErrSendRevoked
+			}
+			if IsTradingTemplate(h.TemplateID) {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				// Every trading request in messages.go starts with ClOrdID.
+				if h.BlockLength < 8 || !guard(ctx, h.TemplateID, sbe.U64(b, sbe.HeaderSize)) {
+					return ErrSendRevoked
+				}
+			}
+			b = b[end:]
+		}
+	}
+	return ctx.Err()
 }
 
 func tradingCount(msgs []Marshaler) int {
@@ -570,46 +595,55 @@ func tradingCount(msgs []Marshaler) int {
 // per-second budget fails with ErrBatchTooLarge.
 // Если разрыв обнаружен за время ожидания лимита, вернётся ErrRecovering без отправки.
 func (s *Session) Send(ctx context.Context, msgs ...Marshaler) error {
+	_, err := s.SendTracked(ctx, msgs...)
+	return err
+}
+
+// SendTracked is Send with the byte count for this call only. A positive
+// count with an error leaves the application outcome unknown. A previous
+// session failure must never be attributed to a subsequent request.
+func (s *Session) SendTracked(ctx context.Context, msgs ...Marshaler) (int, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return 0, err
 	}
 	if len(msgs) == 0 {
-		return nil
+		return 0, nil
 	}
 	select {
 	case <-s.done:
-		return s.closedErr()
+		return 0, s.closedErr()
 	default:
 	}
 	select {
 	case <-s.recoveredCh():
 	case <-s.done:
-		return s.closedErr()
+		return 0, s.closedErr()
 	case <-ctx.Done():
-		return ctx.Err()
+		return 0, ctx.Err()
 	}
 	n := tradingCount(msgs)
 	for {
-		w, err := s.pacer.Reserve(n)
+		r, err := s.pacer.reserve(n, true)
 		if err != nil {
-			return err
+			return 0, err
 		}
-		if w == 0 {
-			break
+		if r.wait == 0 {
+			return s.writeApplication(ctx, r.ticket, msgs...)
 		}
 		s.met.pacerWaits.Inc()
-		t := time.NewTimer(w)
+		t := time.NewTimer(r.wait)
 		select {
 		case <-t.C:
+		case <-r.refunded:
+			t.Stop()
 		case <-s.done:
 			t.Stop()
-			return s.closedErr()
+			return 0, s.closedErr()
 		case <-ctx.Done():
 			t.Stop()
-			return ctx.Err()
+			return 0, ctx.Err()
 		}
 	}
-	return s.writeApplication(ctx, msgs...)
 }
 
 // TrySend is Send without waiting: *BudgetError when the pacer would
@@ -626,40 +660,41 @@ func (s *Session) TrySend(msgs ...Marshaler) error {
 	if s.Recovering() {
 		return ErrRecovering
 	}
-	w, err := s.pacer.Reserve(tradingCount(msgs))
+	r, err := s.pacer.reserve(tradingCount(msgs), false)
 	if err != nil {
 		return err
 	}
-	if w > 0 {
+	if r.wait > 0 {
 		s.met.pacerWaits.Inc()
-		return &BudgetError{Wait: w}
+		return &BudgetError{Wait: r.wait}
 	}
-	return s.writeApplication(context.Background(), msgs...)
+	_, err = s.writeApplication(context.Background(), r.ticket, msgs...)
+	return err
 }
 
 // За время ожидания лимита могла начаться новая выдача повтора.
 // Порядок блокировок совпадает с requestNextChunkLocked.
-func (s *Session) writeApplication(ctx context.Context, msgs ...Marshaler) error {
+func (s *Session) writeApplication(ctx context.Context, ticket uint64, msgs ...Marshaler) (int, error) {
 	s.recMu.Lock()
 	if s.recActive {
 		s.recMu.Unlock()
-		return ErrRecovering
+		s.pacer.refund(ticket)
+		return 0, ErrRecovering
 	}
 	s.writeMu.Lock()
 	s.recMu.Unlock()
-	select {
-	case <-s.done:
-		s.writeMu.Unlock()
-		return s.closedErr()
-	default:
-	}
-	err := s.writeLockedContext(ctx, msgs...)
+	n, err := s.writeLockedContext(ctx, msgs...)
 	transportFailure := s.writeErr != nil
 	s.writeMu.Unlock()
-	if err != nil && transportFailure {
-		s.fail(err)
+	if err != nil {
+		if transportFailure {
+			s.fail(err)
+		} else {
+			// No Write was attempted. Refund only the trading budget.
+			s.pacer.refund(ticket)
+		}
 	}
-	return err
+	return n, err
 }
 
 func (s *Session) closedErr() error {
@@ -720,7 +755,11 @@ func (s *Session) fail(err error) {
 			s.recActive = false
 			close(s.recovered)
 		}
+		// Close the socket first to interrupt a blocked Write. Publish Done
+		// only after its outcome has been counted. Keep recMu -> writeMu.
+		s.writeMu.Lock()
 		close(s.done)
+		s.writeMu.Unlock()
 		s.recMu.Unlock()
 	})
 }
@@ -748,7 +787,7 @@ func (s *Session) readLoop() {
 		}
 		s.lastRecv.Store(time.Now().UnixNano())
 		if j := s.cfg.Journal; j != nil {
-			j.received(f)
+			j.received(s.done, f)
 		}
 		s.met.onReceived(f.Template())
 		if !s.dispatch(f) {

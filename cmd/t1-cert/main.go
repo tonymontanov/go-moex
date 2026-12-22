@@ -96,6 +96,31 @@ func exercise(ctx context.Context, mode string, cfg twime.Config, hold time.Dura
 }
 
 func exerciseOn(ctx context.Context, mode string, cfg twime.Config, hold time.Duration, t0 bool) (result, error) {
+	out, err := exerciseCycles(ctx, mode, cfg, hold, t0)
+	if cfg.Journal == nil {
+		return out, err
+	}
+	// The caller may inspect, sync or close the writer as soon as we
+	// return, even after an unsuccessful handshake or recovery.
+	stats, journalErr := cfg.Journal.Status()
+	out.Journal = stats
+	if err != nil {
+		if journalErr != nil && !errors.Is(err, journalErr) {
+			err = errors.Join(err, journalErr)
+		}
+		return out, err
+	}
+	if journalErr != nil {
+		return out, journalErr
+	}
+	n := uint64(out.Connections)
+	if stats.Established != n || stats.ServerEnds != n || stats.ClientEnds != n || stats.Rejections != 0 || (mode != "last-five" && stats.ClientBeats == 0) {
+		return out, errors.New("missing session evidence")
+	}
+	return out, nil
+}
+
+func exerciseCycles(ctx context.Context, mode string, cfg twime.Config, hold time.Duration, t0 bool) (result, error) {
 	out := result{Mode: mode}
 	if cfg.Journal == nil || cfg.Credentials == "" || cfg.Dialer == nil || cfg.NextSeqNo != 0 {
 		return out, errors.New("missing isolated TWIME configuration")
@@ -127,15 +152,6 @@ func exerciseOn(ctx context.Context, mode string, cfg twime.Config, hold time.Du
 			return out, err
 		}
 		out.Connections++
-	}
-	stats, err := cfg.Journal.Status()
-	out.Journal = stats
-	if err != nil {
-		return out, err
-	}
-	n := uint64(cycles)
-	if stats.Established != n || stats.ServerEnds != n || stats.ClientEnds != n || stats.Rejections != 0 || (mode != "last-five" && stats.ClientBeats == 0) {
-		return out, errors.New("missing session evidence")
 	}
 	return out, nil
 }

@@ -3,11 +3,13 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/tonymontanov/go-moex/forts/twimetest"
@@ -19,11 +21,7 @@ func simulate(t *testing.T, mode string, history int, hold time.Duration) (resul
 }
 func simulateOn(t *testing.T, mode string, history int, hold time.Duration, t0 bool) (result, string, error) {
 	t.Helper()
-	g := twimetest.New(t)
-	g.SetKeepalive(15000)
-	for i := 1; i <= history; i++ {
-		g.Record(twime.ExecutionSingleReport{ClOrdID: uint64(i), TrdMatchID: int64(i), LastQty: 1})
-	}
+	var gateways []*twimetest.Gateway
 	var b bytes.Buffer
 	cfg := twime.Config{Credentials: "HIDDEN", Journal: twime.NewJournal(&b), KeepaliveInterval: 10 * time.Second}
 	if hold < time.Minute && mode == "session" {
@@ -43,17 +41,25 @@ func simulateOn(t *testing.T, mode string, history int, hold time.Duration, t0 b
 		if addr != want {
 			t.Fatal("wrong endpoint")
 		}
-		return new(net.Dialer).DialContext(ctx, "tcp", g.Addr())
+		g, pipe := twimetest.NewPipe(t)
+		g.SetKeepalive(15000)
+		for i := 1; i <= history; i++ {
+			g.Record(twime.ExecutionSingleReport{ClOrdID: uint64(i), TrdMatchID: int64(i), LastQty: 1})
+		}
+		gateways = append(gateways, g)
+		return pipe, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), hold+6*time.Second)
 	defer cancel()
 	r, err := exerciseOn(ctx, mode, cfg, hold, t0)
-	for len(g.Inbound()) > 0 {
-		f := <-g.Inbound()
-		switch f.Template() {
-		case twime.TemplateEstablish, twime.TemplateSequence, twime.TemplateTerminate, twime.TemplateRetransmitRequest:
-		default:
-			t.Fatal("unexpected application message")
+	for _, g := range gateways {
+		for len(g.Inbound()) > 0 {
+			f := <-g.Inbound()
+			switch f.Template() {
+			case twime.TemplateEstablish, twime.TemplateSequence, twime.TemplateTerminate, twime.TemplateRetransmitRequest:
+			default:
+				t.Fatal("unexpected application message")
+			}
 		}
 	}
 	if strings.Contains(b.String(), "HIDDEN") {
@@ -90,8 +96,8 @@ func TestIncomplete(t *testing.T) {
 		mode    string
 		history int
 	}{{"recovery", 0}, {"last-five", 4}, {"recovery", 1001}} {
-		_, log, err := simulate(t, tc.mode, tc.history, 0)
-		if err == nil || strings.Contains(log, "RetransmitRequest (") || strings.Count(log, "Terminate (") != 2 {
+		r, log, err := simulate(t, tc.mode, tc.history, 0)
+		if !errors.Is(err, twime.ErrRecovery) || r.Journal.ClientEnds != 1 || r.Journal.ServerEnds != 1 || strings.Contains(log, "RetransmitRequest (") || strings.Count(log, "Terminate (") != 2 {
 			t.Fatal("invalid replay issued or missing close")
 		}
 	}
@@ -126,5 +132,63 @@ func TestT0(t *testing.T) {
 		} else if err == nil {
 			t.Fatal(a)
 		}
+	}
+}
+
+type pausedJournal struct {
+	buf     bytes.Buffer
+	release chan struct{}
+	fail    bool
+}
+
+func (w *pausedJournal) Write(b []byte) (int, error) {
+	if bytes.HasPrefix(b, []byte("Terminate (")) {
+		if w.fail {
+			return 0, errors.New("test journal failure")
+		}
+		<-w.release
+	}
+	return w.buf.Write(b)
+}
+
+func TestIncompleteWaitsForJournal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		_, pipe := twimetest.NewPipe(t)
+		w := &pausedJournal{release: make(chan struct{})}
+		cfg := twime.Config{Credentials: "TEST", Journal: twime.NewJournal(w),
+			Dialer: func(context.Context, string) (net.Conn, error) { return pipe, nil }}
+		done := make(chan struct{})
+		var r result
+		var err error
+		go func() {
+			defer close(done)
+			r, err = exercise(t.Context(), "recovery", cfg, 0)
+		}()
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Error("exercise returned before journal drain")
+		default:
+		}
+		close(w.release)
+		<-done
+		if !errors.Is(err, twime.ErrRecovery) || r.Journal.ClientEnds != 1 || r.Journal.ServerEnds != 1 {
+			t.Fatal(r, err)
+		}
+		if strings.Count(w.buf.String(), "Terminate (") != 2 {
+			t.Fatal("incomplete transcript")
+		}
+	})
+}
+
+func TestIncompletePreservesJournalError(t *testing.T) {
+	_, pipe := twimetest.NewPipe(t)
+	j := twime.NewJournal(&pausedJournal{fail: true})
+	cfg := twime.Config{Credentials: "TEST", Journal: j,
+		Dialer: func(context.Context, string) (net.Conn, error) { return pipe, nil }}
+	r, err := exercise(t.Context(), "recovery", cfg, 0)
+	stats, journalErr := j.Snapshot()
+	if !errors.Is(err, twime.ErrRecovery) || journalErr == nil || !errors.Is(err, journalErr) || r.Journal != stats || stats.Dropped == 0 {
+		t.Fatal(r, err, journalErr)
 	}
 }
