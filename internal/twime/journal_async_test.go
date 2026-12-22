@@ -1,0 +1,352 @@
+package twime
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"net"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+type stalledSink struct {
+	entered chan struct{}
+	release chan struct{}
+	buf     bytes.Buffer
+	once    sync.Once
+}
+
+func (w *stalledSink) Write(b []byte) (int, error) {
+	w.once.Do(func() {
+		close(w.entered)
+		<-w.release
+	})
+	return w.buf.Write(b)
+}
+
+type recordConn struct {
+	net.Conn
+	wire bytes.Buffer
+}
+
+func (c *recordConn) Close() error { return nil }
+
+func (c *recordConn) Write(b []byte) (int, error) { return c.wire.Write(b) }
+
+func TestJournalStalledWriter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := &stalledSink{entered: make(chan struct{}), release: make(chan struct{})}
+		j := newJournal(w, true, 3)
+		c := new(recordConn)
+		s := sendSession(c, j)
+		create := NewOrderSingle{ClOrdID: 1, Account: "HIDDEN"}
+		cancel := OrderCancelRequest{ClOrdID: 2}
+		if err := s.TrySend(create); err != nil {
+			t.Fatal(err)
+		}
+		<-w.entered
+		raw := NewOrderSingleResponse{ClOrdID: 1, OrderID: 101}.Append(nil)
+		f, err := NewReader(bytes.NewReader(raw)).ReadFrame()
+		if err != nil {
+			t.Fatal(err)
+		}
+		j.received(s.done, f)
+		clear(f.Body)
+		if err := s.Send(t.Context(), cancel); err != nil {
+			t.Fatal(err)
+		}
+		if stats, err := j.Snapshot(); err != nil || stats.Sent != 0 || stats.Received != 0 ||
+			stats.Enqueued != 2 || stats.EnqueuedReceived != 1 || stats.Transmitted != 2 {
+			t.Fatal(stats, err)
+		}
+		if !bytes.Equal(c.wire.Bytes(), cancel.Append(create.Append(nil))) {
+			t.Fatal("wire blocked or reordered")
+		}
+		flushed := make(chan struct{})
+		go func() { _, _ = j.Status(); close(flushed) }()
+		synctest.Wait()
+		select {
+		case <-flushed:
+			t.Fatal("barrier completed before Write")
+		default:
+		}
+		close(w.release)
+		<-flushed
+		if stats, err := j.Status(); err != nil || stats.Sent != 2 || stats.Received != 1 || stats.Dropped != 0 {
+			t.Fatal(stats, err)
+		}
+		lines := strings.Split(strings.TrimSpace(w.buf.String()), "\n")
+		if len(lines) != 3 || !strings.HasPrefix(lines[0], "NewOrderSingle (") ||
+			!strings.Contains(lines[0], "ClOrdID=1,") || !strings.Contains(lines[1], "OrderID=101,") ||
+			!strings.HasPrefix(lines[2], "OrderCancelRequest (") || strings.Contains(w.buf.String(), "HIDDEN") {
+			t.Fatal("lost order, redaction or buffer ownership")
+		}
+		// Exercise slot reuse after a clean drain.
+		for i := 0; i < 4; i++ {
+			if err := s.TrySend(cancel); err != nil {
+				t.Fatal(err)
+			}
+			if stats, err := j.Status(); err != nil || stats.Sent != uint64(3+i) {
+				t.Fatal(stats, err)
+			}
+		}
+	})
+}
+
+func TestJournalAdmissionFailure(t *testing.T) {
+	for _, missing := range []bool{false, true} {
+		w := &stalledSink{entered: make(chan struct{}), release: make(chan struct{})}
+		j := newJournal(w, true, 2)
+		if missing {
+			j = NewGuardedJournal(nil)
+		}
+		c := new(recordConn)
+		s := sendSession(c, j)
+		s.pacer = NewPacer(100, nil)
+		cancel := OrderCancelRequest{ClOrdID: 1}
+		if err := s.TrySend(cancel); err != nil {
+			t.Fatal(err)
+		}
+		if !missing {
+			<-w.entered
+		}
+		// One slot left. Publishing just the cancel would be incorrect.
+		if err := s.TrySend(cancel, NewOrderSingle{ClOrdID: 2}); err != ErrJournalBlocked {
+			t.Fatal(err)
+		}
+		if err := s.TrySend(OrderReplaceRequest{}); err != ErrJournalBlocked {
+			t.Fatal(err)
+		}
+		if err := s.TrySend(cancel); err != nil {
+			t.Fatal(err)
+		}
+		close(w.release)
+		stats, err := j.Status()
+		if err == nil || !bytes.Equal(c.wire.Bytes(), cancel.Append(cancel.Append(nil))) ||
+			stats.Transmitted != 2 || stats.Dropped+stats.Sent != 5 || stats.Enqueued != stats.Sent {
+			t.Fatal(stats, err)
+		}
+		if !missing && (!errors.Is(err, errJournalFull) || stats.Sent != 1) {
+			t.Fatal(stats, err)
+		}
+	}
+}
+
+func TestJournalDeadlineAfterAdmission(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var buf bytes.Buffer
+		j := NewGuardedJournal(&buf)
+		c := new(recordConn)
+		s := sendSession(c, j)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		s.cfg.SendGuard = func(ctx context.Context, template uint16, id uint64) bool {
+			if stats, _ := j.Snapshot(); stats.Enqueued != 1 {
+				t.Fatal(stats)
+			}
+			<-ctx.Done()
+			return true
+		}
+		if err := s.Send(ctx, NewOrderSingle{ClOrdID: 41}); err != context.DeadlineExceeded {
+			t.Fatal(err)
+		}
+		stats, err := j.Status()
+		if err != errJournalAborted || stats.Sent != 1 || stats.Transmitted != 0 || stats.Aborted != 1 ||
+			!strings.Contains(buf.String(), "ClOrdID=41,") || c.wire.Len() != 0 {
+			t.Fatal(stats, err, c.wire.Len())
+		}
+	})
+}
+
+func TestSendGuardAfterWriteLock(t *testing.T) {
+	c := new(recordConn)
+	s := sendSession(c, nil)
+	s.pacer = NewPacer(100, nil)
+	var epoch atomic.Uint64
+	epoch.Store(1)
+	var calls atomic.Int32
+	s.cfg.SendGuard = func(context.Context, uint16, uint64) bool {
+		calls.Add(1)
+		return epoch.CompareAndSwap(1, 0)
+	}
+	s.writeMu.Lock()
+	done := make(chan error, 1)
+	go func() { done <- s.Send(t.Context(), NewOrderSingle{ClOrdID: 7}) }()
+	// writeApplication holds recMu while waiting for writeMu. The pacer
+	// must already have been charged to exclude the first recovery check.
+	deadline := time.Now().Add(time.Second)
+	for {
+		if s.pacer.InFlight() != 0 {
+			if !s.recMu.TryLock() {
+				break
+			}
+			s.recMu.Unlock()
+		}
+		if time.Now().After(deadline) {
+			s.writeMu.Unlock()
+			t.Fatal("sender never queued")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if calls.Load() != 0 {
+		t.Error("granted before write lock")
+	}
+	epoch.Store(2)
+	s.writeMu.Unlock()
+	if err := <-done; err != ErrSendRevoked || calls.Load() != 1 || c.wire.Len() != 0 {
+		t.Fatal(err, calls.Load(), c.wire.Len())
+	}
+}
+
+func TestSendGuardBatch(t *testing.T) {
+	c := new(recordConn)
+	s := sendSession(c, nil)
+	s.pacer = NewPacer(100, nil)
+	var permits atomic.Int32
+	permits.Store(1)
+	var ids []uint64
+	s.cfg.SendGuard = func(_ context.Context, _ uint16, id uint64) bool {
+		ids = append(ids, id)
+		return permits.Add(-1) >= 0
+	}
+	cancel, create := OrderCancelRequest{ClOrdID: 10}, NewOrderSingle{ClOrdID: 11}
+	if err := s.TrySend(cancel, create); err != ErrSendRevoked || c.wire.Len() != 0 {
+		t.Fatal(err)
+	}
+	if s.pacer.InFlight() != 0 || permits.Load() != -1 {
+		t.Fatal("batch refund must preserve the guard's decision")
+	}
+	permits.Store(2)
+	if err := s.Send(t.Context(), cancel, create); err != nil || !bytes.Equal(c.wire.Bytes(), create.Append(cancel.Append(nil))) {
+		t.Fatal(err)
+	}
+	if len(ids) != 4 || ids[0] != 10 || ids[1] != 11 || ids[2] != 10 || ids[3] != 11 {
+		t.Fatal(ids)
+	}
+}
+
+func TestJournalGuardZeroAlloc(t *testing.T) {
+	w := &stalledSink{entered: make(chan struct{}), release: make(chan struct{})}
+	j := NewGuardedJournal(w)
+	s := sendSession(discardConn{}, j)
+	s.cfg.SendGuard = func(context.Context, uint16, uint64) bool { return true }
+	var order Marshaler = NewOrderSingle{ClOrdID: 1}
+	if err := s.TrySend(order); err != nil {
+		t.Fatal(err)
+	}
+	<-w.entered
+	allocs := testing.AllocsPerRun(200, func() {
+		if err := s.TrySend(order); err != nil {
+			t.Fatal(err)
+		}
+	})
+	close(w.release)
+	if stats, err := j.Status(); err != nil || stats.Sent != 202 || allocs != 0 {
+		t.Fatal(stats, err, allocs)
+	}
+}
+
+func TestJournalPartialBatchTransmission(t *testing.T) {
+	j := NewGuardedJournal(io.Discard)
+	first := NewOrderSingle{ClOrdID: 1}.Append(nil)
+	both := OrderCancelRequest{ClOrdID: 2}.Append(first)
+	j.transmitted(both, 2, len(first)+3, io.ErrShortWrite)
+	if stats, err := j.Status(); err == nil || stats.Transmitted != 1 || stats.TransportErrors != 1 {
+		t.Fatal(stats, err)
+	}
+}
+
+func TestJournalClosedSessionFence(t *testing.T) {
+	var out bytes.Buffer
+	j := NewGuardedJournal(&out)
+	c := new(recordConn)
+	s := sendSession(c, j)
+	_ = s.Close()
+	if stats, err := j.Status(); err != nil || stats.Sent != 0 {
+		t.Fatal(stats, err)
+	}
+	// A timer tick may win the select even after Done is closed.
+	if err := s.send(Sequence{NextSeqNo: NullUint64}); err != ErrClosed {
+		t.Errorf("late heartbeat: %v", err)
+	}
+	raw := Sequence{NextSeqNo: 1}.Append(nil)
+	f, err := NewReader(bytes.NewReader(raw)).ReadFrame()
+	if err != nil {
+		t.Fatal(err)
+	}
+	j.received(s.done, f)
+	if stats, err := j.Status(); err != nil || out.Len() != 0 || stats.Enqueued+stats.EnqueuedReceived != 0 || c.wire.Len() != 0 {
+		t.Fatal("late write after the shutdown barrier", stats)
+	}
+}
+
+func TestSendGuardRefund(t *testing.T) {
+	for _, path := range []string{"SendTracked", "TrySend"} {
+		t.Run(path, func(t *testing.T) {
+			c := new(recordConn)
+			s := sendSession(c, nil)
+			s.pacer = NewPacer(1, newFakeClock().now)
+			s.cfg.SendGuard = func(_ context.Context, template uint16, _ uint64) bool {
+				return template == TemplateOrderCancelRequest
+			}
+			order := NewOrderSingle{ClOrdID: 1}
+			var err error
+			if path == "SendTracked" {
+				_, err = s.SendTracked(t.Context(), order)
+			} else {
+				err = s.TrySend(order)
+			}
+			if err != ErrSendRevoked || c.wire.Len() != 0 {
+				t.Fatal(err, c.wire.Len())
+			}
+			cancel := OrderCancelRequest{ClOrdID: 2}
+			if err := s.TrySend(cancel); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(c.wire.Bytes(), cancel.Append(nil)) || s.pacer.InFlight() != 1 || s.pacer.Waits() != 0 {
+				t.Fatal("cancel not charged exactly once")
+			}
+		})
+	}
+}
+
+func TestSendGuardRefundWakesCancel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := new(recordConn)
+		s := sendSession(c, nil)
+		s.pacer = NewPacer(1, nil)
+		blocked, revoke := make(chan struct{}), make(chan struct{})
+		s.cfg.SendGuard = func(_ context.Context, template uint16, _ uint64) bool {
+			if template == TemplateOrderCancelRequest {
+				return true
+			}
+			close(blocked)
+			<-revoke
+			return false
+		}
+		orderResult := make(chan error, 1)
+		go func() { orderResult <- s.TrySend(NewOrderSingle{ClOrdID: 1}) }()
+		<-blocked
+		ctx, stop := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		defer stop()
+		cancel := OrderCancelRequest{ClOrdID: 2}
+		cancelResult := make(chan error, 1)
+		go func() { cancelResult <- s.Send(ctx, cancel) }()
+		synctest.Wait()
+		if s.pacer.Waits() != 1 {
+			t.Error("cancel did not wait for the pending grant")
+		}
+		close(revoke)
+		if err := <-orderResult; err != ErrSendRevoked {
+			t.Fatal(err)
+		}
+		if err := <-cancelResult; err != nil || !bytes.Equal(c.wire.Bytes(), cancel.Append(nil)) {
+			t.Fatal("cancel failed to use the refunded slot", err)
+		}
+	})
+}

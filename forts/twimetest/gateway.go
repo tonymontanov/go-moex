@@ -98,10 +98,30 @@ func newGateway(t testing.TB) (*Gateway, error) {
 	if err != nil {
 		return nil, err
 	}
+	return initGateway(t, ln), nil
+}
+
+// NewPipe connects one client to the normal gateway over an in-memory
+// stream. Inbound still observes frames before any script or filtering.
+func NewPipe(t testing.TB) (*Gateway, net.Conn) {
+	t.Helper()
+	client, server := net.Pipe()
+	g := initGateway(t, nil)
+	g.conn = server
+	go func() {
+		defer close(g.done)
+		g.serve(server)
+		g.closed <- struct{}{}
+	}()
+	t.Cleanup(func() { _ = g.Close() })
+	return g, client
+}
+
+func initGateway(t testing.TB, ln net.Listener) *Gateway {
 	return &Gateway{
 		t: t, ln: ln, nextSeq: 1, log: map[uint64][]byte{}, keepalive: 1000, done: make(chan struct{}),
 		inbound: make(chan twime.Frame, 4096), established: make(chan struct{}, 1), closed: make(chan struct{}, 16),
-	}, nil
+	}
 }
 
 // Close останавливает приём и дожидается закрытия активной сессии.
@@ -111,7 +131,9 @@ func (g *Gateway) Close() error {
 		g.stopping = true
 		c := g.conn
 		g.mu.Unlock()
-		g.stopErr = g.ln.Close()
+		if g.ln != nil {
+			g.stopErr = g.ln.Close()
+		}
 		if c != nil {
 			_ = c.Close()
 		}
@@ -121,7 +143,12 @@ func (g *Gateway) Close() error {
 }
 
 // Addr — host:port to dial.
-func (g *Gateway) Addr() string { return g.ln.Addr().String() }
+func (g *Gateway) Addr() string {
+	if g.ln == nil {
+		return "pipe"
+	}
+	return g.ln.Addr().String()
+}
 
 // SetNextSeq — the sequence number the next application message gets
 // (and what EstablishmentAck announces).

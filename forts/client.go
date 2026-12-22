@@ -53,12 +53,15 @@ type Client struct {
 	fixSession *fix.Session
 	clOrdIDGen *clOrdIDGenerator
 
-	twimeMu       sync.Mutex
-	twimeLeg      *twimeLeg
-	twimeNextSeq  uint64 // carried across TWIME sessions for recovery.
-	twimeRestored bool
-	twimeClOrdID  atomic.Uint64 // last ClOrdID issued on TWIME.
-	closerOnce    sync.Once
+	twimeMu         sync.Mutex
+	twimeLeg        *twimeLeg
+	twimeGuard      TWIMESendGuard
+	twimeRequestsMu sync.Mutex
+	twimeRequests   map[uint64]bool // false while waiting, true if reconciliation is required
+	twimeNextSeq    uint64          // carried across TWIME sessions for recovery.
+	twimeRestored   bool
+	twimeClOrdID    atomic.Uint64 // last ClOrdID issued on TWIME.
+	closerOnce      sync.Once
 
 	orderCorrelator      *correlator[*types.OrderInfo]
 	cancelCorrelator     *correlator[*types.OrderInfo]

@@ -128,3 +128,40 @@ func TestIsTradingTemplate(t *testing.T) {
 		}
 	}
 }
+
+func TestPacerRefundAcrossWrap(t *testing.T) {
+	clk := newFakeClock()
+	p := NewPacer(4, clk.now)
+	charge := func(n int) uint64 {
+		t.Helper()
+		r, err := p.reserve(n, false)
+		if err != nil || r.wait != 0 {
+			t.Fatal(r, err)
+		}
+		return r.ticket
+	}
+	stale := charge(2)
+	clk.advance(time.Second)
+	charge(1)
+	clk.advance(100 * time.Millisecond)
+	middle := charge(2) // slots 3 and 0
+	clk.advance(100 * time.Millisecond)
+	charge(1)
+	p.refund(stale)
+	if p.InFlight() != 4 {
+		t.Fatal("expired ticket released a reused slot")
+	}
+	p.refund(middle)
+	if p.InFlight() != 2 {
+		t.Fatal("refund lost a neighboring reservation")
+	}
+	charge(2)
+	clk.advance(900 * time.Millisecond)
+	if p.InFlight() != 3 {
+		t.Fatal("refund changed the expiry of a neighboring reservation")
+	}
+	clk.advance(100 * time.Millisecond)
+	if p.InFlight() != 0 {
+		t.Fatal("expired reservations still charged")
+	}
+}
