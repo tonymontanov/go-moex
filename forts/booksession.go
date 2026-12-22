@@ -15,31 +15,33 @@ confirmed on production captures (docs/pcap-findings-2026-09-02.md):
 	            possibly hundreds of fragments) arrives: the engine is loaded
 	            from it, buffered updates with MsgSeqNum >
 	            LastMsgSeqNumProcessed are applied, the rest dropped.
-	Live        updates are applied as they arrive; snapshots are ignored.
-	──────────  an RptSeq gap (packet loss) puts the instrument back into
+	Live        complete transactions are applied under the session lock.
+	──────────  an RptSeq gap or unknown order puts the instrument back into
 	            Collecting: engine cleared, snapshot feed re-joined.
 
-Feed-level events: SequenceReset resets the per-instrument numbering;
+Feed-level events: SequenceReset invalidates the previous generation;
 EmptyBook clears every book — after it the Incremental feed alone
 defines the books (re-broadcast with PossDupFlag and RptSeq=0), so
-Collecting instruments become Live-empty and newly subscribed
-instruments start Live. Messages that carry a RptSeq but must not touch
-the book (technical trades with a null price, NonQuote/OTC records per
+Collecting instruments become Live-empty. Messages that carry a RptSeq
+but must not touch the book (technical trades with a null price,
+NonQuote/OTC records per
 §4.2.9) still advance the sequence — production numbers them.
 
 Concurrency: both listeners run their handlers on their own read
-goroutines; the session serialises everything under one mutex. OnBook
-callbacks run under that mutex on the incremental read goroutine — keep
-them O(1) (read TopN into your own buffer, hand off to a channel).
+goroutines; the session serialises everything under one mutex. Callbacks
+run under that mutex. Read TopN into your own buffer and hand it off
+to a channel. Do not call back into BookSession.
 */
 package forts
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	moex "github.com/tonymontanov/go-moex"
 	"github.com/tonymontanov/go-moex/internal/simba"
@@ -50,9 +52,9 @@ import (
 type BookState uint8
 
 const (
-	// BookCollecting — waiting for a snapshot; updates are buffered.
+	// BookCollecting — awaiting replay or a complete snapshot.
 	BookCollecting BookState = iota
-	// BookLive — the book mirrors the exchange; updates applied directly.
+	// BookLive — the book is valid through the last committed transaction.
 	BookLive
 )
 
@@ -75,8 +77,11 @@ type BookSessionConfig struct {
 	// instrument waits for a snapshot whose LastMsgSeqNumProcessed is
 	// inside the retained window.
 	LateJoinBufferMessages int
-	// OnBook — called after every packet that changed an instrument's
-	// book (once per packet per instrument, transaction-atomic).
+	// Offline defers the transaction tail check to EndOfInput during
+	// capture playback. Packet gap recovery still uses Feed.GapTimeout.
+	Offline bool
+	// OnBook — called once per instrument after a committed transaction,
+	// snapshot merge or readiness change. Read levels only while Live.
 	OnBook func(securityID int32, engine *orderbook.Engine)
 	// OnState — called on Collecting<->Live transitions.
 	OnState func(securityID int32, state BookState)
@@ -93,34 +98,49 @@ type BookSessionStats struct {
 	IncPackets, IncGaps, IncMissing, IncDuplicates uint64
 	SnapPackets, SnapCycles, SnapGaps              uint64
 	ParseErrors                                    uint64
-	Resyncs                                        uint64 // Live -> Collecting transitions caused by RptSeq gaps.
+	Resyncs                                        uint64 // Invalidations requiring a fresh snapshot.
 	Syncs                                          uint64 // Collecting -> Live transitions.
 	UnknownOrders                                  uint64
 	DuplicateUpdates                               uint64
 	BufferOverflows                                uint64
 	SnapshotsDeferred                              uint64 // completed snapshots not usable (L outside the buffered window).
 	SnapshotsDiscarded                             uint64 // partial snapshots dropped (gap/cycle restart).
-	SnapshotRepairs                                uint64 // live books reloaded from a snapshot whose RptSeq was ahead (silent loss).
+	SnapshotRepairs                                uint64 // Previously live books recovered after a feed loss.
 	EmptyBooks, SequenceResets                     uint64
 	Replays, ReplayFailures, ReplayedPackets       uint64
 }
 
+type transaction struct {
+	open     bool
+	first    uint32
+	possDup  bool
+	header   simba.IncrementalHeader
+	version  uint16
+	deltas   []bufferedDelta
+	timer    *time.Timer
+	deadline time.Time
+}
+
 type bufferedDelta struct {
-	msgSeq uint32
-	rpt    uint32
-	id     int64
-	px     int64
-	size   int64
-	flags  uint64
-	action simba.MDUpdateAction
-	side   simba.MDEntryType
-	exec   bool
+	sec           int32
+	first, msgSeq uint32 // Packet range of the complete transaction.
+	rpt           uint32
+	id            int64
+	px            int64
+	size          int64
+	flags         uint64
+	action        simba.MDUpdateAction
+	side          simba.MDEntryType
+	exec          bool
 }
 
 type snapshotAssembler struct {
-	active  bool
-	L, R    uint32
-	entries []orderbook.SnapshotEntry
+	active               bool
+	startTime            uint64
+	first, last, session uint32
+	version              uint16
+	L, R                 uint32
+	entries              []orderbook.SnapshotEntry
 }
 
 type instrumentBook struct {
@@ -128,11 +148,12 @@ type instrumentBook struct {
 	engine      *orderbook.Engine
 	state       BookState
 	pending     []bufferedDelta
-	firstSeq    uint32 // MsgSeqNum of the oldest retained pending update (after overflow).
-	overflow    bool
+	through     uint32 // Snapshot must cover all discarded packets through this cursor.
+	minRpt      uint32 // Lower bound for snapshots in the same generation.
+	published   BookState
+	repair      bool
 	asm         snapshotAssembler
 	changed     bool
-	syncCount   int
 	lossChecked bool // Полный снимок покрывает последний пропуск Incremental.
 }
 
@@ -146,14 +167,15 @@ type BookSession struct {
 	changed        []*instrumentBook // books touched by the packet being processed (hot path: no full scan).
 	collecting     int               // number of instruments in BookCollecting.
 	afterEmptyBook bool
-	// lossWindow — packets were declared lost: instruments whose only
-	// updates were in the lost range cannot notice (their RptSeq never
-	// jumps), so the Snapshot feed is kept for a full cycle and any live
-	// book whose RptSeq lags a snapshot's is reloaded from it (spec §4.2.5:
-	// "RptSeq gaps show the exact instruments affected").
+	tx             transaction
+	sessionID      uint32
+	snapCopies     packetCopies
+	// A declared loss can include the last update of a quiet instrument.
+	// Keep the listener until every book has a covering snapshot.
 	lossWindow       bool
 	lossCycleStarted bool
 	lossThrough      uint32
+	postGapHeartbeat uint64
 
 	snapHave  bool
 	snapLast  uint32
@@ -184,6 +206,7 @@ func NewBookSession(cfg BookSessionConfig) *BookSession {
 	}
 	var s *BookSession = &BookSession{cfg: cfg, logger: logger, books: make(map[int32]*instrumentBook), changed: make([]*instrumentBook, 0, 64)}
 	s.feedInit()
+	s.tx.deltas = make([]bufferedDelta, 0, 32)
 	s.metrics = newSessionMetrics(cfg.Metrics)
 	return s
 }
@@ -225,10 +248,11 @@ func (s *BookSession) Subscribe(securityID int32) *orderbook.Engine {
 	if b != nil {
 		return b.engine
 	}
-	b = &instrumentBook{id: securityID, engine: orderbook.NewEngine()}
+	b = &instrumentBook{id: securityID, engine: orderbook.NewEngine(), through: s.lastPacketLocked()}
 	if s.afterEmptyBook {
 		// The Incremental feed alone defines books after EmptyBook.
 		b.state = BookLive
+		b.published = s.readinessLocked(b)
 	} else {
 		b.state = BookCollecting
 		s.collecting++
@@ -260,7 +284,7 @@ func (s *BookSession) State(securityID int32) (BookState, bool) {
 	if b == nil {
 		return BookCollecting, false
 	}
-	return b.state, true
+	return s.readinessLocked(b), true
 }
 
 // Stats returns a copy of the counters.
@@ -268,6 +292,28 @@ func (s *BookSession) Stats() BookSessionStats {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.stats
+}
+
+// EndOfInput synchronously finishes manual packet delivery. Call it after
+// the last packet and before reading final results. It stops pending timers
+// and replay, revokes incomplete books and waits for callbacks under the
+// session lock. A complete book remains readable. For Run, cancel its context.
+func (s *BookSession) EndOfInput() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.running.Load() {
+		return
+	}
+	var incomplete = s.tx.open || len(s.feed.pending) != 0 || s.feed.replayCtx != nil
+	var through = s.feed.expected
+	for seq := range s.feed.pending {
+		through = max(through, seq)
+	}
+	s.stopRecoveryLocked()
+	s.discardPartialSnapshotsLocked()
+	if incomplete {
+		s.corruptLocked(through)
+	}
 }
 
 // Run joins the Incremental feed (legs A and B when both are configured)
@@ -319,6 +365,7 @@ func (s *BookSession) Run(ctx context.Context) error {
 		s.running.Store(false)
 		s.stopSnapshotListenerLocked()
 		s.feedResetLocked()
+		s.resetGenerationLocked()
 		s.mu.Unlock()
 	}()
 
@@ -374,7 +421,13 @@ func (s *BookSession) ensureSnapshotListenerLocked() {
 		go func(l *simba.Listener) {
 			defer wg.Done()
 			defer l.Close()
-			var runErr error = l.Run(ctx, s.HandleSnapshotPacket)
+			var runErr error = l.Run(ctx, func(buf []byte) {
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				if ctx.Err() == nil {
+					s.handleSnapshotLocked(buf)
+				}
+			})
 			if runErr != nil && !errors.Is(runErr, context.Canceled) {
 				s.logger.Warn("forts: Snapshot listener stopped", moex.Err(runErr))
 			}
@@ -396,163 +449,336 @@ func (s *BookSession) stopSnapshotListenerLocked() {
 	s.snapHave = false
 }
 
-// processIncrementalLocked applies one in-order Incremental datagram
-// (feed-level ordering/dedupe done by feed.go).
-func (s *BookSession) processIncrementalLocked(buf []byte) {
-	var p simba.Packet
-	var err error
-	p, err = simba.ParsePacket(buf, 0)
-	if err != nil {
-		s.stats.ParseErrors++
-		s.metricInc(s.metrics.parseErrors)
-		return
-	}
+// processIncrementalLocked stages decoded values, never borrowed packet data.
+// No engine or callback sees a prefix if a later SBE block is malformed.
+func (s *BookSession) processIncrementalLocked(p *simba.Packet, m simba.Message) {
+	var h = p.Header()
+	var seq = h.MsgSeqNum
+	var inc, _ = p.Incremental()
+	var tx = &s.tx
 	s.stats.IncPackets++
 	s.metricInc(s.metrics.packets)
-	var seq uint32 = p.Header().MsgSeqNum
-
+	if m.Kind == simba.KindHeartbeat || m.Kind == simba.KindEmptyBook {
+		var _, more, err = p.Next()
+		if more || err != nil || !h.IsLastFragment() {
+			s.corruptLocked(seq)
+			return
+		}
+		if m.Kind == simba.KindEmptyBook {
+			if _, valid := m.EmptyBook(); !valid {
+				s.corruptLocked(seq)
+				return
+			}
+			// A conflict can already be known farther ahead in the
+			// reorder queue. An earlier clear cannot cover that loss.
+			if seq >= s.lossThrough {
+				s.onEmptyBook()
+			}
+		} else if inc.ExchangeTradingSessionID != 0 && inc.ExchangeTradingSessionID != simba.NullUint32 {
+			s.bindSessionLocked(inc.ExchangeTradingSessionID, seq)
+		}
+		return
+	}
+	if tx.open && (tx.header != inc || tx.version != p.Version() || tx.possDup != h.IsPossDup()) {
+		s.corruptLocked(seq)
+		return
+	}
+	if inc.ExchangeTradingSessionID == simba.NullUint32 || inc.ExchangeTradingSessionID == 0 {
+		s.corruptLocked(seq)
+		return
+	}
+	if !tx.open {
+		tx.first, tx.possDup = seq, h.IsPossDup()
+	}
+	s.afterEmptyBook = false
+	var end bool
 	for {
-		var m simba.Message
+		if m.Header.SchemaID != simba.SchemaID || m.Header.Version != p.Version() {
+			s.corruptLocked(seq)
+			return
+		}
+		var d bufferedDelta
 		var ok bool
+		switch m.Kind {
+		case simba.KindOrderUpdate:
+			var u simba.OrderUpdate
+			u, ok = m.OrderUpdate()
+			d = bufferedDelta{sec: u.SecurityID, rpt: u.RptSeq, id: u.MDEntryID, px: u.MDEntryPx, size: u.MDEntrySize, flags: u.MDFlags, action: u.MDUpdateAction, side: u.MDEntryType}
+		case simba.KindOrderExecution:
+			var e simba.OrderExecution
+			e, ok = m.OrderExecution()
+			d = bufferedDelta{sec: e.SecurityID, rpt: e.RptSeq, id: e.MDEntryID, px: e.MDEntryPx, size: e.MDEntrySize, flags: e.MDFlags, action: e.MDUpdateAction, side: e.MDEntryType, exec: true}
+		case simba.KindBestPrices:
+			_, ok = m.BestPrices()
+		}
+		if !ok {
+			s.corruptLocked(seq)
+			return
+		}
+		if m.Kind != simba.KindBestPrices {
+			end = d.flags&mdFlagEndOfTransaction != 0
+			if !d.valid(h) || len(tx.deltas) >= maxTransactionMessages {
+				s.corruptLocked(seq)
+				return
+			}
+			if s.books[d.sec] != nil {
+				tx.deltas = append(tx.deltas, d)
+			}
+		}
+		var err error
 		m, ok, err = p.Next()
 		if err != nil {
-			s.stats.ParseErrors++
-			s.metricInc(s.metrics.parseErrors)
-			break
+			s.corruptLocked(seq)
+			return
 		}
 		if !ok {
 			break
 		}
-		switch m.Kind {
-		case simba.KindOrderUpdate:
-			var u simba.OrderUpdate
-			if u, ok = m.OrderUpdate(); ok {
-				s.onDelta(u.SecurityID, bufferedDelta{msgSeq: seq, rpt: u.RptSeq, id: u.MDEntryID, px: u.MDEntryPx, size: u.MDEntrySize, flags: u.MDFlags, action: u.MDUpdateAction, side: u.MDEntryType})
-			}
-		case simba.KindOrderExecution:
-			var e simba.OrderExecution
-			if e, ok = m.OrderExecution(); ok {
-				s.onDelta(e.SecurityID, bufferedDelta{msgSeq: seq, rpt: e.RptSeq, id: e.MDEntryID, px: e.MDEntryPx, size: e.MDEntrySize, flags: e.MDFlags, action: e.MDUpdateAction, side: e.MDEntryType, exec: true})
-			}
-		case simba.KindEmptyBook:
-			s.onEmptyBook()
+	}
+	if !h.IsLastFragment() {
+		tx.open, tx.header, tx.version = true, inc, p.Version()
+		if !s.cfg.Offline || s.running.Load() {
+			s.armTailTimerLocked()
 		}
+		return
+	}
+	if len(tx.deltas) != 0 && !end {
+		s.corruptLocked(seq)
+		return
+	}
+	// A generation change drops staged state. Retain the validated
+	// transaction as evidence for the new generation's RptSeq floors.
+	var deltas = tx.deltas
+	s.bindSessionLocked(inc.ExchangeTradingSessionID, seq)
+	s.commitTransactionLocked(seq, deltas)
+}
+
+func (s *BookSession) bindSessionLocked(sessionID, seq uint32) {
+	if s.sessionID != 0 && s.sessionID != sessionID {
+		s.invalidateFeedLocked(seq)
+		s.clearRptFloorsLocked()
+	}
+	s.sessionID = sessionID
+	s.postGapHeartbeat = 0
+}
+
+func (s *BookSession) commitTransactionLocked(seq uint32, deltas []bufferedDelta) {
+	var tx = &s.tx
+	for i := range deltas {
+		var d = &deltas[i]
+		var b = s.books[d.sec]
+		if b == nil {
+			continue
+		}
+		if seq <= b.through {
+			// A snapshot must cover the entire packet, including valid
+			// updates after the one that invalidated this instrument.
+			b.minRpt = max(b.minRpt, d.rpt)
+			continue
+		}
+		if b.state == BookLive {
+			if err := s.applyLocked(b, d); err == nil {
+				if !d.filtered() {
+					s.markChanged(b)
+				}
+				continue
+			} else if !errors.Is(err, orderbook.ErrSequenceGap) || b.changed {
+				s.invalidateBookLocked(b, seq)
+				b.minRpt = max(b.minRpt, d.rpt)
+				continue
+			}
+			// A newer snapshot can bridge the missing RptSeq before d.
+			s.invalidateBookLocked(b, tx.first-1)
+		}
+		d.first, d.msgSeq = tx.first, seq
+		s.bufferLocked(b, *d)
+	}
+	s.discardTransactionLocked()
+	s.notifyChangedLocked()
+}
+
+func (d *bufferedDelta) filtered() bool {
+	return d.flags&mdFlagNonQuote != 0 || (d.exec && d.px == simba.NullDecimalMantissa)
+}
+
+func (d *bufferedDelta) valid(h simba.PacketHeader) bool {
+	if d.action > simba.MDUpdateActionDelete || d.rpt == 0 && !h.IsPossDup() {
+		return false
+	}
+	if d.filtered() {
+		return true
+	}
+	return d.id != simba.NullInt64 && (d.side == simba.MDEntryTypeBid || d.side == simba.MDEntryTypeOffer) &&
+		(d.action == simba.MDUpdateActionDelete || d.px != simba.NullDecimalMantissa && d.size > 0)
+}
+
+// An incomplete transaction can lose its final packet without a subsequent
+// packet exposing a sequence gap. Reuse the timer across transactions.
+func (s *BookSession) armTailTimerLocked() {
+	var tx = &s.tx
+	tx.deadline = time.Now().Add(s.cfg.Feed.GapTimeout)
+	if tx.timer != nil {
+		tx.timer.Reset(s.cfg.Feed.GapTimeout)
+		return
+	}
+	tx.timer = time.AfterFunc(s.cfg.Feed.GapTimeout, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if !tx.open || time.Now().Before(tx.deadline) {
+			return
+		}
+		if len(s.feed.pending) != 0 || s.feed.replayCtx != nil {
+			s.armTailTimerLocked()
+			return
+		}
+		s.corruptLocked(s.feed.expected)
+	})
+}
+
+func (s *BookSession) discardTransactionLocked() {
+	if s.tx.open && s.tx.timer != nil {
+		s.tx.timer.Stop()
+	}
+	s.tx.open = false
+	s.tx.deltas = s.tx.deltas[:0]
+}
+
+func (s *BookSession) bufferLocked(b *instrumentBook, d bufferedDelta) {
+	if len(b.pending) >= s.cfg.LateJoinBufferMessages {
+		var drop = max(1, len(b.pending)/4)
+		b.retainFloors(b.pending[:drop])
+		b.pending = b.pending[:copy(b.pending, b.pending[drop:])]
+		s.stats.BufferOverflows++
+	}
+	b.pending = append(b.pending, d)
+}
+
+// applyLocked touches the engine only. The caller commits readiness and
+// notifications after the entire transaction or buffered suffix succeeds.
+func (s *BookSession) applyLocked(b *instrumentBook, d *bufferedDelta) error {
+	var err error
+	var seq = uint64(d.rpt)
+	// In SIMBA, a zero snapshot cursor precedes RptSeq 1. The generic
+	// engine also supports feeds with an arbitrary first number.
+	if _, known := b.engine.LastSeq(); !known && seq > 1 {
+		return orderbook.ErrSequenceGap
+	} else if known && seq == 0 {
+		return orderbook.ErrDuplicate
+	}
+	if d.filtered() {
+		err = b.engine.AdvanceSeq(seq)
+	} else {
+		var action = orderbook.ActionUpsert
+		switch d.action {
+		case simba.MDUpdateActionDelete:
+			action = orderbook.ActionDelete
+		case simba.MDUpdateActionChange:
+			action = orderbook.ActionChange
+		}
+		err = b.engine.ApplyDelta(d.id, sideFromMDEntryType(d.side), d.px, d.size, action, seq)
+	}
+	switch err {
+	case orderbook.ErrDuplicate:
+		s.stats.DuplicateUpdates++
+	case orderbook.ErrUnknownOrder:
+		s.stats.UnknownOrders++
+		s.metricInc(s.metrics.unknownOrders)
+	}
+	return err
+}
+
+// Discarding buffered deltas must not discard evidence of their cursors.
+func (b *instrumentBook) retainFloors(deltas []bufferedDelta) {
+	for _, d := range deltas {
+		b.through = max(b.through, d.msgSeq)
+		b.minRpt = max(b.minRpt, d.rpt)
+	}
+}
+
+func (s *BookSession) clearRptFloorsLocked() {
+	for _, b := range s.books {
+		b.minRpt = 0
+	}
+}
+
+func (s *BookSession) invalidateBookLocked(b *instrumentBook, through uint32) {
+	b.through = through
+	b.retainFloors(b.pending)
+	if last, ok := b.engine.LastSeq(); ok {
+		b.minRpt = max(b.minRpt, uint32(last))
+	}
+	b.pending = b.pending[:0]
+	b.asm = snapshotAssembler{}
+	b.lossChecked = false
+	if b.state == BookLive {
+		s.stats.Resyncs++
+		s.metricInc(s.metrics.resyncs)
+		b.engine.Clear()
+		b.state = BookCollecting
+		s.collecting++
+		s.markChanged(b)
+		s.ensureSnapshotListenerLocked()
+	}
+}
+
+func (s *BookSession) corruptLocked(through uint32) {
+	s.stats.ParseErrors++
+	s.metricInc(s.metrics.parseErrors)
+	s.invalidateFeedLocked(through)
+}
+
+func (s *BookSession) invalidateFeedLocked(through uint32) {
+	s.discardTransactionLocked()
+	s.afterEmptyBook = false
+	s.postGapHeartbeat = 0
+	s.lossWindow, s.lossCycleStarted = true, false
+	s.lossThrough = max(s.lossThrough, through)
+	for _, b := range s.books {
+		b.repair = b.repair || b.state == BookLive
+		s.invalidateBookLocked(b, max(b.through, s.lossThrough))
+	}
+	s.ensureSnapshotListenerLocked()
+	s.notifyChangedLocked()
+}
+
+func (s *BookSession) toLiveLocked(b *instrumentBook) {
+	if b.state == BookCollecting {
+		b.state = BookLive
+		s.collecting--
+	}
+	b.pending = b.pending[:0]
+	b.asm = snapshotAssembler{}
+	b.repair = false
+	s.markChanged(b)
+	if s.collecting == 0 && !s.lossWindow {
+		s.stopSnapshotListenerLocked()
+	}
+}
+
+func (s *BookSession) onSequenceReset() {
+	s.stats.SequenceResets++
+	s.resetGenerationLocked()
+}
+
+func (s *BookSession) resetGenerationLocked() {
+	s.clearLossWindowLocked()
+	s.afterEmptyBook = false
+	for _, b := range s.books {
+		s.invalidateBookLocked(b, s.feed.expected)
+		b.through, b.minRpt = s.feed.expected, 0
+		b.repair = false
 	}
 	s.notifyChangedLocked()
 }
 
-func (s *BookSession) onDelta(sec int32, d bufferedDelta) {
-	var b *instrumentBook = s.books[sec]
-	if b == nil {
-		return
-	}
-	if b.state == BookCollecting {
-		if len(b.pending) >= s.cfg.LateJoinBufferMessages {
-			// Drop the oldest quarter to keep amortised cost low.
-			var drop int = len(b.pending) / 4
-			copy(b.pending, b.pending[drop:])
-			b.pending = b.pending[:len(b.pending)-drop]
-			b.overflow = true
-			s.stats.BufferOverflows++
-		}
-		b.pending = append(b.pending, d)
-		if b.overflow {
-			b.firstSeq = b.pending[0].msgSeq
-		}
-		return
-	}
-	s.applyLocked(b, &d)
-}
-
-// applyLocked applies one update to a Live book; on a gap the instrument
-// goes back to Collecting.
-func (s *BookSession) applyLocked(b *instrumentBook, d *bufferedDelta) {
-	var err error
-	var seq uint64 = uint64(d.rpt)
-	var filtered bool = d.flags&mdFlagNonQuote != 0 || (d.exec && d.px == simba.NullDecimalMantissa)
-	if filtered {
-		err = b.engine.AdvanceSeq(seq)
-	} else {
-		var action orderbook.UpdateAction = orderbook.ActionUpsert
-		if d.action == simba.MDUpdateActionDelete {
-			action = orderbook.ActionDelete
-		}
-		err = b.engine.ApplyDelta(d.id, sideFromMDEntryType(d.side), d.px, d.size, action, seq)
-	}
-	switch {
-	case err == nil:
-		if !filtered {
-			s.markChanged(b)
-		}
-	case errors.Is(err, orderbook.ErrDuplicate):
-		s.stats.DuplicateUpdates++
-	case errors.Is(err, orderbook.ErrUnknownOrder):
-		s.stats.UnknownOrders++
-		s.metricInc(s.metrics.unknownOrders)
-		s.markChanged(b)
-		s.logger.Warn("forts: update for unknown order — book may be out of sync", moex.Int("security_id", int64(b.id)), moex.Int("order_id", d.id), moex.Int("rpt_seq", int64(d.rpt)))
-	case errors.Is(err, orderbook.ErrSequenceGap):
-		var last uint64
-		last, _ = b.engine.LastSeq()
-		s.logger.Warn("forts: RptSeq gap, resyncing from snapshot", moex.Int("security_id", int64(b.id)), moex.Int("expected", int64(last+1)), moex.Int("got", int64(d.rpt)))
-		s.stats.Resyncs++
-		s.metricInc(s.metrics.resyncs)
-		s.toCollectingLocked(b)
-		// The update that revealed the gap belongs to the post-snapshot
-		// stream: keep it.
-		b.pending = append(b.pending, *d)
-	}
-}
-
-func (s *BookSession) toCollectingLocked(b *instrumentBook) {
-	if b.state == BookCollecting {
-		return
-	}
-	b.state = BookCollecting
-	b.engine.Clear()
-	b.pending = b.pending[:0]
-	b.overflow = false
-	b.asm = snapshotAssembler{}
-	s.markChanged(b)
-	s.collecting++
-	s.ensureSnapshotListenerLocked()
-	if s.cfg.OnState != nil {
-		s.cfg.OnState(b.id, BookCollecting)
-	}
-}
-
-func (s *BookSession) toLiveLocked(b *instrumentBook) {
-	if b.state == BookLive {
-		return
-	}
-	b.state = BookLive
-	b.pending = b.pending[:0]
-	b.overflow = false
-	b.asm = snapshotAssembler{}
-	s.markChanged(b)
-	b.syncCount++
-	s.collecting--
-	if s.collecting == 0 && !s.lossWindow {
-		s.stopSnapshotListenerLocked()
-	}
-	if s.cfg.OnState != nil {
-		s.cfg.OnState(b.id, BookLive)
-	}
-}
-
-// onSequenceReset — spec §4.2.7: set the packet counter to NewSeqNo (the
-// next packet carries exactly NewSeqNo) and restart per-instrument
-// numbering; books stay until the EmptyBook that follows.
-func (s *BookSession) onSequenceReset(newSeq uint32) {
-	s.stats.SequenceResets++
-	s.clearLossWindowLocked()
-	for _, b := range s.books {
-		b.engine.ResetSeq()
-	}
-}
-
 func (s *BookSession) clearLossWindowLocked() {
+	s.discardTransactionLocked()
+	s.sessionID = 0
+	s.postGapHeartbeat = 0
+	s.lossThrough = s.lastPacketLocked()
 	s.lossWindow, s.lossCycleStarted, s.snapHave = false, false, false
+	s.snapCopies.reset()
+	s.snapStart = 0
 	s.discardPartialSnapshotsLocked()
 	if s.collecting == 0 {
 		s.stopSnapshotListenerLocked()
@@ -565,14 +791,29 @@ func (s *BookSession) onEmptyBook() {
 	s.afterEmptyBook = true
 	for _, b := range s.books {
 		b.engine.Clear()
-		if b.state == BookCollecting {
-			s.toLiveLocked(b)
-		}
-		s.markChanged(b)
+		b.through, b.minRpt = s.lastPacketLocked(), 0
+		s.toLiveLocked(b)
 	}
+	s.notifyChangedLocked()
 }
 
-// markChanged records b for the end-of-packet notification (once).
+func (s *BookSession) readinessLocked(b *instrumentBook) BookState {
+	if s.feed.replayCtx != nil {
+		return BookCollecting
+	}
+	return b.state
+}
+
+// Suspend publication during Replay without losing the last confirmed base.
+func (s *BookSession) publishReadinessLocked() {
+	for _, b := range s.books {
+		if b.state == BookLive {
+			s.markChanged(b)
+		}
+	}
+	s.notifyChangedLocked()
+}
+
 func (s *BookSession) markChanged(b *instrumentBook) {
 	if !b.changed {
 		b.changed = true
@@ -584,7 +825,14 @@ func (s *BookSession) notifyChangedLocked() {
 	for i, b := range s.changed {
 		b.changed = false
 		s.changed[i] = nil
-		if s.cfg.OnBook != nil {
+		var state = s.readinessLocked(b)
+		if b.published != state {
+			b.published = state
+			if s.cfg.OnState != nil {
+				s.cfg.OnState(b.id, state)
+			}
+		}
+		if s.cfg.OnBook != nil && s.feed.replayCtx == nil {
 			s.cfg.OnBook(b.id, b.engine)
 		}
 	}
@@ -594,42 +842,61 @@ func (s *BookSession) notifyChangedLocked() {
 // HandleSnapshotPacket processes one Snapshot-feed datagram. Exposed for
 // replay/testing; the on-demand snapshot listener feeds it.
 func (s *BookSession) HandleSnapshotPacket(buf []byte) {
-	var p simba.Packet
-	var err error
-	p, err = simba.ParsePacket(buf, 0)
-	if err != nil {
-		s.mu.Lock()
-		s.stats.ParseErrors++
-		s.mu.Unlock()
-		return
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.stats.SnapPackets++
+	s.handleSnapshotLocked(buf)
+}
 
-	h := p.Header()
-	seq := h.MsgSeqNum
-	// В отфильтрованных записях MsgSeqNum может быть сквозным.
-	// SequenceReset(1) отделяет циклы и при такой нумерации.
-	m, ok, err := p.Next()
-	reset, marker := m.SequenceReset()
-	restart := seq == 1 || err == nil && ok && marker && reset == 1
-	// Запоздалая копия начала цикла с другой линии не закрывает
-	// окно восстановления и не сбрасывает частично собранный снимок.
-	if s.snapHave && h.SendingTime != 0 && (h.SendingTime < s.snapStart || restart && h.SendingTime == s.snapStart) {
+func (s *BookSession) handleSnapshotLocked(buf []byte) {
+	var p, err = simba.ParsePacket(buf, 0)
+	var h = p.Header()
+	var seq = h.MsgSeqNum
+	if err != nil || h.IsIncremental() || seq == 0 {
+		s.corruptLocked(s.lastPacketLocked())
 		return
 	}
-	if s.snapHave && seq != 1 {
-		if seq <= s.snapLast {
-			return // duplicate (A/B legs)
-		}
-		if seq != s.snapLast+1 {
-			s.stats.SnapGaps++
-			s.lossCycleStarted = false
-			s.discardPartialSnapshotsLocked()
+	s.stats.SnapPackets++
+	if h.SendingTime < s.feed.lastReset || s.snapHave && h.SendingTime < s.snapStart {
+		return
+	}
+	var m, ok, firstErr = p.Next()
+	var _, more, tailErr = p.Next()
+	var reset, marker = m.SequenceReset()
+	var v, snapshot = m.Snapshot()
+	if !ok || firstErr != nil || more || tailErr != nil || !(snapshot || marker && reset == 1 || m.Kind == simba.KindHeartbeat) {
+		s.corruptLocked(s.lastPacketLocked())
+		return
+	}
+	// A reset can have the last number of the old cycle. Filtered
+	// captures can also have continuous numbering across this marker.
+	var restart = seq == 1 || marker
+	if s.snapHave && seq <= s.snapLast {
+		var prev = s.snapCopies.get(seq)
+		if !restart || h.SendingTime == s.snapStart && (h.SendingTime != 0 || s.snapLast == seq) {
+			// A gap already discarded the incomplete assembly. A late
+			// packet we never accepted is not a conflicting copy.
+			if prev == nil {
+				// For a long snapshot, the original may instead have
+				// aged out. Drop only the assembly that used this number.
+				for _, b := range s.books {
+					if b.asm.active && b.asm.first <= seq && seq <= b.asm.last {
+						b.asm = snapshotAssembler{}
+						s.stats.SnapshotsDiscarded++
+					}
+				}
+			} else if !bytes.Equal(prev, buf) {
+				s.corruptLocked(s.lastPacketLocked())
+			}
+			return
 		}
 	}
+	if s.snapHave && seq != 1 && seq != s.snapLast+1 {
+		s.stats.SnapGaps++
+		s.lossCycleStarted = false
+		s.discardPartialSnapshotsLocked()
+	}
 	if restart {
+		s.snapCopies.reset()
 		s.snapStart = h.SendingTime
 		s.stats.SnapCycles++
 		s.discardPartialSnapshotsLocked()
@@ -654,34 +921,44 @@ func (s *BookSession) HandleSnapshotPacket(buf []byte) {
 	}
 	s.snapHave, s.snapLast = true, seq
 
-	if err != nil || !ok {
+	s.snapCopies.remember(seq, buf)
+	if !snapshot {
 		return
 	}
-	var v simba.SnapshotView
-	if v, ok = m.Snapshot(); !ok {
+	var b = s.books[v.SecurityID]
+	if b == nil || b.state != BookCollecting {
 		return
 	}
-	var b *instrumentBook = s.books[v.SecurityID]
-	if b == nil || (b.state != BookCollecting && !s.lossWindow) {
-		return
-	}
+	var a = &b.asm
 	if h.IsStartOfSnapshot() {
-		b.asm = snapshotAssembler{active: true, L: v.LastMsgSeqNumProcessed, R: v.RptSeq, entries: b.asm.entries[:0]}
+		*a = snapshotAssembler{
+			active: true, startTime: h.SendingTime, session: v.ExchangeTradingSessionID, version: p.Version(), first: seq, last: seq - 1,
+			L: v.LastMsgSeqNumProcessed, R: v.RptSeq, entries: a.entries[:0],
+		}
 	}
-	if !b.asm.active {
-		return // fragment of a snapshot whose start we missed.
+	if !a.active {
+		return
 	}
-	if b.asm.L != v.LastMsgSeqNumProcessed || b.asm.R != v.RptSeq {
-		b.asm = snapshotAssembler{}
+	if a.last+1 != seq || a.version != p.Version() || a.session != v.ExchangeTradingSessionID || a.L != v.LastMsgSeqNumProcessed || a.R != v.RptSeq ||
+		a.session == 0 || a.session == simba.NullUint32 {
+		*a = snapshotAssembler{}
 		s.stats.SnapshotsDiscarded++
 		return
 	}
+	a.last = seq
 	for i := 0; i < v.Len(); i++ {
-		var e simba.OrderBookSnapshotEntry = v.Entry(i)
-		if e.MDEntryType == simba.MDEntryTypeEmptyBook || e.MDEntryID == simba.NullInt64 || e.MDFlags&mdFlagNonQuote != 0 {
+		var e = v.Entry(i)
+		var empty = e.MDEntryType == simba.MDEntryTypeEmptyBook && e.MDEntryID == simba.NullInt64 && v.Len() == 1 && h.IsStartOfSnapshot() && h.IsEndOfSnapshot()
+		if empty || e.MDFlags&mdFlagNonQuote != 0 {
 			continue
 		}
-		b.asm.entries = append(b.asm.entries, orderbook.SnapshotEntry{OrderID: e.MDEntryID, Side: sideFromMDEntryType(e.MDEntryType), PriceMantissa: e.MDEntryPx, Size: e.MDEntrySize})
+		if e.MDEntryID == simba.NullInt64 || e.MDEntryPx == simba.NullDecimalMantissa || e.MDEntrySize <= 0 ||
+			e.MDEntryType != simba.MDEntryTypeBid && e.MDEntryType != simba.MDEntryTypeOffer {
+			*a = snapshotAssembler{}
+			s.stats.SnapshotsDiscarded++
+			return
+		}
+		a.entries = append(a.entries, orderbook.SnapshotEntry{OrderID: e.MDEntryID, Side: sideFromMDEntryType(e.MDEntryType), PriceMantissa: e.MDEntryPx, Size: e.MDEntrySize})
 	}
 	if h.IsEndOfSnapshot() {
 		s.completeSnapshotLocked(b)
@@ -702,54 +979,85 @@ func (s *BookSession) discardPartialSnapshotsLocked() {
 func (s *BookSession) completeSnapshotLocked(b *instrumentBook) {
 	var a snapshotAssembler = b.asm
 	b.asm = snapshotAssembler{}
-	if s.lossWindow && a.L < s.lossThrough {
+	if s.lossWindow && !s.feed.have && s.lossThrough == 0 ||
+		a.L == simba.NullUint32 || a.L < max(s.lossThrough, b.through) || s.feed.have && a.L > s.lastPacketLocked() ||
+		s.tx.open || len(s.feed.pending) != 0 || s.feed.replayCtx != nil {
 		s.stats.SnapshotsDeferred++
 		return
 	}
-	if b.state == BookLive {
-		b.lossChecked = true
-		// Loss window: a live book whose RptSeq lags the snapshot's missed
-		// updates inside the lost range and has seen none since (otherwise
-		// its RptSeq gap would already have forced a resync). The snapshot
-		// is its exact state at L: reload.
-		var last uint64
-		var ok bool
-		last, ok = b.engine.LastSeq()
-		if a.R != 0 && (!ok || last < uint64(a.R)) {
-			b.engine.LoadSnapshot(a.entries, uint64(a.R))
-			s.markChanged(b)
-			s.stats.SnapshotRepairs++
-			s.logger.Warn("forts: live book repaired from snapshot after packet loss", moex.Int("security_id", int64(b.id)), moex.Int("book_rpt", int64(last)), moex.Int("snapshot_rpt", int64(a.R)))
+	// Only a covering, complete snapshot taken after a sessionless
+	// post-loss heartbeat can replace the missing clearing boundary.
+	// An explicit incremental session or an accepted snapshot closes it.
+	var change = s.sessionID != 0 && a.session != s.sessionID
+	if change {
+		if s.postGapHeartbeat == 0 || a.startTime < s.postGapHeartbeat || a.L <= s.lossThrough || len(b.pending) != 0 {
+			s.stats.SnapshotsDiscarded++
+			return
 		}
-		return
-	}
-	if b.overflow && a.L < b.firstSeq {
-		// Updates between L and the retained window were dropped: this
-		// snapshot cannot be merged. Wait for a fresher cycle.
+	} else if a.R < b.minRpt {
 		s.stats.SnapshotsDeferred++
 		return
 	}
+	// A repeated order ID cannot be two resting orders. LoadSnapshot
+	// normalises duplicates, so verify cardinality before publishing.
 	b.engine.LoadSnapshot(a.entries, uint64(a.R))
-	var pending []bufferedDelta = b.pending
+	if b.engine.OrderCount() != len(a.entries) {
+		b.engine.Clear()
+		s.stats.SnapshotsDiscarded++
+		return
+	}
+	for i := range b.pending {
+		var d = &b.pending[i]
+		if d.first <= a.L && a.L < d.msgSeq {
+			// Never split a transaction at a snapshot watermark.
+			b.engine.Clear()
+			s.stats.SnapshotsDiscarded++
+			return
+		}
+		if d.msgSeq <= a.L {
+			if d.rpt > a.R {
+				b.engine.Clear()
+				s.stats.SnapshotsDiscarded++
+				return
+			}
+			continue
+		}
+		if err := s.applyLocked(b, d); err != nil {
+			// Keep the entire suffix for a later snapshot, including
+			// updates after the one that revealed the problem.
+			b.engine.Clear()
+			s.stats.SnapshotsDeferred++
+			return
+		}
+	}
+	if !s.feed.have {
+		s.feed.have, s.feed.expected = true, a.L+1
+		s.lossThrough = a.L
+	}
+	if change {
+		s.clearRptFloorsLocked()
+		s.discardPartialSnapshotsLocked()
+	}
+	s.sessionID = a.session
+	s.postGapHeartbeat = 0
+	b.through = a.L
 	b.lossChecked = true
+	if b.repair {
+		s.stats.SnapshotRepairs++
+	}
 	s.stats.Syncs++
 	s.metricInc(s.metrics.syncs)
 	s.toLiveLocked(b)
-	for i := range pending {
-		if pending[i].msgSeq <= a.L {
-			continue
-		}
-		s.applyLocked(b, &pending[i])
-		if b.state != BookLive {
-			return // gap while replaying the buffer: back to Collecting.
-		}
-	}
-	s.markChanged(b)
 }
+
+// Bound storage even if a damaged sender never terminates a transaction.
+// Leave room for a multi-packet EmptyBook rebroadcast.
+const maxTransactionMessages = 200_000
 
 // SIMBA MDFlags bits used here (MDFlagsSet in simba_spectra-9.0.xml).
 const (
-	mdFlagNonQuote uint64 = 1 << 2
+	mdFlagNonQuote         uint64 = 1 << 2
+	mdFlagEndOfTransaction uint64 = 1 << 12
 )
 
 // String renders stats for logs.

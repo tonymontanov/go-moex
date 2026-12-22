@@ -39,6 +39,71 @@ type fixturePacket struct {
 
 func loadFixture(t *testing.T, name string) (inc []fixturePacket, snap []fixturePacket) {
 	t.Helper()
+	inc, snap = loadRawFixture(t, name)
+	restoreFilteredBoundaries(t, inc, snap)
+	return inc, snap
+}
+
+// cmd/simba-replay/extract.go drops messages and whole datagrams for
+// other instruments, including transaction terminators, then renumbers
+// the remaining packets. Reconstruct only those two flags in the test
+// copy. Never alter orders, cursors, snapshots or the on-disk capture.
+// TestBookSessionRawFilteredTail checks rejection on the original bytes.
+func restoreFilteredBoundaries(t *testing.T, inc, snap []fixturePacket) {
+	t.Helper()
+	for i, packet := range inc {
+		var p, err = simba.ParsePacket(packet.payload, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var tx, _ = p.Incremental()
+		if i+1 < len(inc) {
+			var next, nextErr = simba.ParsePacket(inc[i+1].payload, 0)
+			if nextErr != nil {
+				t.Fatal(nextErr)
+			}
+			var after, _ = next.Incremental()
+			if tx == after {
+				continue
+			}
+		} else if !p.Header().IsLastFragment() {
+			var covered bool
+			for _, sp := range snap {
+				var h, v, ok = snapshotOf(t, sp.payload)
+				if ok && h.IsEndOfSnapshot() && v.LastMsgSeqNumProcessed == packet.seq && v.ExchangeTradingSessionID == tx.ExchangeTradingSessionID {
+					covered = true
+					break
+				}
+			}
+			if !covered {
+				t.Fatal("no snapshot confirming the end of the filtered stream")
+			}
+		}
+		var flags []byte
+		for {
+			var m, ok, decodeErr = p.Next()
+			if decodeErr != nil {
+				t.Fatal(decodeErr)
+			}
+			if !ok {
+				break
+			}
+			switch m.Kind {
+			case simba.KindOrderUpdate:
+				flags = m.Body()[24:32]
+			case simba.KindOrderExecution:
+				flags = m.Body()[48:56]
+			}
+		}
+		if flags != nil {
+			packet.payload[6] |= byte(simba.FlagLastFragment)
+			binary.LittleEndian.PutUint64(flags, binary.LittleEndian.Uint64(flags)|1<<12)
+		}
+	}
+}
+
+func loadRawFixture(t *testing.T, name string) (inc []fixturePacket, snap []fixturePacket) {
+	t.Helper()
 	var src *pcap.Source
 	var err error
 	src, err = pcap.Open("../internal/simba/testdata/"+name, "")
@@ -265,6 +330,25 @@ func runFixtureOracle(t *testing.T, name string, secs []int32, afterClearing boo
 		for id := range got {
 			if _, ok := sc.orders[id]; !ok {
 				diff++
+			}
+		}
+		// Aggregate the captured orders independently of Engine.ApplyDelta.
+		for _, side := range []orderbook.Side{orderbook.SideBid, orderbook.SideAsk} {
+			var sizes = make(map[int64]int64)
+			for _, order := range sc.orders {
+				if order[0] == int64(side) {
+					sizes[order[1]] += order[2]
+				}
+			}
+			var levels = engine.Levels(side, 0)
+			if len(levels) != len(sizes) {
+				t.Fatalf("side %d at L=%d: %d levels, want %d", side, sc.L, len(levels), len(sizes))
+			}
+			for _, level := range levels {
+				if sizes[level.PriceMantissa] != level.Size {
+					t.Fatalf("side %d at L=%d: %+v, want size %d", side, sc.L, level, sizes[level.PriceMantissa])
+				}
+				delete(sizes, level.PriceMantissa)
 			}
 		}
 		var seq uint64

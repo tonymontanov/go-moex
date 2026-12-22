@@ -101,7 +101,7 @@ func snapPacket(seq uint32, flags uint16, sec int32, L, rpt uint32, entries ...s
 }
 
 func upd(sec int32, rpt uint32, id, px, size int64, action simba.MDUpdateAction, side simba.MDEntryType) []byte {
-	return orderUpdateMsg(simba.OrderUpdate{MDEntryID: id, MDEntryPx: px, MDEntrySize: size, MDFlags: 1, SecurityID: sec, RptSeq: rpt, MDUpdateAction: action, MDEntryType: side})
+	return orderUpdateMsg(simba.OrderUpdate{MDEntryID: id, MDEntryPx: px, MDEntrySize: size, MDFlags: 1 | (1 << 12), SecurityID: sec, RptSeq: rpt, MDUpdateAction: action, MDEntryType: side})
 }
 
 func newTestSession(t *testing.T) (*BookSession, *[]int32, *[]BookState) {
@@ -313,5 +313,36 @@ func TestLevelsToDecimal(t *testing.T) {
 	}
 	if !out[0].Size.Equal(decStr(t, "10")) {
 		t.Errorf("Size = %s, want 10", out[0].Size)
+	}
+}
+
+func TestBookStreamSlowSubscriber(t *testing.T) {
+	var stream = newBookStream("test", 1)
+	defer close(stream.updates)
+	var s = NewBookSession(BookSessionConfig{OnState: stream.onState, OnBook: stream.onBook})
+	s.Subscribe(42)
+	s.HandleIncrementalPacket(incPacket(1, simba.FlagLastFragment, emptyBookMsg()))
+	for n := uint32(1); n <= 64; n++ {
+		s.HandleIncrementalPacket(bidPacket(n+1, n, int64(n)))
+	}
+	s.HandleIncrementalPacket(incPacket(66, simba.FlagLastFragment, upd(42, 65, 99, 0, 0, simba.MDUpdateActionDelete, simba.MDEntryTypeBid)))
+	s.HandleSnapshotPacket(snapPacket(1, fullSnapshot, 42, 66, 65))
+	s.HandleIncrementalPacket(bidPacket(67, 66, 1))
+	s.HandleIncrementalPacket(bidPacket(68, 67, 2))
+	var read = func() OrderBookUpdate {
+		t.Helper()
+		select {
+		case u := <-stream.out:
+			return u
+		case <-time.After(time.Second):
+			t.Fatal("missing revocation or latest book")
+			return OrderBookUpdate{}
+		}
+	}
+	if u := read(); u.State != BookCollecting || len(u.Bids)+len(u.Asks) != 0 {
+		t.Fatal(u)
+	}
+	if u := read(); u.State != BookLive || len(u.Bids) != 1 || u.Bids[0].Size.IntPart() != 2 {
+		t.Fatal(u)
 	}
 }

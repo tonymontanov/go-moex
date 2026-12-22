@@ -21,7 +21,7 @@ DESIGN NOTES:
     re-broadcasts after EmptyBook carry RptSeq=0); seq <= last is
     ErrDuplicate; seq > last+1 is ErrSequenceGap; both leave the book
     untouched. ErrUnknownOrder consumes seq (the update was valid on the
-    feed) — callers count it and consider a resync, never Clear() on it.
+    feed). The session must revoke readiness until resynchronised.
   - NOT safe for unsynchronized concurrent calls; callers serialise per
     instrument (forts.BookSession holds one mutex for all its books).
 */
@@ -129,6 +129,10 @@ func (e *Engine) AdvanceSeq(seq uint64) error {
 	return nil
 }
 
+// ActionChange replaces a resting order and rejects an unknown ID.
+// ActionUpsert remains available for feeds that allow implicit insertion.
+const ActionChange UpdateAction = ActionDelete + 1
+
 // ApplyDelta applies one incremental update. seq must be lastSeq+1 (or 0
 // for unsequenced updates): a duplicate returns ErrDuplicate, a gap
 // ErrSequenceGap, both leaving the book untouched — on a gap the caller
@@ -140,9 +144,12 @@ func (e *Engine) ApplyDelta(orderID int64, side Side, priceMantissa int64, size 
 	}
 
 	switch action {
-	case ActionUpsert:
+	case ActionUpsert, ActionChange:
 		if old, ok := e.orders[orderID]; ok {
 			e.addToLevel(old.side, old.priceMantissa, -old.size)
+		} else if action == ActionChange {
+			e.commitSeq(seq)
+			return ErrUnknownOrder
 		}
 		e.orders[orderID] = orderState{side: side, priceMantissa: priceMantissa, size: size}
 		e.addToLevel(side, priceMantissa, size)

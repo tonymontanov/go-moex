@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"github.com/tonymontanov/go-moex/internal/simba"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 func TestQuoteNeedsCompleteTransaction(t *testing.T) {
@@ -80,4 +82,41 @@ func TestSurveyHeartbeatWithoutSession(t *testing.T) {
 	if err == nil || err.Error() != "нет подтверждения сессии из определений или обновлений" || r.Session != 0 || r.First != 11 || r.Last != 12 {
 		t.Fatal(err, r.Session, r.First, r.Last)
 	}
+}
+
+func TestCheckBookTruncatedInput(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var le = binary.LittleEndian
+		var snap = append(replayWire(1, 100, 0, simba.TemplateOrderBookSnapshot), make([]byte, 19)...)
+		le.PutUint16(snap[4:], uint16(len(snap)))
+		le.PutUint16(snap[6:], simba.FlagStartOfSnapshot|simba.FlagEndOfSnapshot)
+		le.PutUint16(snap[16:], 16)
+		le.PutUint32(snap[24:], 42)
+		le.PutUint32(snap[28:], 1)
+		le.PutUint32(snap[36:], 7)
+		snap[40] = 57
+		var fragment = append(replayWire(2, 110, 7, simba.TemplateOrderUpdate), make([]byte, 50)...)
+		le.PutUint16(fragment[4:], uint16(len(fragment)))
+		le.PutUint16(fragment[6:], simba.FlagIncrementalPacket)
+		le.PutUint64(fragment[16:], 105)
+		le.PutUint16(fragment[28:], 50)
+		le.PutUint64(fragment[36:], 123)
+		le.PutUint64(fragment[44:], 100)
+		le.PutUint64(fragment[52:], 1)
+		le.PutUint32(fragment[76:], 42)
+		le.PutUint32(fragment[80:], 1)
+		fragment[85] = byte(simba.MDEntryTypeBid)
+		var c = candidate{ID: 42}
+		var set = fragmentSet{watermark: 1, parts: [][]byte{snap}}
+		var inc = map[uint32][]byte{1: replayWire(1, 99, 7, simba.TemplateHeartbeat), 2: fragment}
+		if result := checkBook(&c, set, inc, 2); result != "incomplete" {
+			t.Fatal(result)
+		}
+		var before = c.BookTimeNS
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if c.BookTimeNS != before {
+			t.Fatalf("report mutated after return: %d -> %d", before, c.BookTimeNS)
+		}
+	})
 }

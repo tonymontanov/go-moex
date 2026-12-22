@@ -216,7 +216,17 @@ func checkBook(c *candidate, s fragmentSet, inc map[uint32][]byte, last uint32) 
 		return "invalid_boundary"
 	}
 	var tx uint64
-	session := forts.NewBookSession(forts.BookSessionConfig{OnBook: func(_ int32, _ *orderbook.Engine) { c.BookTimeNS = tx }})
+	var live bool
+	var session = forts.NewBookSession(forts.BookSessionConfig{
+		Offline: true,
+		OnState: func(_ int32, state forts.BookState) { live = state == forts.BookLive },
+		OnBook: func(_ int32, _ *orderbook.Engine) {
+			if live {
+				c.BookTimeNS = tx
+			}
+		},
+	})
+	defer session.EndOfInput()
 	engine := session.Subscribe(c.ID)
 	for _, p := range s.parts {
 		session.HandleSnapshotPacket(p)
@@ -231,6 +241,11 @@ func checkBook(c *candidate, s fragmentSet, inc map[uint32][]byte, last uint32) 
 		}
 		if len(p) < 28 {
 			return "short_packet"
+		}
+		// The survey supplies a contiguous archive, never asynchronous
+		// gap recovery. Do not enqueue a misnumbered packet.
+		if expected, ok := session.FeedExpected(); !ok || expected != n || simba.PacketHeaderSeq(p) != n {
+			return "incomplete"
 		}
 		tx = binary.LittleEndian.Uint64(p[16:])
 		if len(p) == 36 && binary.LittleEndian.Uint16(p[30:]) == 1 {
