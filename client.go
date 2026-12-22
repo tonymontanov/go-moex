@@ -121,6 +121,10 @@ func RegisterFortsFactory(f func(c *Client) any) {
 //
 //	var fortsClient *forts.Client = client.Forts().(*forts.Client)
 //
+// Configure managed TWIME delivery on this same *forts.Client with
+// SetTWIMEApply before Connect or ConnectTWIMEConn. Reuse it across
+// reconnects to retain the confirmed cursor and execution identities.
+//
 // Lazy: created on first access via the registered factory. If the forts
 // package is not imported (factory not registered), returns nil and logs
 // a warning.

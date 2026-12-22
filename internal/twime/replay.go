@@ -14,7 +14,7 @@ func (s *Session) Replay(from uint64, count uint32) error {
 		return s.closedErr()
 	default:
 	}
-	if s.recActive {
+	if s.sendBlocked.Load() {
 		s.recMu.Unlock()
 		return ErrRecovering
 	}

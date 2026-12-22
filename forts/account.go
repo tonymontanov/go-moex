@@ -13,6 +13,7 @@ package forts
 
 import (
 	"context"
+	"math"
 	"sync"
 
 	"github.com/shopspring/decimal"
@@ -85,12 +86,42 @@ func (pt *positionTracker) ApplyFill(symbol string, side types.Side, qty int64, 
 	if qty <= 0 {
 		return
 	}
+	pt.mu.Lock()
+	snapshot := pt.applyFillLocked(symbol, side, qty, price, atMs)
+	pt.mu.Unlock()
+	pt.fanOut(&snapshot)
+}
+
+func (pt *positionTracker) canFillLocked(symbol string, side types.Side, qty int64) bool {
+	p := pt.positions[symbol]
+	if p == nil {
+		return true
+	}
+	if side == types.SideSell {
+		return p.Quantity >= math.MinInt64+qty
+	}
+	return p.Quantity <= math.MaxInt64-qty
+}
+
+// tryApplyFill is the checked commit for a managed TWIME execution.
+func (pt *positionTracker) tryApplyFill(symbol string, side types.Side, qty int64, price decimal.Decimal, atMs int64) bool {
+	pt.mu.Lock()
+	if symbol == "" || !pt.canFillLocked(symbol, side, qty) {
+		pt.mu.Unlock()
+		return false
+	}
+	snapshot := pt.applyFillLocked(symbol, side, qty, price, atMs)
+	pt.mu.Unlock()
+	pt.fanOut(&snapshot)
+	return true
+}
+
+func (pt *positionTracker) applyFillLocked(symbol string, side types.Side, qty int64, price decimal.Decimal, atMs int64) types.PositionInfo {
 	var signedQty int64 = qty
 	if side == types.SideSell {
 		signedQty = -qty
 	}
 
-	pt.mu.Lock()
 	var p *types.PositionInfo = pt.positions[symbol]
 	if p == nil {
 		p = &types.PositionInfo{Symbol: symbol}
@@ -110,7 +141,7 @@ func (pt *positionTracker) ApplyFill(symbol string, side types.Side, qty int64, 
 		// Reducing or flipping: book realized P&L on the closed portion.
 		var oldQuantity int64 = p.Quantity
 		var closingQty int64 = qty
-		if closingQty > absInt64(p.Quantity) {
+		if p.Quantity != math.MinInt64 && closingQty > absInt64(p.Quantity) {
 			closingQty = absInt64(p.Quantity)
 		}
 		var pnlPerUnit decimal.Decimal = price.Sub(p.AvgEntryPrice)
@@ -133,10 +164,7 @@ func (pt *positionTracker) ApplyFill(symbol string, side types.Side, qty int64, 
 		}
 	}
 	p.UpdatedAtMs = atMs
-	var snapshot types.PositionInfo = *p
-	pt.mu.Unlock()
-
-	pt.fanOut(&snapshot)
+	return *p
 }
 
 func (pt *positionTracker) Watch(ctx context.Context) <-chan *types.PositionInfo {

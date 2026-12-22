@@ -53,12 +53,18 @@ type Client struct {
 	fixSession *fix.Session
 	clOrdIDGen *clOrdIDGenerator
 
+	// Serialize managed local commits with both retirement paths. Acquire
+	// before twimeMu so a logger can still inspect TWIMEState during commit.
+	twimeCommitMu   sync.Mutex
 	twimeMu         sync.Mutex
 	twimeLeg        *twimeLeg
 	twimeGuard      TWIMESendGuard
+	twimeApply      TWIMEApply
+	twimeLast       TWIMEState // retained progress and error after retirement
 	twimeRequestsMu sync.Mutex
-	twimeRequests   map[uint64]bool // false while waiting, true if reconciliation is required
-	twimeNextSeq    uint64          // carried across TWIME sessions for recovery.
+	twimeRequests   map[uint64]bool         // false while waiting, true if reconciliation is required
+	twimeIntents    map[uint64]twimePending // managed request terms, protected by twimeRequestsMu
+	twimeNextSeq    uint64                  // carried across TWIME sessions for recovery.
 	twimeRestored   bool
 	twimeClOrdID    atomic.Uint64 // last ClOrdID issued on TWIME.
 	closerOnce      sync.Once

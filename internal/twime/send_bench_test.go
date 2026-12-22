@@ -55,3 +55,57 @@ func BenchmarkTWIMETrySend(b *testing.B) {
 		})
 	}
 }
+
+// Exercise the complete receive path after framing, without socket timing.
+func BenchmarkTWIMEDispatch(b *testing.B) {
+	s := sendSession(discardConn{}, nil)
+	s.nextSeq.Store(1)
+	s.cfg.Handler = func(f Frame) {
+		if _, err := f.ExecutionSingleReport(); err != nil {
+			b.Fatal(err)
+		}
+	}
+	var f Frame
+	f.Header.TemplateID = TemplateExecutionSingleReport
+	f.Body = make([]byte, BlockLengthExecutionSingleReport)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if !s.dispatch(f) {
+			b.Fatal(s.Err())
+		}
+	}
+}
+
+func TestApplicationZeroAlloc(t *testing.T) {
+	s := sendSession(discardConn{}, nil)
+	s.nextSeq.Store(1)
+	s.cfg.Apply = func(Application) error { return nil }
+	var f Frame
+	f.Header.TemplateID = TemplateExecutionSingleReport
+	f.Body = make([]byte, BlockLengthExecutionSingleReport)
+	allocs := testing.AllocsPerRun(200, func() {
+		if !s.dispatch(f) {
+			t.Fatal(s.Err())
+		}
+	})
+	if allocs != 0 || s.Progress().Applied != 201 {
+		t.Fatal(allocs, s.Progress())
+	}
+}
+
+func BenchmarkTWIMEApply(b *testing.B) {
+	s := sendSession(discardConn{}, nil)
+	s.nextSeq.Store(1)
+	s.cfg.Apply = func(Application) error { return nil }
+	var f Frame
+	f.Header.TemplateID = TemplateExecutionSingleReport
+	f.Body = make([]byte, BlockLengthExecutionSingleReport)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if !s.dispatch(f) {
+			b.Fatal(s.Err())
+		}
+	}
+}

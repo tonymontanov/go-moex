@@ -1055,3 +1055,21 @@ func DecodeSystemEvent(body []byte) (SystemEvent, error) {
 		TradSesEvent:     TradSesEvent(sbe.U8(body, 20)),
 	}, nil
 }
+
+// Application is one decoded, numbered server response. TemplateID selects
+// the populated field. All fields are values, independent of the read buffer.
+type Application struct {
+	SeqNo         uint64
+	TemplateID    uint16
+	Retransmitted bool
+
+	NewOrder    NewOrderSingleResponse
+	Iceberg     NewOrderIcebergResponse
+	Cancel      OrderCancelResponse
+	Replace     OrderReplaceResponse
+	MassCancel  OrderMassCancelResponse
+	Execution   ExecutionSingleReport
+	Multileg    ExecutionMultilegReport
+	EmptyBook   EmptyBook
+	SystemEvent SystemEvent
+}

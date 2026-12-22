@@ -157,11 +157,14 @@ func TestHistoryUnixIsolation(t *testing.T) {
 		t.Fatal(v, ok)
 	}
 	leg := twimeLeg{c: c}
-	leg.onFill(22, 65537, 13, 987734, twime.SideBuy, 123000, 1, 0, 0, 65537, 11706)
+	report := twime.ExecutionSingleReport{TrdMatchID: 22, ClOrdID: 65537, OrderID: 13, SecurityID: 987734,
+		Side: twime.SideBuy, LastPx: 123000, LastQty: 1, ClOrdLinkID: 65537, TradingSessionID: 11706}
+	leg.handleApplication(twime.Application{TemplateID: twime.TemplateExecutionSingleReport, Execution: report})
 	if c.TWIMEFillConflict() || c.Account().GetSymbolPosition("CNYRUBF").Quantity != 1 {
 		t.Fatal("повтор живого исполнения")
 	}
-	leg.onFill(22, 65537, 13, 987734, twime.SideBuy, 124000, 1, 0, 0, 65537, 11706)
+	report.LastPx = 124000
+	leg.handleApplication(twime.Application{TemplateID: twime.TemplateExecutionSingleReport, Execution: report})
 	if !c.TWIMEFillConflict() {
 		t.Fatal("изменённый повтор")
 	}

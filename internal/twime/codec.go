@@ -126,3 +126,37 @@ func (f Frame) ExecutionMultilegReport() (ExecutionMultilegReport, error) {
 }
 func (f Frame) EmptyBook() (EmptyBook, error)     { return DecodeEmptyBook(f.Body) }
 func (f Frame) SystemEvent() (SystemEvent, error) { return DecodeSystemEvent(f.Body) }
+
+// Decode with the same length and forward compatibility rules as the
+// individual accessors. A complete SBE frame can still be a short reply.
+func (f Frame) decodeApplication(a *Application) (err error) {
+	// Each decoder overwrites its entire value. Clear other variants when
+	// switching templates so an owned copy never exposes an earlier reply.
+	if a.TemplateID != f.Template() {
+		*a = Application{}
+	}
+	a.SeqNo, a.TemplateID, a.Retransmitted = f.SeqNo, f.Template(), f.Retransmitted
+	switch a.TemplateID {
+	case TemplateNewOrderSingleResponse:
+		a.NewOrder, err = f.NewOrderSingleResponse()
+	case TemplateNewOrderIcebergResponse:
+		a.Iceberg, err = f.NewOrderIcebergResponse()
+	case TemplateOrderCancelResponse:
+		a.Cancel, err = f.OrderCancelResponse()
+	case TemplateOrderReplaceResponse:
+		a.Replace, err = f.OrderReplaceResponse()
+	case TemplateOrderMassCancelResponse:
+		a.MassCancel, err = f.OrderMassCancelResponse()
+	case TemplateExecutionSingleReport:
+		a.Execution, err = f.ExecutionSingleReport()
+	case TemplateExecutionMultilegReport:
+		a.Multileg, err = f.ExecutionMultilegReport()
+	case TemplateEmptyBook:
+		a.EmptyBook, err = f.EmptyBook()
+	case TemplateSystemEvent:
+		a.SystemEvent, err = f.SystemEvent()
+	default:
+		return &ProtocolError{Template: a.TemplateID, Phase: "application decode"}
+	}
+	return err
+}

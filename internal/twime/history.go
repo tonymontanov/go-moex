@@ -27,7 +27,7 @@ type History struct {
 // expected=0 разрешён для самостоятельного измерения курсора в t1-cert.
 func ReadHistory(ctx context.Context, cfg Config, expected uint64, tail bool) (History, error) {
 	var empty History
-	if cfg.Journal == nil || cfg.Credentials == "" || cfg.NextSeqNo != 0 || cfg.Dialer == nil || cfg.Handler != nil {
+	if cfg.Journal == nil || cfg.Credentials == "" || cfg.NextSeqNo != 0 || cfg.Dialer == nil || cfg.Handler != nil || cfg.Apply != nil || cfg.OnApplication != nil {
 		return empty, errors.New("missing isolated TWIME configuration")
 	}
 	before, err := cfg.Journal.Status()
