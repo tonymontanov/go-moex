@@ -97,6 +97,8 @@ var (
 	ErrRecovering = errors.New("twime: sequence recovery in progress")
 	// ErrRecovery — непрерывность ответов не подтверждена.
 	ErrRecovery = errors.New("twime: incomplete sequence recovery")
+	// ErrBudgetMismatch means the bound budget cannot be used for this login or rate.
+	ErrBudgetMismatch = errors.New("twime: trading budget does not match login or rate")
 	// ErrCredentialsTooLong — Credentials exceeds String20.
 	ErrCredentialsTooLong = errors.New("twime: credentials longer than 20 bytes")
 	// ErrKeepaliveOutOfRange — KeepaliveInterval outside 1..60 s.
@@ -142,7 +144,8 @@ func (e *ProtocolError) Error() string {
 	return fmt.Sprintf("twime: unexpected %s(%d) during %s", TemplateName(e.Template), e.Template, e.Phase)
 }
 
-// BudgetError — TrySend refused: the pacer would have to wait.
+// BudgetError reports a temporary refusal before Write. This includes
+// FloodReject penalties, even for cancellations.
 type BudgetError struct {
 	Wait time.Duration
 }
@@ -311,6 +314,10 @@ func Dial(ctx context.Context, cfg Config) (*Session, error) {
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
+	budget, managed := ctx.Value(loginBudgetKey{}).(*LoginBudget)
+	if managed && (budget == nil || budget.pacer == nil || budget.login != cfg.Credentials || budget.pacer.Limit() != cfg.TradingRate) {
+		return nil, ErrBudgetMismatch
+	}
 	conn, err := cfg.Dialer(ctx, cfg.Addr)
 	if err != nil {
 		return nil, fmt.Errorf("twime: dial %s: %w", cfg.Addr, err)
@@ -321,10 +328,14 @@ func Dial(ctx context.Context, cfg Config) (*Session, error) {
 		met:       newMetrics(cfg.Metrics),
 		conn:      conn,
 		rd:        NewReader(conn),
-		pacer:     NewPacer(cfg.TradingRate, nil),
 		wbuf:      make([]byte, 0, 4096),
 		recovered: closedCh,
 		done:      make(chan struct{}),
+	}
+	if managed {
+		s.pacer = budget.pacer
+	} else {
+		s.pacer = NewPacer(cfg.TradingRate, nil)
 	}
 	now := time.Now().UnixNano()
 	s.lastSent.Store(now)
@@ -567,11 +578,11 @@ func (s *Session) send(m Marshaler) error {
 }
 
 func (s *Session) writeLocked(msgs ...Marshaler) error {
-	_, err := s.writeLockedContext(context.Background(), false, msgs...)
+	_, err := s.writeLockedContext(context.Background(), nil, msgs...)
 	return err
 }
 
-func (s *Session) writeLockedContext(ctx context.Context, application bool, msgs ...Marshaler) (int, error) {
+func (s *Session) writeLockedContext(ctx context.Context, r *reservation, msgs ...Marshaler) (int, error) {
 	select {
 	case <-s.done:
 		return 0, s.closedErr()
@@ -593,12 +604,20 @@ func (s *Session) writeLockedContext(ctx context.Context, application bool, msgs
 			return 0, err
 		}
 	}
-	// All waits and attempt registration precede the local grant. There
+	// Pacing waits and attempt registration precede the local grant. There
 	// are no journal locks or calls to user encoders after the grant.
-	err := s.authorize(ctx)
+	err := s.authorize(ctx, r)
+	if err == nil && r != nil && s.pacer.managed {
+		err = s.pacer.confirm(*r)
+		if err != nil {
+			s.met.pacerWaits.Inc()
+		} else {
+			err = ctx.Err()
+		}
+	}
 	// Encoding, journal admission and the guard may have overlapped the
 	// start of recovery or a managed delivery. Session traffic must pass.
-	if err == nil && application && s.sendBlocked.Load() {
+	if err == nil && r != nil && s.sendBlocked.Load() {
 		err = ErrRecovering
 	}
 	if err != nil {
@@ -625,15 +644,22 @@ func (s *Session) writeLockedContext(ctx context.Context, application bool, msgs
 	return n, nil
 }
 
-func (s *Session) authorize(ctx context.Context) error {
-	if guard := s.cfg.SendGuard; guard != nil {
+func (s *Session) authorize(ctx context.Context, r *reservation) error {
+	// For a managed budget, verify the encoded classes as well as the declared
+	// templates. A mismatched encoder cannot spend a cancel slot on a new order.
+	checkBatch := r != nil && s.pacer.managed
+	if guard := s.cfg.SendGuard; guard != nil || checkBatch {
+		var encoded tradingBatch
 		for b := s.wbuf; len(b) > 0; {
 			h, err := sbe.DecodeHeader(b)
 			end := sbe.HeaderSize + int(h.BlockLength)
 			if err != nil || end > len(b) {
 				return ErrSendRevoked
 			}
-			if IsTradingTemplate(h.TemplateID) {
+			if checkBatch {
+				encoded.count(h.TemplateID)
+			}
+			if guard != nil && IsTradingTemplate(h.TemplateID) {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
@@ -644,18 +670,27 @@ func (s *Session) authorize(ctx context.Context) error {
 			}
 			b = b[end:]
 		}
+		if checkBatch && encoded != r.batch {
+			return ErrSendRevoked
+		}
 	}
 	return ctx.Err()
 }
 
-func tradingCount(msgs []Marshaler) int {
-	n := 0
-	for _, m := range msgs {
-		if IsTradingTemplate(m.Template()) {
-			n++
-		}
+func (b *tradingBatch) count(id uint16) {
+	if isCancelTemplate(id) {
+		b.cancels++
+	} else if IsTradingTemplate(id) {
+		b.regular++
 	}
-	return n
+}
+
+func tradingCount(msgs []Marshaler) tradingBatch {
+	var batch tradingBatch
+	for _, m := range msgs {
+		batch.count(m.Template())
+	}
+	return batch
 }
 
 // A caller awakened by a matched reply may submit the next request while
@@ -676,8 +711,8 @@ func (s *Session) sendReady() <-chan struct{} {
 // Send writes msgs as one TCP write (pipelining: N frames, one syscall,
 // still N transactions for the budget). It blocks while sequence
 // recovery is pending and while the pacer or a FloodReject penalty
-// requires; ctx bounds the wait. A batch larger than the whole
-// per-second budget fails with ErrBatchTooLarge.
+// requires. A bound LoginBudget returns *BudgetError without a pacing
+// wait. A batch exceeding either quota fails with ErrBatchTooLarge.
 // Если разрыв обнаружен за время ожидания лимита, вернётся ErrRecovering без отправки.
 func (s *Session) Send(ctx context.Context, msgs ...Marshaler) error {
 	_, err := s.SendTracked(ctx, msgs...)
@@ -711,16 +746,19 @@ func (s *Session) SendTracked(ctx context.Context, msgs ...Marshaler) (int, erro
 		return 0, s.closedErr()
 	default:
 	}
-	n := tradingCount(msgs)
+	batch := tradingCount(msgs)
 	for {
-		r, err := s.pacer.reserve(n, true)
+		r, err := s.pacer.reserve(batch, !s.pacer.managed)
 		if err != nil {
 			return 0, err
 		}
 		if r.wait == 0 {
-			return s.writeApplication(ctx, r.ticket, msgs...)
+			return s.writeApplication(ctx, r, msgs...)
 		}
 		s.met.pacerWaits.Inc()
+		if s.pacer.managed {
+			return 0, &BudgetError{Wait: r.wait}
+		}
 		t := time.NewTimer(r.wait)
 		select {
 		case <-t.C:
@@ -758,30 +796,33 @@ func (s *Session) TrySend(msgs ...Marshaler) error {
 		s.met.pacerWaits.Inc()
 		return &BudgetError{Wait: r.wait}
 	}
-	_, err = s.writeApplication(context.Background(), r.ticket, msgs...)
+	_, err = s.writeApplication(context.Background(), r, msgs...)
 	return err
 }
 
 // За время ожидания лимита могла начаться новая выдача повтора.
 // Порядок блокировок совпадает с requestNextChunkLocked.
-func (s *Session) writeApplication(ctx context.Context, ticket uint64, msgs ...Marshaler) (int, error) {
+func (s *Session) writeApplication(ctx context.Context, r reservation, msgs ...Marshaler) (int, error) {
 	s.recMu.Lock()
 	if s.sendBlocked.Load() {
 		s.recMu.Unlock()
-		s.pacer.refund(ticket)
+		s.pacer.refund(r.ticket)
 		return 0, ErrRecovering
 	}
 	s.writeMu.Lock()
 	s.recMu.Unlock()
-	n, err := s.writeLockedContext(ctx, true, msgs...)
-	transportFailure := s.writeErr != nil
+	// A previous Write may have failed while this caller waited for the
+	// lock. Only a new transport error belongs to this reservation.
+	alreadyFailed := s.writeErr != nil
+	n, err := s.writeLockedContext(ctx, &r, msgs...)
+	transportFailure := !alreadyFailed && s.writeErr != nil
 	s.writeMu.Unlock()
 	if err != nil {
 		if transportFailure {
 			s.fail(err)
 		} else {
 			// No Write was attempted. Refund only the trading budget.
-			s.pacer.refund(ticket)
+			s.pacer.refund(r.ticket)
 		}
 	}
 	return n, err

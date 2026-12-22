@@ -27,13 +27,21 @@ func sendSession(conn net.Conn, j *Journal) *Session {
 // Measure only admission and submission. Drain each burst outside the timer.
 // Use -cpu=1 to avoid charging concurrent worker allocations to the sender.
 func BenchmarkTWIMETrySend(b *testing.B) {
-	for _, name := range []string{"Plain", "Guarded"} {
+	for _, name := range []string{"Plain", "Guarded", "Managed"} {
 		b.Run(name, func(b *testing.B) {
 			var j *Journal
 			if name == "Guarded" {
 				j = NewGuardedJournal(io.Discard)
 			}
 			s := sendSession(discardConn{}, j)
+			if name == "Managed" {
+				budget, err := NewLoginBudget("TEST", 2, 1)
+				if err != nil {
+					b.Fatal(err)
+				}
+				budget.pacer.now = s.pacer.now
+				s.pacer = budget.pacer
+			}
 			msg := NewOrderSingle{ClOrdID: 1, SecurityID: 1, OrderQty: 1, Side: SideBuy}
 			b.ReportAllocs()
 			b.ResetTimer()

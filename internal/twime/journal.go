@@ -174,12 +174,8 @@ func (j *Journal) sent(b []byte, msgs []Marshaler) error {
 	}
 	if j.guarded {
 		for _, m := range msgs {
-			switch id := m.Template(); id {
-			case TemplateOrderCancelRequest, TemplateOrderIcebergCancelRequest, TemplateOrderMassCancelRequest, TemplateOrderMassCancelByBFLimitRequest:
-			default:
-				if IsTradingTemplate(id) {
-					return ErrJournalBlocked
-				}
+			if id := m.Template(); IsTradingTemplate(id) && !isCancelTemplate(id) {
+				return ErrJournalBlocked
 			}
 		}
 	}

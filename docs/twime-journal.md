@@ -1,5 +1,44 @@
 # TWIME attempts, transmission and recovery
 
+## Gateway-owned trading budget
+
+Create one budget per login with `budget, err := cfg.TWIME.NewTradingBudget(cancelReserve)`.
+Check the error before connecting. Keep this object across reconnects and
+pass `budget.Bind(ctx)` to **every** `client.Connect` or
+`client.ConnectTWIMEConn` call. Trading calls use their usual contexts.
+The SDK checks the login and rate before dialing. A mismatch returns
+an invalid request recognizable by `errors.Is(err, moex.ErrTWIMEBudgetMismatch)`.
+Correct the binding before retrying. Reusing the budget
+preserves the sliding window and any outstanding FloodReject penalty
+in memory. A fresh budget or an unbound connection has independent state.
+The budget does not coordinate separate processes.
+
+For rate N and reserve R (0 through N), each sliding second admits at
+most N trading frames, of which at most N−R can be non-cancels. Cancels
+can use all available slots. Only single, iceberg, mass and BF-limit
+mass cancellation requests qualify, subject to the same send guard.
+Replacements use regular capacity. A mixed batch must fit both limits
+as a whole. Heartbeats and retransmission requests are free.
+
+`budget.Check(regular, cancels)` returns a retry delay and an error.
+For example, use `Check(1, 0)` for a new order and `Check(0, 1)` for
+a cancellation. An error indicates invalid counts or an impossible
+batch. With nil error, zero delay means capacity is available now.
+The check never reserves capacity. Another sender can take the slot.
+Bound sessions return a rate-limit error immediately on exhaustion
+or penalty, including for cancels. Use `errors.As` with
+`var be *moex.TWIMEBudgetError` to read `be.Wait` on temporary local
+refusals. The delay accounts for both the server penalty and the time
+needed to free enough slots for the batch, whichever is longer.
+`client.TWIMEState().Penalty` reports the active server pause
+while connected. Recovery, authorization, socket I/O and reply waits
+still apply. The gateway owns scheduling and any retry decision.
+
+To roll back, stop submissions, drain outstanding calls and close the
+session. Allow the last one-second window and any server penalty to
+expire before reconnecting without `Bind`. This restores per-session
+pacing with no reserve and blocking budget waits.
+
 ## Local admission
 
 Install a `forts.TWIMESendGuard` with `client.SetTWIMESendGuard` before
@@ -14,9 +53,10 @@ same operation. The grant is the decision point. A later revocation cannot
 recall a granted write. Keep the callback bounded and independent of disk,
 network, logging and SDK calls.
 
-The session waits for recovery, pacing and the write lock, registers the
-attempt, checks the context and asks for a grant per trading frame. It
-checks the context again before the socket write. A refusal returns
+After recovery, budget admission and acquisition of the write lock, the
+session registers the attempt, checks the context and asks for a grant
+per trading frame. It rechecks a managed budget and the context before
+the socket write. A guard refusal returns
 `forts.ErrTWIMESendRevoked` through `errors.Is`. No frame in the batch
 is written. A local refusal before `Write` releases the whole batch's
 trading budget and wakes callers waiting for capacity. A socket write
