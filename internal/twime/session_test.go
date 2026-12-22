@@ -296,21 +296,25 @@ func TestSessionRecoveryOnReconnect(t *testing.T) {
 }
 
 func TestSessionRecoveryFreshStartAndReset(t *testing.T) {
-	g := twimetest.New(t)
+	g, cfg := recoveryPipe(t, 0)
 	g.SetNextSeq(50)
-	s, _ := dialTest(t, g, twime.Config{NextSeqNo: 0})
+	s, _ := dialTest(t, g, cfg)
 	g.Expect(twime.TemplateEstablish, time.Second)
 	if s.Recovering() || s.NextSeqNo() != 50 {
 		t.Fatalf("fresh start: recovering %v next %d", s.Recovering(), s.NextSeqNo())
 	}
 	_ = s.Close()
 
-	g2 := twimetest.New(t)
+	g2, cfg := recoveryPipe(t, 40)
 	g2.SetNextSeq(3)
-	s2, _ := dialTest(t, g2, twime.Config{NextSeqNo: 40})
+	s2, err := twime.Dial(t.Context(), cfg)
 	g2.Expect(twime.TemplateEstablish, time.Second)
-	if s2.Recovering() || s2.NextSeqNo() != 3 {
-		t.Fatalf("server reset: recovering %v next %d", s2.Recovering(), s2.NextSeqNo())
+	if s2 != nil {
+		_ = s2.Close()
+		t.Fatal("server reset admitted an unverified session")
+	}
+	if !errors.Is(err, twime.ErrRecovery) || len(g2.Inbound()) != 0 {
+		t.Fatal("reset must block recovery", err)
 	}
 }
 

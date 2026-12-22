@@ -166,6 +166,7 @@ func (c *Client) connectTWIMEWithDialer(ctx context.Context, dial func(context.C
 		EstablishTimeout:   tc.EstablishTimeout,
 		TradingRate:        tc.TradingRate,
 		NextSeqNo:          c.twimeNextSeq,
+		PreviousServerNext: c.twimeLast.ServerNext,
 		MaxRecoverMessages: tc.MaxRecoverMessages,
 		Handler:            leg.handleReject,
 		Logger:             c.logger,
@@ -178,6 +179,10 @@ func (c *Client) connectTWIMEWithDialer(ctx context.Context, dial func(context.C
 	}
 	sess, err := twime.Dial(ctx, cfg)
 	if err != nil {
+		var recovery *twime.RecoveryStartError
+		if errors.As(err, &recovery) {
+			c.twimeLast.ServerNext = max(c.twimeLast.ServerNext, recovery.ServerNext)
+		}
 		var ee *twime.EstablishError
 		kind := moex.ErrorKindNetwork
 		if errors.As(err, &ee) {
@@ -203,8 +208,8 @@ func (c *Client) retireTWIMELocked() {
 }
 
 func (l *twimeLeg) retiredState() TWIMEState {
-	p := l.sess.Progress()
-	return TWIMEState{InitialNext: l.sess.InitialNextSeqNo(), Next: p.Applied + 1,
+	p, serverNext, _ := l.sess.SequenceState()
+	return TWIMEState{InitialNext: l.sess.InitialNextSeqNo(), ServerNext: serverNext, Next: p.Applied + 1,
 		Received: p.Received, Decoded: p.Decoded, Applied: p.Applied, Err: l.sess.Err()}
 }
 
@@ -1282,6 +1287,9 @@ func (l *twimeLeg) onEmptyBook(r twime.EmptyBook) {
 type TWIMEState struct {
 	Connected, Closing, Recovering bool
 	InitialNext, Next              uint64
+	// ServerNext retains the highest valid server position after disconnect.
+	// Next then identifies the first unconfirmed reply (Applied + 1).
+	ServerNext uint64
 	// Inclusive progress. Only Applied + 1 is safe for automatic recovery.
 	Received, Decoded, Applied uint64
 	// Err retains the end reason until a new connection succeeds.
@@ -1300,7 +1308,7 @@ func (c *Client) TWIMEState() TWIMEState {
 		return c.twimeLast
 	}
 	progress, next, recovering := l.sess.SequenceState()
-	state := TWIMEState{Next: next, Received: progress.Received, Decoded: progress.Decoded, Applied: progress.Applied}
+	state := TWIMEState{ServerNext: next, Next: next, Received: progress.Received, Decoded: progress.Decoded, Applied: progress.Applied}
 	state.Closing = l.closing
 	state.InitialNext = l.sess.InitialNextSeqNo()
 	select {

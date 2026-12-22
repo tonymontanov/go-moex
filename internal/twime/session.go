@@ -81,9 +81,8 @@ const (
 	// MinHeartbeatSpacing — recommended minimum between client heartbeats
 	// (hard limit: 3 per second → Terminate(TooFastClient)).
 	MinHeartbeatSpacing = 600 * time.Millisecond
-	// DefaultMaxRecoverMessages — largest gap Dial recovers through the
-	// transactional gateway (10 messages per ~1 s round trip); larger gaps
-	// require a separate recovery session before trading can resume.
+	// DefaultMaxRecoverMessages bounds one verified interval, independently
+	// of the number of frames per request or the absolute server cursor.
 	DefaultMaxRecoverMessages = 1000
 )
 
@@ -112,6 +111,16 @@ type EstablishError struct {
 func (e *EstablishError) Error() string {
 	return fmt.Sprintf("twime: establish rejected: %s (%d)", e.Code, uint8(e.Code))
 }
+
+// RecoveryStartError retains the validated login position when recovery
+// fails before Dial can return a session.
+type RecoveryStartError struct {
+	ServerNext uint64
+	cause      error
+}
+
+func (e *RecoveryStartError) Error() string { return e.cause.Error() }
+func (e *RecoveryStartError) Unwrap() error { return e.cause }
 
 // TerminateError — the gateway ended the session with Terminate.
 type TerminateError struct {
@@ -181,9 +190,12 @@ type Config struct {
 	// larger, Dial requests the missed application messages before
 	// admitting any Send.
 	NextSeqNo uint64
-	// MaxRecoverMessages — largest gap recovered automatically. Default
-	// DefaultMaxRecoverMessages; negative disables recovery.
+	// PreviousServerNext optionally fences a reset into an unfinished gap
+	// on reconnect. Use the server position from SequenceState, not Applied+1.
+	PreviousServerNext uint64
+	// MaxRecoverMessages can lower the recovery limit. Negative disables it.
 	MaxRecoverMessages int
+	historyOnly        bool // no automatic recovery on a pinned history reader
 	// Apply replaces Handler for numbered replies. Return nil only after
 	// successful application. An error terminates the session at this reply.
 	// Handler still receives unnumbered rejects.
@@ -212,7 +224,7 @@ func (c Config) withDefaults() Config {
 	if c.TradingRate <= 0 {
 		c.TradingRate = DefaultTradingRate
 	}
-	if c.MaxRecoverMessages == 0 {
+	if c.MaxRecoverMessages == 0 || c.MaxRecoverMessages > DefaultMaxRecoverMessages {
 		c.MaxRecoverMessages = DefaultMaxRecoverMessages
 	}
 	if c.Handler == nil {
@@ -231,6 +243,9 @@ func (c Config) withDefaults() Config {
 }
 
 func (c Config) validate() error {
+	if c.PreviousServerNext != 0 && (c.NextSeqNo == 0 || c.NextSeqNo > c.PreviousServerNext || c.PreviousServerNext == NullUint64) {
+		return fmt.Errorf("%w: inconsistent resume cursors", ErrRecovery)
+	}
 	if len(c.Credentials) > CredentialsLen {
 		return ErrCredentialsTooLong
 	}
@@ -267,15 +282,14 @@ type Session struct {
 
 	initialNext     uint64 // неизменяемый курсор из EstablishmentAck
 	serverKeepalive time.Duration
-	nextSeq         atomic.Uint64 // next expected LIVE application seq
+	nextSeq         atomic.Uint64 // server position, retained across failure
 
 	recMu        sync.Mutex
 	progress     Progress
 	sendBlocked  atomic.Bool   // recovery or managed application, checked immediately before Write
 	applyWait    chan struct{} // allocated only when a sender waits on live delivery
 	recActive    bool
-	recFrom      uint64 // next seq to request
-	recTo        uint64 // exclusive end of the gap
+	pending      replayRange // still to deliver, independent of live progress
 	recRequest   RetransmitRequest
 	recRemaining uint32 // frames left in the current Retransmission block
 	recovered    chan struct{}
@@ -378,7 +392,10 @@ func (s *Session) establish(ctx context.Context) error {
 				moexlog.Int("server_keepalive_ms", int64(ack.KeepaliveInterval)),
 				moexlog.Int("next_seq_no", int64(ack.NextSeqNo)),
 				moexlog.Int("expected_seq_no", int64(s.cfg.NextSeqNo)))
-			return s.planRecovery(ack.NextSeqNo)
+			if err := s.planRecovery(ack.NextSeqNo); err != nil {
+				return &RecoveryStartError{ServerNext: ack.NextSeqNo, cause: err}
+			}
+			return nil
 		case TemplateEstablishmentReject:
 			rej, err := f.EstablishmentReject()
 			if err != nil {
@@ -408,55 +425,52 @@ func (s *Session) establish(ctx context.Context) error {
 func (s *Session) planRecovery(serverNext uint64) error {
 	want := s.cfg.NextSeqNo
 	switch {
+	case want > serverNext || s.cfg.PreviousServerNext > serverNext:
+		s.met.seqMismatch.Inc()
+		return fmt.Errorf("%w: server sequence reset to %d", ErrRecovery, serverNext)
 	case want == 0 || want == serverNext:
 		return nil
-	case want > serverNext:
-		s.log.Warn("twime: gateway sequence reset (nightly cleanup or new login state)",
-			moexlog.Int("expected", int64(want)), moexlog.Int("server", int64(serverNext)))
-		s.met.seqMismatch.Inc()
-		return nil
-	}
-	gap := serverNext - want
-	if s.cfg.MaxRecoverMessages < 0 || gap > uint64(s.cfg.MaxRecoverMessages) {
-		s.log.Warn("twime: missed messages not recovered (gap over limit)",
-			moexlog.Int("gap", int64(gap)), moexlog.Int("limit", int64(s.cfg.MaxRecoverMessages)))
-		s.met.seqMismatch.Inc()
-		return fmt.Errorf("%w: gap %d over limit", ErrRecovery, gap)
 	}
 	s.recMu.Lock()
-	s.startRecoveryLocked(want, serverNext)
-	err := s.requestNextChunkLocked()
-	s.recMu.Unlock()
+	defer s.recMu.Unlock()
+	err := s.startRecoveryLocked(replayRange{want, serverNext})
+	if err != nil && !s.recActive {
+		// The login gap was rejected before the first request.
+		s.met.seqMismatch.Inc()
+	}
 	return err
 }
 
 // startRecoveryLocked — recMu held.
-func (s *Session) startRecoveryLocked(from, to uint64) {
+func (s *Session) startRecoveryLocked(r replayRange) error {
+	if err := r.validate(s.nextSeq.Load(), s.cfg.MaxRecoverMessages); err != nil {
+		return err
+	}
 	s.sendBlocked.Store(true)
 	s.recActive = true
-	s.recFrom = from
-	s.recTo = to
+	s.pending = r
 	s.recRemaining = 0
 	s.recovered = make(chan struct{})
 	s.log.Warn("twime: recovering missed application messages",
-		moexlog.Int("from", int64(from)), moexlog.Int("to", int64(to)))
+		moexlog.Int("from", int64(r.first)), moexlog.Int("to", int64(r.next)))
+	return s.requestNextChunkLocked()
 }
 
 // requestNextChunkLocked — recMu held. Sends the next RetransmitRequest
 // or finishes recovery when the gap is closed.
 func (s *Session) requestNextChunkLocked() error {
-	if s.recFrom >= s.recTo {
+	if s.pending.first == s.pending.next {
 		s.finishRecoveryLocked()
 		return nil
 	}
-	count := s.recTo - s.recFrom
+	count := s.pending.next - s.pending.first
 	if count > MaxRetransmitCount {
 		count = MaxRetransmitCount
 	}
 	s.met.retransmitRq.Inc()
 	s.recRequest = RetransmitRequest{
 		Timestamp: TimestampOf(time.Now()),
-		FromSeqNo: s.recFrom,
+		FromSeqNo: s.pending.first,
 		Count:     uint32(count),
 	}
 	// recMu уже захвачен. Завершение сессии выполняет вызывающий после разблокировки.
@@ -500,17 +514,24 @@ func (s *Session) Progress() Progress {
 	return s.progress
 }
 
-// SequenceState samples progress and recovery under the same lock so
-// callers never see a completed recovery alongside a stale prefix.
+// SequenceState samples application progress, server position and recovery
+// together. The server position survives Done and may exceed Applied+1.
 func (s *Session) SequenceState() (Progress, uint64, bool) {
 	s.recMu.Lock()
 	defer s.recMu.Unlock()
 	return s.progress, s.nextSeq.Load(), s.recActive
 }
 
-// NextSeqNo is the live stream cursor. Only after Done is it the resume
-// point for Config.NextSeqNo, the first reply still requiring application.
-func (s *Session) NextSeqNo() uint64 { return s.nextSeq.Load() }
+// NextSeqNo retains the legacy live/retired contract. For an unambiguous
+// resume point use Progress().Applied + 1, including during recovery.
+func (s *Session) NextSeqNo() uint64 {
+	select {
+	case <-s.done:
+		return s.Progress().Applied + 1
+	default:
+		return s.nextSeq.Load()
+	}
+}
 
 // InitialNextSeqNo возвращает курсор именно из ответа на вход.
 func (s *Session) InitialNextSeqNo() uint64 { return s.initialNext }
@@ -818,18 +839,15 @@ func (s *Session) fail(err error) {
 		s.errMu.Lock()
 		s.err = err
 		s.errMu.Unlock()
-		if s.initialNext != 0 {
-			s.nextSeq.Store(s.progress.Applied + 1)
-		}
-		if s.recActive {
-			s.recActive = false
-			close(s.recovered)
-		}
 		// Close the socket first to interrupt a blocked Write. Publish Done
 		// only after its outcome has been counted. Keep recMu -> writeMu.
 		s.writeMu.Lock()
 		close(s.done)
 		s.writeMu.Unlock()
+		if s.recActive {
+			s.recActive = false
+			close(s.recovered)
+		}
 		s.recMu.Unlock()
 	})
 }
@@ -981,7 +999,7 @@ func (s *Session) deliver(f Frame) error {
 	if !f.Retransmitted {
 		return nil
 	}
-	s.recFrom++
+	s.pending.first++
 	s.recRemaining--
 	s.met.retransmitted.Inc()
 	if s.recRemaining == 0 {
@@ -1000,8 +1018,11 @@ func (s *Session) receiveLocked(f *Frame) error {
 		if s.recRemaining == 0 {
 			return fmt.Errorf("%w: application before retransmission header", ErrRecovery)
 		}
-		f.SeqNo, f.Retransmitted = s.recFrom, true
+		f.SeqNo, f.Retransmitted = s.pending.first, true
 	} else {
+		if s.cfg.historyOnly {
+			return fmt.Errorf("%w: live frame on history reader", ErrRecovery)
+		}
 		if s.cfg.Apply != nil {
 			s.sendBlocked.Store(true)
 		}
@@ -1052,16 +1073,16 @@ func (s *Session) onServerSequence(serverNext uint64) error {
 	default:
 	}
 	s.sendBlocked.Store(true)
-	if serverNext == NullUint64 || serverNext < cur || s.recActive {
+	if serverNext == NullUint64 || serverNext < cur {
 		return fmt.Errorf("%w: inconsistent server sequence", ErrRecovery)
 	}
-	gap := serverNext - cur
-	if s.cfg.MaxRecoverMessages < 0 || gap > uint64(s.cfg.MaxRecoverMessages) {
-		return fmt.Errorf("%w: gap %d over limit", ErrRecovery, gap)
-	}
+	// Retain the high-water mark for reconnect without extending the
+	// pending interval or acknowledging any part of the new gap.
 	s.nextSeq.Store(serverNext)
-	s.startRecoveryLocked(cur, serverNext)
-	return s.requestNextChunkLocked()
+	if s.recActive || s.cfg.historyOnly {
+		return fmt.Errorf("%w: server sequence changed during recovery", ErrRecovery)
+	}
+	return s.startRecoveryLocked(replayRange{cur, serverNext})
 }
 
 // keepaliveLoop sends a client heartbeat when nothing else has been sent

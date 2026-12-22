@@ -75,6 +75,9 @@ func TestRecoveryInvalidReply(t *testing.T) {
 			if s.Err() == nil || (name != "disconnect" && !errors.Is(s.Err(), twime.ErrRecovery)) || s.NextSeqNo() != want {
 				t.Fatalf("err=%v next=%d", s.Err(), s.NextSeqNo())
 			}
+			if p, server, active := s.SequenceState(); server != 7 || p.Applied+1 != want || active {
+				t.Fatalf("lost server or confirmed cursor: server=%d progress=%+v active=%v", server, p, active)
+			}
 			select {
 			case err := <-sent:
 				if err == nil {

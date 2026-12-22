@@ -107,6 +107,8 @@ session and retains the final state and `Err` after disconnect.
 | Received | Last complete numbered frame, including a short SBE root block |
 | Decoded | Last reply successfully decoded with the template decoder |
 | Applied | Contiguous prefix accepted by the owner and processed locally |
+| InitialNext | Server position from the login acknowledgement |
+| ServerNext | Highest valid server position observed, retained after disconnect |
 | Next | Next live number during the session, then Applied + 1 after disconnect |
 
 At fresh login the starting prefix is the gateway's initial next number
@@ -149,6 +151,74 @@ For a socket-free integration test use `twimetest.NewPipe(t)`, configure
 [the downstream example](../forts/twimetest/managed_test.go) for a missed
 execution followed by normal trading through this same connection.
 
+## Reconciliation from a checkpoint
+
+Keep the server position and the owner's confirmation separately. A server
+position of 1001 means 1000 numbered replies starting at 1. The SDK limits
+each recovery interval to 1000 replies in blocks of at most 10.
+`MaxRecoverMessages` can lower this limit. A negative value disables replay.
+The limit applies before any request is sent. No automatic tail is substituted.
+
+| Value | Meaning |
+| --- | --- |
+| `PreviousServerNext` | Last observed server position saved with the checkpoint, including any unfinished gap |
+| `ConfirmedNext` | First number outside the independently confirmed prefix |
+| `ServerNext` | Expected server position matched against the new login |
+| `[First, Next)` | Exact range read for comparison, with a hash for every number |
+
+For example, after a disconnect with server position 1002 and a confirmed
+first reply, read [2, 1002). Without a verified checkpoint the full range
+[1, 1002) fails. A checkpoint at 1002 needs no retransmission. An empty
+certification history still fails. The last-five certification sample cannot
+be restored, even when it happens to contain every reply.
+
+1. Keep admission closed. Obtain a durable `forts.TWIMECheckpoint` for one
+   trading session, account, symbol and security ID. Supply the signed opening
+   quantity and average entry price at the boundary, plus the unique 7019
+   reports already included for this session. A flat position has a zero
+   average price. Retain the old checkpoint until the replacement is durable.
+2. Use a separate guarded journal and the designated test Recovery tunnel.
+   Call `forts.ReadTWIMEHistoryFrom(ctx, cfg, serverNext, checkpoint, verify)`.
+   The verifier must check the saved boundary and position against independent
+   records for the same environment and login, match each numbered event
+   against the owner's journal and confirm the resulting position. It receives
+   owned copies, including system events and empty-book notifications.
+   Verify account ownership independently and resolve the instrument of each
+   cancellation and replacement from the original order. For a `mass-cancel`
+   summary (7007), look up the original request by `ClientID` to establish
+   the account, session and requested scope. The reply carries no session
+   or instrument. Both fields remain zero. `TotalAffectedOrders` may be
+   zero and does not identify individual cancellations. The legacy
+   `OrderEvents()` still rejects a history containing this unscoped summary.
+   Return an error on ambiguity. Verification must have no publication
+   side effects.
+3. Configure the matching trading client, guarded journal, security mapping,
+   send guard and any managed application callback before restore. Call
+   `client.RestoreTWIMEExecutions(history, symbol, session)` on the fresh client.
+   Only a successful checkpoint restore installs the opening position plus
+   unique subsequent fills and sets the resume point to `history.Next`.
+   Realized P&L covers the replay interval. The legacy full-history operation
+   starts flat and leaves the working cursor alone. Neither operation restores
+   open orders, grants trading permission or persists the owner's state.
+
+Reject a backward server position, any change during the read, incomplete
+blocks or failed verification. After disconnect, take one snapshot with
+`state := client.TWIMEState()`. Save `state.ServerNext` as
+`TWIMECheckpoint.PreviousServerNext` and use `state.Applied + 1` for
+`ConfirmedNext` only after independently confirming that prefix.
+Reconnecting the same client carries both positions automatically.
+Even if the gap exceeds the limit at login, a validated acknowledgement
+can raise `ServerNext` without advancing `Next` or `Applied`.
+If a heartbeat advances from 9 to 12 during replay, the session stops.
+The resume point stays at the first unconfirmed reply and a subsequent
+login at 10 fails. A number alone cannot identify a new session that has
+already reused or exceeded a previous sequence number.
+
+FloodReject (5007), SessionReject (5008) and BusinessMessageReject (5009)
+are unnumbered. Even exact coverage cannot establish acceptance, rejection
+or non-transmission of a missing request. Retain uncertain IDs and exposure
+until independent reconciliation. Never retry because a reply is absent.
+
 ## Rollback
 
 Stop submissions, close the session and preserve the journal, owner state,
@@ -158,3 +228,7 @@ before resuming. To restore automatic delivery create a fresh client without
 rebuild against the previous revision. A fresh client does not inherit the
 old cursor, execution identities or reservations. Keep admission closed until
 the reconciled state and the owner's send restrictions have been restored.
+When removing checkpoint support, preserve both cursors and the opening
+position. Only use the legacy full-history restore if the entire interval
+fits and the opening position is independently verified flat. Otherwise
+keep the route blocked. Never pass a suffix to a full-history consumer.
