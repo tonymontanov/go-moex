@@ -95,6 +95,7 @@ type feedState struct {
 	pending      map[uint32][]byte
 	minPend      uint32 // smallest key in pending (0 when empty).
 	timer        *time.Timer
+	replayWindow *replayWindow
 	replayCtx    context.Context
 	replayCancel context.CancelFunc
 }
@@ -153,6 +154,14 @@ func (s *BookSession) feedAcceptLocked(buf []byte) {
 		return
 	}
 	var seq = h.MsgSeqNum
+	if w := f.replayWindow; w != nil && seq >= w.left && seq <= w.right {
+		if prev, seen := w.udp[seq]; !seen {
+			w.udp[seq] = bytes.Clone(buf)
+		} else if !bytes.Equal(prev, buf) {
+			// A later matching copy cannot resolve a known disagreement.
+			w.udp[seq] = nil
+		}
+	}
 	if !f.have {
 		f.have, f.expected = true, seq
 		s.lossThrough = max(s.lossThrough, seq-1)
@@ -169,6 +178,9 @@ func (s *BookSession) feedAcceptLocked(buf []byte) {
 		s.feedDrainLocked()
 	case seq < f.expected:
 		var prev = f.copies.get(seq)
+		if prev == nil && f.replayWindow != nil {
+			prev = f.replayWindow.udp[seq]
+		}
 		if prev == nil && seq <= s.lossThrough {
 			// Outside the observed stream or already covered by recovery.
 			s.countDuplicateLocked()
@@ -266,7 +278,7 @@ func (s *BookSession) feedDrainLocked() {
 // Следующий разрыв может остаться в очереди даже без новых пакетов UDP.
 func (s *BookSession) armGapTimerLocked() {
 	f := &s.feed
-	if f.timer != nil || f.replayCtx != nil {
+	if f.timer != nil || f.replayCtx != nil || s.client != nil && s.cfg.Offline {
 		return
 	}
 	var timer *time.Timer
@@ -287,6 +299,19 @@ func (s *BookSession) onGapTimeoutLocked() {
 	var f *feedState = &s.feed
 	if len(f.pending) == 0 || f.minPend <= f.expected {
 		s.feedDrainLocked()
+		return
+	}
+	if s.client != nil {
+		if s.client.cfg.Replay == nil {
+			s.feedSkipGapLocked("no paired replay available")
+			return
+		}
+		ctx := s.runCtx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		run := s.client.prepareReplayLocked(ctx)
+		go run()
 		return
 	}
 	var beg, end uint32 = f.expected, f.minPend - 1
@@ -384,6 +409,7 @@ func (s *BookSession) feedResetLocked() {
 func (s *BookSession) stopRecoveryLocked() {
 	var f = &s.feed
 	clear(f.pending)
+	f.replayWindow = nil
 	f.minPend = 0
 	if f.timer != nil {
 		f.timer.Stop()

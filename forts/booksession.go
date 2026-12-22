@@ -144,6 +144,7 @@ type snapshotAssembler struct {
 }
 
 type instrumentBook struct {
+	meta        simbaBookMeta
 	id          int32
 	engine      *orderbook.Engine
 	state       BookState
@@ -159,6 +160,7 @@ type instrumentBook struct {
 
 // BookSession — see file doc.
 type BookSession struct {
+	client *SIMBAClient
 	cfg    BookSessionConfig
 	logger moex.Logger
 
@@ -252,6 +254,11 @@ func (s *BookSession) Subscribe(securityID int32) *orderbook.Engine {
 	if s.afterEmptyBook {
 		// The Incremental feed alone defines books after EmptyBook.
 		b.state = BookLive
+		if s.client != nil {
+			b.meta.generation = 1
+			b.meta.watermark = s.lossThrough
+			b.meta.sent = s.client.emptyBookTime
+		}
 		b.published = s.readinessLocked(b)
 	} else {
 		b.state = BookCollecting
@@ -304,7 +311,7 @@ func (s *BookSession) EndOfInput() {
 	if s.running.Load() {
 		return
 	}
-	var incomplete = s.tx.open || len(s.feed.pending) != 0 || s.feed.replayCtx != nil
+	var incomplete = len(s.feed.pending) != 0 || s.feed.replayCtx != nil
 	var through = s.feed.expected
 	for seq := range s.feed.pending {
 		through = max(through, seq)
@@ -313,6 +320,8 @@ func (s *BookSession) EndOfInput() {
 	s.discardPartialSnapshotsLocked()
 	if incomplete {
 		s.corruptLocked(through)
+	} else if s.tx.open {
+		s.corruptTransactionLocked(through)
 	}
 }
 
@@ -472,7 +481,7 @@ func (s *BookSession) processIncrementalLocked(p *simba.Packet, m simba.Message)
 			// A conflict can already be known farther ahead in the
 			// reorder queue. An earlier clear cannot cover that loss.
 			if seq >= s.lossThrough {
-				s.onEmptyBook()
+				s.onEmptyBook(h.SendingTime)
 			}
 		} else if inc.ExchangeTradingSessionID != 0 && inc.ExchangeTradingSessionID != simba.NullUint32 {
 			s.bindSessionLocked(inc.ExchangeTradingSessionID, seq)
@@ -480,7 +489,7 @@ func (s *BookSession) processIncrementalLocked(p *simba.Packet, m simba.Message)
 		return
 	}
 	if tx.open && (tx.header != inc || tx.version != p.Version() || tx.possDup != h.IsPossDup()) {
-		s.corruptLocked(seq)
+		s.corruptTransactionLocked(seq)
 		return
 	}
 	if inc.ExchangeTradingSessionID == simba.NullUint32 || inc.ExchangeTradingSessionID == 0 {
@@ -543,14 +552,14 @@ func (s *BookSession) processIncrementalLocked(p *simba.Packet, m simba.Message)
 		return
 	}
 	if len(tx.deltas) != 0 && !end {
-		s.corruptLocked(seq)
+		s.corruptTransactionLocked(seq)
 		return
 	}
 	// A generation change drops staged state. Retain the validated
 	// transaction as evidence for the new generation's RptSeq floors.
 	var deltas = tx.deltas
 	s.bindSessionLocked(inc.ExchangeTradingSessionID, seq)
-	s.commitTransactionLocked(seq, deltas)
+	s.commitTransactionLocked(seq, deltas, h.SendingTime, inc.TransactTime)
 }
 
 func (s *BookSession) bindSessionLocked(sessionID, seq uint32) {
@@ -562,7 +571,7 @@ func (s *BookSession) bindSessionLocked(sessionID, seq uint32) {
 	s.postGapHeartbeat = 0
 }
 
-func (s *BookSession) commitTransactionLocked(seq uint32, deltas []bufferedDelta) {
+func (s *BookSession) commitTransactionLocked(seq uint32, deltas []bufferedDelta, sent, txTime uint64) {
 	var tx = &s.tx
 	for i := range deltas {
 		var d = &deltas[i]
@@ -579,18 +588,26 @@ func (s *BookSession) commitTransactionLocked(seq uint32, deltas []bufferedDelta
 		if b.state == BookLive {
 			if err := s.applyLocked(b, d); err == nil {
 				if !d.filtered() {
+					if s.client != nil {
+						b.meta.sent, b.meta.tx = sent, txTime
+					}
 					s.markChanged(b)
 				}
 				continue
 			} else if !errors.Is(err, orderbook.ErrSequenceGap) || b.changed {
 				s.invalidateBookLocked(b, seq)
+				b.meta.reason = "invalid_update"
 				b.minRpt = max(b.minRpt, d.rpt)
 				continue
 			}
 			// A newer snapshot can bridge the missing RptSeq before d.
 			s.invalidateBookLocked(b, tx.first-1)
+			b.meta.reason = "rpt_gap"
 		}
 		d.first, d.msgSeq = tx.first, seq
+		if s.client != nil && !d.filtered() {
+			b.meta.pendingSeq, b.meta.pendingSent, b.meta.pendingTx = seq, sent, txTime
+		}
 		s.bufferLocked(b, *d)
 	}
 	s.discardTransactionLocked()
@@ -631,7 +648,7 @@ func (s *BookSession) armTailTimerLocked() {
 			s.armTailTimerLocked()
 			return
 		}
-		s.corruptLocked(s.feed.expected)
+		s.corruptTransactionLocked(s.feed.expected)
 	})
 }
 
@@ -703,11 +720,13 @@ func (s *BookSession) clearRptFloorsLocked() {
 
 func (s *BookSession) invalidateBookLocked(b *instrumentBook, through uint32) {
 	b.through = through
+	b.meta.reason = "feed_loss"
 	b.retainFloors(b.pending)
 	if last, ok := b.engine.LastSeq(); ok {
 		b.minRpt = max(b.minRpt, uint32(last))
 	}
 	b.pending = b.pending[:0]
+	b.meta.pendingSeq = 0
 	b.asm = snapshotAssembler{}
 	b.lossChecked = false
 	if b.state == BookLive {
@@ -718,6 +737,15 @@ func (s *BookSession) invalidateBookLocked(b *instrumentBook, through uint32) {
 		s.collecting++
 		s.markChanged(b)
 		s.ensureSnapshotListenerLocked()
+	}
+}
+
+func (s *BookSession) corruptTransactionLocked(through uint32) {
+	s.corruptLocked(through)
+	if s.client != nil {
+		for _, b := range s.books {
+			b.meta.reason = "incomplete_transaction"
+		}
 	}
 }
 
@@ -742,11 +770,14 @@ func (s *BookSession) invalidateFeedLocked(through uint32) {
 }
 
 func (s *BookSession) toLiveLocked(b *instrumentBook) {
+	b.meta.generation++
+	b.meta.reason = ""
 	if b.state == BookCollecting {
 		b.state = BookLive
 		s.collecting--
 	}
 	b.pending = b.pending[:0]
+	b.meta.pendingSeq = 0
 	b.asm = snapshotAssembler{}
 	b.repair = false
 	s.markChanged(b)
@@ -785,13 +816,17 @@ func (s *BookSession) clearLossWindowLocked() {
 	}
 }
 
-func (s *BookSession) onEmptyBook() {
+func (s *BookSession) onEmptyBook(sent uint64) {
 	s.clearLossWindowLocked()
 	s.stats.EmptyBooks++
 	s.afterEmptyBook = true
+	if s.client != nil {
+		s.client.emptyBookTime = sent
+	}
 	for _, b := range s.books {
 		b.engine.Clear()
 		b.through, b.minRpt = s.lastPacketLocked(), 0
+		b.meta.sent, b.meta.tx, b.meta.watermark = sent, 0, b.through
 		s.toLiveLocked(b)
 	}
 	s.notifyChangedLocked()
@@ -926,7 +961,8 @@ func (s *BookSession) handleSnapshotLocked(buf []byte) {
 		return
 	}
 	var b = s.books[v.SecurityID]
-	if b == nil || b.state != BookCollecting {
+	var confirmingSession = s.client != nil && s.afterEmptyBook && s.sessionID == 0
+	if b == nil || b.state != BookCollecting && !confirmingSession {
 		return
 	}
 	var a = &b.asm
@@ -985,6 +1021,15 @@ func (s *BookSession) completeSnapshotLocked(b *instrumentBook) {
 		s.stats.SnapshotsDeferred++
 		return
 	}
+	if b.state == BookLive {
+		// EmptyBook names the clearing event. A covering empty snapshot
+		// can confirm the session that follows it. Keep the clear as the
+		// base: its rebroadcast may still start at RptSeq zero.
+		if a.startTime >= s.client.emptyBookTime && len(a.entries) == 0 {
+			s.bindSessionLocked(a.session, a.L)
+		}
+		return
+	}
 	// Only a covering, complete snapshot taken after a sessionless
 	// post-loss heartbeat can replace the missing clearing boundary.
 	// An explicit incremental session or an accepted snapshot closes it.
@@ -1041,6 +1086,10 @@ func (s *BookSession) completeSnapshotLocked(b *instrumentBook) {
 	s.sessionID = a.session
 	s.postGapHeartbeat = 0
 	b.through = a.L
+	b.meta.sent, b.meta.tx, b.meta.watermark = a.startTime, 0, a.L
+	if b.meta.pendingSeq > a.L {
+		b.meta.sent, b.meta.tx = max(a.startTime, b.meta.pendingSent), b.meta.pendingTx
+	}
 	b.lossChecked = true
 	if b.repair {
 		s.stats.SnapshotRepairs++

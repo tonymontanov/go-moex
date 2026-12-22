@@ -3,6 +3,7 @@ package forts
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/tonymontanov/go-moex/internal/simba"
@@ -34,6 +35,12 @@ func (r *fixtureReplayer) Replay(ctx context.Context, beg, end uint32, h func([]
 // bugs the snapshot oracle (which only looks at cycle boundaries) could
 // miss.
 func TestFeedReplayedPacketRestoresExactBook(t *testing.T) {
+	// Comparing thousands of orders under the race detector must not
+	// advance the simulated exchange clock between packet deliveries.
+	synctest.Test(t, replayedPacketRestoresExactBook)
+}
+
+func replayedPacketRestoresExactBook(t *testing.T) {
 	var inc, snap = loadFixture(t, "main-session-2instr.pcap.gz")
 	var secs []int32 = []int32{7299709, 3416766}
 

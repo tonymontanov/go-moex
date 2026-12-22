@@ -2,6 +2,7 @@ package forts
 
 import (
 	"encoding/binary"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -18,8 +19,8 @@ func TestSharedReplayBudget(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if _, e = reserveReplay(dir, now); e == nil {
-		t.Fatal("две пары одновременно")
+	if _, e = reserveReplay(dir, now); !errors.Is(e, ErrReplayBusy) {
+		t.Fatalf("want busy for simultaneous replay pairs, got %v", e)
 	}
 	f.Close()
 	raw := make([]byte, 4000)

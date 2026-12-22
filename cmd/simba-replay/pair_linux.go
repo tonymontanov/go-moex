@@ -4,9 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/tonymontanov/go-moex/forts"
 	"os"
 	"strconv"
+
+	"github.com/tonymontanov/go-moex/forts"
 )
 
 // Сервис на выделенном приёмнике принимает только полигон и номера.
@@ -22,7 +23,7 @@ func pair(args []string) error {
 	if e != nil {
 		return e
 	}
-	v, e := forts.ReplayTestRange(context.Background(), args[0], os.Getenv("CORE_SPECTRA_REPLAY_DIR"), uint32(a), uint32(b))
+	v, e := forts.SpectraTestReplay(args[0], os.Getenv("CORE_SPECTRA_REPLAY_DIR")).Range(context.Background(), uint32(a), uint32(b))
 	if errors.Is(e, forts.ErrReplayBusy) {
 		return json.NewEncoder(os.Stdout).Encode("busy")
 	}

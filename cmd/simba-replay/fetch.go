@@ -14,7 +14,6 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"sync"
 	"time"
 
 	"github.com/tonymontanov/go-moex/forts"
@@ -25,7 +24,7 @@ import (
 type replayGap struct {
 	snapshot          uint64
 	seq, end, session uint32
-	from, to          uint64
+	to                uint64
 	boundaries        [2][]byte
 }
 
@@ -85,8 +84,12 @@ func fetch(args []string) error {
 	if !ranged {
 		*end = *seq
 	}
-	if *end < *seq || *end >= math.MaxUint32 || *end-*seq >= 64 || ranged && !*verifyRange {
-		return errors.New("интервал требует -verify-range и от 1 до 64 пропущенных номеров с соседями")
+	limit := uint64(forts.MaxSIMBAGap)
+	if *batch {
+		limit = 500000
+	}
+	if *end < *seq || *end >= math.MaxUint32 || *end-*seq >= limit || ranged && !*verifyRange {
+		return errors.New("интервал требует -verify-range, для нескольких разрывов нужен -batch")
 	}
 	var inside map[uint32][]byte
 	if *batch {
@@ -119,31 +122,14 @@ func fetch(args []string) error {
 			return e
 		}
 	}
-	release, e := forts.ReserveReplayPair(budget)
-	if e != nil {
-		return e
-	}
-	defer release()
-	var p [][]byte
-	var perr error
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() { defer wg.Done(); p, perr = gap.request(a, dial) }()
-	q, qerr := gap.request(b, dial)
-	wg.Wait()
-	if err := errors.Join(perr, qerr); err != nil {
+	source := forts.NewSIMBAReplay(a, b, dial, budget)
+	pair, err := gap.fetchFrom(context.Background(), source, *verifyRange, inside)
+	if err != nil {
 		return err
 	}
-	for i := range p {
-		if udp := inside[gap.seq+uint32(i)]; udp != nil && !bytes.Equal(udp, p[i]) {
-			return errors.New("Replay расходится с UDP внутри интервала")
-		}
-		if !bytes.Equal(p[i], q[i]) {
-			return errors.New("серверы вернули разные пакеты")
-		}
-	}
+	p, q := pair[0], pair[1]
 	now := time.Now().UTC()
-	if now.UnixNano() < int64(binary.LittleEndian.Uint64(p[len(p)-1][8:])) || (*verifyRange && now.UnixNano() < int64(gap.to)) {
+	if now.UnixNano() < int64(binary.LittleEndian.Uint64(p[len(p)-1][8:])) || now.UnixNano() < int64(gap.to) {
 		return errors.New("время подтверждения раньше времени пакета")
 	}
 
@@ -175,6 +161,29 @@ func fetch(args []string) error {
 		}
 	}
 	return os.Rename(stage, *out)
+}
+
+func (gap replayGap) fetchFrom(ctx context.Context, source forts.SIMBAReplay, verifyRange bool, inside map[uint32][]byte) ([2][][]byte, error) {
+	if verifyRange && gap.snapshot == 0 {
+		return source.Repair(ctx, gap.session, gap.boundaries[0], gap.boundaries[1], inside)
+	}
+	last := gap.end
+	if gap.snapshot != 0 {
+		last++
+	}
+	pair, err := source.Range(ctx, gap.seq, last)
+	if err != nil {
+		return [2][][]byte{}, err
+	}
+	if gap.snapshot != 0 {
+		_, err = gap.checkPrefix(pair[0])
+	} else {
+		err = forts.VerifySIMBAInterior(gap.session, gap.boundaries[0], gap.boundaries[1], nil, pair)
+	}
+	if err != nil {
+		return [2][][]byte{}, err
+	}
+	return pair, nil
 }
 
 func findReplayGap(r io.Reader, seq uint32, verifyRange bool) (replayGap, error) {
@@ -241,7 +250,7 @@ func scanBatch(r io.Reader, group byte, seq, end uint32, verifyRange, ranged boo
 	// В режиме интервала оба сервера подтверждают обе границы,
 	// даже если разные линии потеряли разных соседей.
 	selected := neighbors[0]
-	var bounds [2][]byte
+
 	if ranged {
 		for i := range selected {
 			if selected[i] == nil {
@@ -264,9 +273,7 @@ func scanBatch(r io.Reader, group byte, seq, end uint32, verifyRange, ranged boo
 			}
 		}
 	}
-	if verifyRange {
-		bounds = selected
-	}
+
 	var stamps [2]uint64
 	var session uint32
 	for i, num := range []uint32{seq - 1, end + 1} {
@@ -280,97 +287,9 @@ func scanBatch(r io.Reader, group byte, seq, end uint32, verifyRange, ranged boo
 		}
 		session, stamps[i] = sid, stamp
 	}
-	return replayGap{seq: seq, end: end, session: session, from: stamps[0], to: stamps[1], boundaries: bounds}, nil
+	return replayGap{seq: seq, end: end, session: session, to: stamps[1], boundaries: selected}, nil
 }
 
 func orderLogIdentity(raw []byte, seq uint32) (uint32, uint64, error) {
-	p, err := simba.ParsePacket(raw, simba.SchemaVersion10)
-	if err != nil {
-		return 0, 0, err
-	}
-	inc, ok := p.Incremental()
-	h := p.Header()
-	if !ok || inc.ExchangeTradingSessionID == 0 || inc.ExchangeTradingSessionID == simba.NullUint32 || h.MsgSeqNum != seq || h.SendingTime == 0 || h.SendingTime > math.MaxInt64 {
-		return 0, 0, errors.New("неподходящий номер, сессия или время инкрементального пакета")
-	}
-	for count := 0; ; count++ {
-		msg, has, err := p.Next()
-		if err != nil {
-			return 0, 0, err
-		}
-		if !has {
-			if count == 0 {
-				return 0, 0, errors.New("пакет не содержит сообщений")
-			}
-			return inc.ExchangeTradingSessionID, h.SendingTime, nil
-		}
-		if msg.Header.SchemaID != simba.SchemaID || msg.Header.Version != simba.SchemaVersion10 {
-			return 0, 0, simba.ErrSchemaVersion
-		}
-		size := int(msg.Header.BlockLength)
-		valid := false
-		switch msg.Kind {
-		case simba.KindHeartbeat:
-			valid = size == 0
-		case simba.KindSequenceReset, simba.KindEmptyBook:
-			valid = size == 4 && count == 0 && len(raw) == 40
-		case simba.KindBestPrices:
-			_, decoded := msg.BestPrices()
-			valid = size == 0 && decoded && binary.LittleEndian.Uint16(msg.Body()) == 36
-		case simba.KindOrderUpdate, simba.KindOrderExecution:
-			want := 50
-			if msg.Kind == simba.KindOrderExecution {
-				want = 74
-			}
-			body := msg.Body()
-			valid = size == want && body[size-2] <= 2 && (body[size-1] == '0' || body[size-1] == '1')
-		}
-		if !valid {
-			return 0, 0, errors.New("некорректное сообщение ORDERS-LOG v10")
-		}
-	}
-}
-
-func (gap replayGap) request(addr netip.AddrPort, dial *net.Dialer) ([][]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	client := simba.ReplayClient{Dialer: dial, Addr: addr.String(), Version: simba.SchemaVersion10}
-	first, last := gap.seq, gap.end
-	if gap.snapshot != 0 {
-		last++
-	} else if gap.boundaries[0] != nil {
-		first--
-		last++
-	}
-	var packets [][]byte
-	res, err := client.Replay(ctx, first, last, func(buf []byte) {
-		if len(packets) < int(last-first+1) {
-			packets = append(packets, bytes.Clone(buf))
-		}
-	})
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", addr, err)
-	}
-	if res.Packets != int(last-first+1) || res.FirstSeq != first || res.LastSeq != last || len(packets) != res.Packets {
-		return nil, fmt.Errorf("%s: неверный диапазон ответа", addr)
-	}
-	if gap.snapshot != 0 {
-		return gap.checkPrefix(packets)
-	}
-	if gap.boundaries[0] != nil && (!bytes.Equal(packets[0], gap.boundaries[0]) || !bytes.Equal(packets[len(packets)-1], gap.boundaries[1])) {
-		return nil, fmt.Errorf("%s: границы Replay не совпадают с UDP", addr)
-	}
-	packets = packets[gap.seq-first : gap.end-first+1]
-	prev := gap.from
-	for i, packet := range packets {
-		sid, stamp, err := orderLogIdentity(packet, gap.seq+uint32(i))
-		if err != nil {
-			return nil, fmt.Errorf("%s: %w", addr, err)
-		}
-		if sid != gap.session || stamp < prev || stamp > gap.to {
-			return nil, fmt.Errorf("%s: сессия или время вне архивного пропуска", addr)
-		}
-		prev = stamp
-	}
-	return packets, nil
+	return simba.OrderLogIdentity(raw, seq)
 }

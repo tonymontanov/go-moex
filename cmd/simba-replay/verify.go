@@ -5,6 +5,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/tonymontanov/go-moex/forts"
 	"github.com/tonymontanov/go-moex/internal/pcap"
 	"github.com/tonymontanov/go-moex/internal/simba"
 )
@@ -108,6 +109,21 @@ func (b refBook) apply(m *incMsg, st *applyStats, lastRpt *uint32, haveRpt *bool
 		*lastRpt, *haveRpt = m.rpt, true
 	}
 	st.applied++
+	b.applyOrder(m, st)
+}
+
+// Keep the raw reference and its sequence statistics intact. A NonQuote
+// update can reuse a quoted ID, so filtering just the final levels loses
+// information. Project the entire stream instead.
+func (b refBook) applyQuote(m *incMsg) {
+	if m.clear {
+		clear(b)
+	} else if m.flags&mdFlagNonQuote == 0 {
+		b.applyOrder(m, &applyStats{})
+	}
+}
+
+func (b refBook) applyOrder(m *incMsg, st *applyStats) {
 	if m.exec {
 		if m.px == simba.NullDecimalMantissa {
 			st.technical++
@@ -187,6 +203,7 @@ type instrument struct {
 	id      int32
 	lazy    refBook
 	live    refBook
+	quoted  refBook
 	synced  bool
 	pending []incMsg
 	asm     *snapAsm
@@ -209,11 +226,13 @@ type instrument struct {
 }
 
 type verifyState struct {
-	opts      runOptions
-	inc, snap *channel
-	incSeqNow uint32
-	instr     map[int32]*instrument
-	order     []int32 // instrument ids in first-seen order (for -max-instruments).
+	client                                            *forts.SIMBAClient
+	clientChecks, clientUnavailable, clientMismatches int
+	opts                                              runOptions
+	inc, snap                                         *channel
+	incSeqNow                                         uint32
+	instr                                             map[int32]*instrument
+	order                                             []int32 // instrument ids in first-seen order (for -max-instruments).
 
 	emptyBooks, seqResets int
 	firstIncSeq           uint32 // first Incremental MsgSeqNum in the capture.
@@ -236,28 +255,47 @@ func runVerify(rd *pcap.Reader, opts runOptions) error {
 		return err
 	}
 	vs.report()
+	if vs.clientMismatches != 0 {
+		return fmt.Errorf("SIMBA client differs from reference at %d transaction ends", vs.clientMismatches)
+	}
 	return nil
 }
 
 // verifyCapture runs the oracle and returns its state (tests assert on it).
 func verifyCapture(rd *pcap.Reader, opts runOptions) (*verifyState, error) {
 	var vs *verifyState = &verifyState{
+		client:     forts.NewSIMBAClient(forts.SIMBAClientConfig{Offline: true}),
 		opts:       opts,
 		inc:        newChannel("incremental " + opts.inc),
 		snap:       newChannel("snapshot " + opts.snap),
 		instr:      make(map[int32]*instrument),
 		eotPending: make(map[int32]struct{}),
 	}
+	defer vs.client.EndOfInput()
 	var err error = forEachPacket(rd, opts.maxPackets, func(pkt pcap.Packet) error {
 		if vs.firstTS.IsZero() {
 			vs.firstTS = pkt.TS
 		}
 		vs.lastTS = pkt.TS
+		var channel forts.SIMBAChannel
+		var eot bool
 		switch addrOf(pkt) {
 		case opts.inc:
-			vs.onIncremental(pkt)
+			channel = forts.SIMBAOrderLog
+			eot = vs.onIncremental(pkt)
 		case opts.snap:
+			channel = forts.SIMBAOrdersSnapshot
 			vs.onSnapshot(pkt)
+		default:
+			return nil
+		}
+		// The reference pass discovers subscriptions before this packet
+		// enters the SDK. It remains an independent oracle on filtered PCAPs.
+		if err := vs.client.HandlePacket(forts.SIMBAPacket{Channel: channel, Line: 'A', Received: pkt.TS, Data: pkt.Payload}); err != nil {
+			return err
+		}
+		if eot {
+			vs.checkBestPrices(pkt)
 		}
 		return nil
 	})
@@ -288,17 +326,18 @@ func (vs *verifyState) get(sec int32) *instrument {
 		if vs.opts.maxInstr > 0 && len(vs.instr) >= vs.opts.maxInstr {
 			return nil
 		}
-		in = &instrument{id: sec, lazy: make(refBook), live: make(refBook)}
+		in = &instrument{id: sec, lazy: make(refBook), live: make(refBook), quoted: make(refBook)}
 		// After an EmptyBook the Incremental feed alone defines every book
 		// (spec §4.2.8): an instrument first seen now starts synced-empty.
 		in.synced = vs.afterEmptyBook
+		vs.client.Subscribe(sec)
 		vs.instr[sec] = in
 		vs.order = append(vs.order, sec)
 	}
 	return in
 }
 
-func (vs *verifyState) onIncremental(pkt pcap.Packet) {
+func (vs *verifyState) onIncremental(pkt pcap.Packet) bool {
 	var seq uint32
 	var eot bool
 	var info simba.PacketInfo
@@ -350,6 +389,7 @@ func (vs *verifyState) onIncremental(pkt pcap.Packet) {
 			for _, in := range vs.instr {
 				in.lazy = make(refBook)
 				in.live = make(refBook)
+				clear(in.quoted)
 				in.pending = in.pending[:0]
 				in.synced = false
 				in.asm = nil
@@ -359,16 +399,14 @@ func (vs *verifyState) onIncremental(pkt pcap.Packet) {
 	})
 	if err != nil {
 		vs.inc.walkErrors++
-		return
+		return false
 	}
 	if vs.firstIncSeq == 0 {
 		vs.firstIncSeq = info.Header.MsgSeqNum
 	}
 	vs.inc.observe(info.Header.MsgSeqNum, pkt.TS)
 	vs.incSeqNow = info.Header.MsgSeqNum
-	if eot {
-		vs.checkBestPrices(pkt)
-	}
+	return eot
 }
 
 func (vs *verifyState) push(sec int32, m incMsg) {
@@ -382,6 +420,7 @@ func (vs *verifyState) push(sec int32, m incMsg) {
 	}
 	if in.synced {
 		in.live.apply(&m, &in.liveStats, &in.liveRpt, &in.liveHave)
+		in.quoted.applyQuote(&m)
 	}
 }
 
@@ -404,6 +443,21 @@ func (vs *verifyState) checkBestPrices(pkt pcap.Packet) {
 		var haveBid, haveAsk bool
 		bidPx, bidSize, haveBid = in.live.best(simba.MDEntryTypeBid)
 		askPx, askSize, haveAsk = in.live.best(simba.MDEntryTypeOffer)
+		v := vs.client.Snapshot(sec, pkt.TS)
+		if !v.Valid || v.Packet != vs.incSeqNow {
+			vs.clientUnavailable++
+			if vs.opts.verbose {
+				fmt.Printf("[SIMBA unavailable] sec=%d packet=%d reason=%s\n", sec, vs.incSeqNow, v.Reason)
+			}
+		} else {
+			vs.clientChecks++
+			bid, bids, hasBid := in.quoted.best(simba.MDEntryTypeBid)
+			ask, asks, hasAsk := in.quoted.best(simba.MDEntryTypeOffer)
+			if v.HasBid != hasBid || v.HasAsk != hasAsk || v.Bid != bid || v.Ask != ask || v.BidSize != bids || v.AskSize != asks ||
+				v.HasRptSeq != (in.liveHave && in.liveRpt != 0) || v.RptSeq != in.liveRpt {
+				vs.clientMismatches++
+			}
+		}
 		var expBid bool = exp.bidPx != simba.NullDecimalMantissa
 		var expAsk bool = exp.askPx != simba.NullDecimalMantissa
 		var ok bool = (haveBid == expBid) && (haveAsk == expAsk)
@@ -489,7 +543,8 @@ func (vs *verifyState) completeSnapshot(in *instrument, a *snapAsm, pkt pcap.Pac
 			vs.deferredSyncs++
 			return
 		}
-		in.lazy = bookFromEntries(a.entries)
+		in.lazy = bookFromEntries(a.entries, false)
+		in.quoted = bookFromEntries(a.entries, true)
 		in.lazyRpt, in.lazyHave = a.rpt, true
 		var first bool = true
 		var kept int
@@ -504,6 +559,7 @@ func (vs *verifyState) completeSnapshot(in *instrument, a *snapAsm, pkt pcap.Pac
 				}
 			}
 			in.lazy.apply(&m, &in.lazyStats, &in.lazyRpt, &in.lazyHave)
+			in.quoted.applyQuote(&m)
 			kept++
 		}
 		in.pending = in.pending[:0]
@@ -526,7 +582,7 @@ func (vs *verifyState) completeSnapshot(in *instrument, a *snapAsm, pkt pcap.Pac
 		in.rptMism++
 	}
 	var missing, extra, differ []int64
-	var want refBook = bookFromEntries(a.entries)
+	var want refBook = bookFromEntries(a.entries, false)
 	for id, w := range want {
 		var got refOrder
 		var ok bool
@@ -574,18 +630,23 @@ func (vs *verifyState) completeSnapshot(in *instrument, a *snapAsm, pkt pcap.Pac
 	}
 	// Resync from the snapshot so one divergence does not cascade.
 	in.lazy = want
+	in.quoted = bookFromEntries(a.entries, true)
 	in.lazyRpt, in.lazyHave = a.rpt, true
 	for k := range in.pending {
 		in.lazy.apply(&in.pending[k], &in.lazyStats, &in.lazyRpt, &in.lazyHave)
+		in.quoted.applyQuote(&in.pending[k])
 	}
 	in.pending = in.pending[:0]
 	in.live = in.lazy.clone()
 	in.liveRpt, in.liveHave = in.lazyRpt, in.lazyHave
 }
 
-func bookFromEntries(entries []refEntry) refBook {
+func bookFromEntries(entries []refEntry, quotesOnly bool) refBook {
 	var b refBook = make(refBook, len(entries))
 	for _, e := range entries {
+		if quotesOnly && e.nq {
+			continue
+		}
 		b[e.id] = refOrder{side: e.side, px: e.px, size: e.size}
 	}
 	return b
@@ -631,6 +692,7 @@ func (vs *verifyState) report() {
 			pendingMax = in.pendingMax
 		}
 	}
+	fmt.Printf("SIMBA client vs reference: checks=%d mismatches=%d unavailable=%d\n", vs.clientChecks, vs.clientMismatches, vs.clientUnavailable)
 	fmt.Println("\n== reference model ==")
 	fmt.Printf("instruments: seen=%d synced=%d with_compares=%d   resting orders in live books at end=%d   max pending per instrument=%d\n", total, synced, withCompares, snapOrders, pendingMax)
 	fmt.Printf("snapshot oracle: compares=%d mismatches=%d (instruments affected=%d)   snapshot.RptSeq != book RptSeq at L: %d   first-after-sync RptSeq gaps: %d\n",
