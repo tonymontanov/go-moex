@@ -39,8 +39,11 @@ after the root block (five groups, then two var-data fields).
 package simba
 
 import (
+	"bytes"
 	"encoding/binary"
 	"math"
+	"strconv"
+	"time"
 )
 
 // Null sentinels of the optional scalar types that do not declare an
@@ -181,6 +184,33 @@ func (m Message) SecurityDefinitionView() (SecurityDefinitionView, bool) {
 	v.quotes = vd
 	v.ok = true
 	return v, true
+}
+
+// OwnedSecurityDefinition retains a complete definition beyond the packet
+// callback. The ordinary view remains allocation-free and prefix tolerant.
+func (m Message) OwnedSecurityDefinition() (SecurityDefinitionView, bool) {
+	if m.Kind != KindSecurityDefinition {
+		return SecurityDefinitionView{}, false
+	}
+	m.body = bytes.Clone(m.body)
+	v, ok := m.SecurityDefinitionView()
+	if !ok || !v.has(310+v.lay.tailShift, 8) ||
+		v.lay.version != SchemaVersion8 && !v.has(334+v.lay.tailShift, 8) {
+		return SecurityDefinitionView{}, false
+	}
+	for i, size := range [...]int{33, 37, 33, 35, 16} {
+		if v.groups[i].n != 0 && v.groups[i].blockLen < size {
+			return SecurityDefinitionView{}, false
+		}
+	}
+	return v, true
+}
+
+// Equal compares the entire definition, including nulls and repeating
+// groups, independently of packet sequence numbers and timestamps.
+func (v SecurityDefinitionView) Equal(other SecurityDefinitionView) bool {
+	return v.ok && other.ok && v.lay.version == other.lay.version &&
+		v.root == other.root && bytes.Equal(v.body, other.body)
 }
 
 func varDataAt(body []byte, off int) ([]byte, int, bool) {
@@ -494,6 +524,37 @@ func (v SecurityDefinitionView) Event(i int) EventEntry {
 	e.EventDate = binary.LittleEndian.Uint32(b[4:8])
 	e.EventTime = binary.LittleEndian.Uint64(b[8:16])
 	return e
+}
+
+// FuturesDates requires one last-trade event (7) and one clearing event
+// (101). Only the exact-time flag authorizes using the raw EventTime.
+// Neither the calendar date nor MaturityTime supplies a missing instant.
+func (v SecurityDefinitionView) FuturesDates() (lastTrade, clearing uint32, expiration uint64, ok bool) {
+	const exactTime = 0x80000
+	for i := 0; i < v.EventsLen(); i++ {
+		e := v.Event(i)
+		if e.EventType != 7 && e.EventType != 101 {
+			continue
+		}
+		if _, err := time.Parse("20060102", strconv.FormatUint(uint64(e.EventDate), 10)); err != nil {
+			return 0, 0, 0, false
+		}
+		if e.EventType == 7 {
+			if lastTrade != 0 {
+				return 0, 0, 0, false
+			}
+			lastTrade = e.EventDate
+			continue
+		}
+		if clearing != 0 {
+			return 0, 0, 0, false
+		}
+		clearing = e.EventDate
+		if v.Flags()&exactTime != 0 && e.EventTime > 0 && e.EventTime < math.MaxInt64 {
+			expiration = e.EventTime
+		}
+	}
+	return lastTrade, clearing, expiration, lastTrade != 0 && clearing >= lastTrade
 }
 
 // RangeSecurityMassStatus декодирует группу NoRelatedSym. SecurityIDSource

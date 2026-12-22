@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/netip"
 	"runtime"
 	"sync"
@@ -31,6 +32,96 @@ type SIMBAPacket struct {
 	Line     byte // 'A' или 'B'
 	Received time.Time
 	Data     []byte
+}
+
+// Directory policy for consecutive packets, independent of lookup age.
+// A missed reset can leave the next packet number apparently contiguous.
+const maxDirectoryPacketGap = time.Second
+
+// HandlePacket accepts ReceiveSIMBA packets and ignores other channels.
+// Only FUT-INFO Replay may start a cycle or refresh a definition. A gap
+// invalidates that line until its next SequenceReset.
+func (d *FuturesDirectory) HandlePacket(packet SIMBAPacket) error {
+	if packet.Channel != SIMBAInstruments {
+		return nil
+	}
+	if packet.Line != 'A' && packet.Line != 'B' {
+		return errors.New("forts: invalid FUT-INFO line")
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	line := &d.lines[packet.Line-'A']
+	invalidate := func() {
+		line.records = nil
+		d.complete = false
+	}
+	p, err := simba.ParsePacket(packet.Data, 0)
+	if err != nil {
+		invalidate()
+		return err
+	}
+	h := p.Header()
+	m, ok, err := p.Next()
+	if err != nil {
+		invalidate()
+		return err
+	}
+	// FUT-INFO Replay uses one unfragmented message per datagram.
+	if !ok || h.IsIncremental() || !h.IsLastFragment() || h.SendingTime == 0 || h.SendingTime > math.MaxInt64 || packet.Received.IsZero() {
+		invalidate()
+		return errors.New("forts: invalid FUT-INFO replay packet")
+	}
+	if _, more, err := p.Next(); err != nil || more {
+		invalidate()
+		return errors.New("forts: malformed FUT-INFO datagram")
+	}
+	if m.Kind == simba.KindSequenceReset {
+		invalidate()
+		next, ok := m.SequenceReset()
+		if !ok || next == 0 || next == simba.NullUint32 || h.SendingTime <= line.generation {
+			return errors.New("forts: invalid FUT-INFO reset")
+		}
+		*line = futureCycle{
+			generation: h.SendingTime, lastSent: h.SendingTime, lastReceived: packet.Received, version: p.Version(),
+			first: next, next: next, records: make(map[int32]*futureRecord),
+		}
+		return nil
+	}
+	if line.records == nil {
+		return nil // Capture started mid-cycle, or the cycle was lost.
+	}
+	if h.MsgSeqNum != line.next || h.SendingTime < line.generation || p.Version() != line.version {
+		invalidate()
+		return nil
+	}
+	line.next++
+	if line.total == 0 || uint32(len(line.records)) < line.total {
+		receivedGap := packet.Received.Sub(line.lastReceived)
+		if h.SendingTime < line.lastSent || h.SendingTime-line.lastSent > uint64(maxDirectoryPacketGap) ||
+			receivedGap < 0 || receivedGap > maxDirectoryPacketGap {
+			invalidate()
+			return nil
+		}
+		line.lastSent, line.lastReceived = h.SendingTime, packet.Received
+	}
+	if m.Kind != simba.KindSecurityDefinition {
+		return nil
+	}
+	v, ok := m.OwnedSecurityDefinition()
+	if !ok {
+		invalidate()
+		return errors.New("forts: malformed SecurityDefinition")
+	}
+	total, session, id := v.TotNumReports(), v.ExchangeTradingSessionID(), v.SecurityID()
+	if _, exists := line.records[id]; exists || id <= 0 || session <= 0 || total == simba.NullUint32 ||
+		uint32(len(line.records)) >= total || line.total != 0 && (line.total != total || line.session != session) {
+		invalidate()
+		return nil
+	}
+	line.total, line.session = total, session
+	line.records[id] = &futureRecord{received: packet.Received, header: h, view: v}
+	d.complete = d.paired()
+	return nil
 }
 
 type packetReceiver interface {
