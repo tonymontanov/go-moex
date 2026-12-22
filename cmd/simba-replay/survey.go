@@ -9,11 +9,13 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"time"
 
 	"github.com/tonymontanov/go-moex/forts"
+	"github.com/tonymontanov/go-moex/forts/plaza"
 	"github.com/tonymontanov/go-moex/internal/simba"
 	"github.com/tonymontanov/go-moex/orderbook"
 )
@@ -21,13 +23,14 @@ import (
 // Сравнение тестовых полигонов. Не является разрешением на торговлю.
 type candidate struct {
 	PrefixPackets                              int `json:",omitempty"`
-	terms                                      [2]surveyTerms
+	low, high                                  int64
 	Terms                                      *surveyTerms `json:",omitempty"`
 	ID                                         int32
 	Symbol, Alt, Status                        string
 	MarginBuy, MarginSell, Tick                int64
 	Definitions                                [2]int
 	DefinitionNS                               [2]uint64 // время приёма последнего определения отдельно по каждой линии
+	DefinitionSentNS                           [2]uint64
 	Quotes, Executions                         int
 	LastQuoteNS                                uint64
 	LastQuoteSeq                               uint32
@@ -40,6 +43,8 @@ type candidate struct {
 	BookTimeNS                                 uint64
 }
 type surveyReport struct {
+	reference                         *plaza.FuturesDirectory
+	definitionAge                     time.Duration
 	inc                               map[uint32][]byte
 	seen                              map[uint32]byte
 	snaps                             [2]map[int32]fragmentSet
@@ -64,6 +69,8 @@ func survey(args []string) error {
 	path := fs.String("frames", "", "публичная запись")
 	prefix := fs.String("prefix", "", "отдельное подтверждение начала окна с правой границей")
 	proof := fs.String("proof", "", "каталог результатов simba-stream")
+	refPath := fs.String("refdata", "", "публичный JSON-снимок plaza-feerate -directory")
+	maxAge := fs.Duration("definition-max-age", defaultDefinitionAge, "предельный возраст определений A/B на конец записи")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -71,13 +78,26 @@ func survey(args []string) error {
 	if !ok || fs.NArg() != 0 {
 		return errors.New("нужен тестовый контур")
 	}
+	if *maxAge <= 0 {
+		return errors.New("нужен положительный срок актуальности справочника")
+	}
+	report := surveyReport{Stand: *stand, Instruments: map[int32]*candidate{}, definitionAge: *maxAge}
+	if *refPath != "" {
+		data, err := os.ReadFile(*refPath)
+		if err != nil {
+			return err
+		}
+		report.reference = new(plaza.FuturesDirectory)
+		if err = json.Unmarshal(data, report.reference); err != nil {
+			return fmt.Errorf("REFDATA: %w", err)
+		}
+	}
 	f, err := os.Open(*path)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
 	r := bufio.NewReader(f)
-	report := surveyReport{Stand: *stand, Instruments: map[int32]*candidate{}}
 	if err := report.scan(r, base); err != nil {
 		return err
 	}
@@ -160,7 +180,6 @@ func survey(args []string) error {
 			continue
 		}
 		if !c.agreeTerms() {
-			c.Result = "definition_mismatch"
 			continue
 		}
 		a, b := snaps[0][id], snaps[1][id]
@@ -305,6 +324,7 @@ func (report *surveyReport) get(id int32) *candidate {
 	return report.Instruments[id]
 }
 func (report *surveyReport) scan(r io.Reader, base byte) error {
+	var directory forts.FuturesDirectory
 	report.inc = map[uint32][]byte{}
 	report.seen = map[uint32]byte{}
 	report.snaps = [2]map[int32]fragmentSet{{}, {}}
@@ -347,6 +367,16 @@ func (report *surveyReport) scan(r io.Reader, base byte) error {
 		}
 		h := p.Header()
 		seq := h.MsgSeqNum
+		if group == base+2 {
+			if report.EndNS == 0 || report.EndNS > math.MaxInt64 {
+				return errors.New("неверное время приёма справочника")
+			}
+			if err := directory.HandlePacket(forts.SIMBAPacket{
+				Channel: forts.SIMBAInstruments, Line: head[1], Received: time.Unix(0, int64(report.EndNS)), Data: raw,
+			}); err != nil {
+				return err
+			}
+		}
 		if group == base {
 			if prev := inc[seq]; prev != nil && !bytes.Equal(prev, raw) {
 				return errors.New("расхождение UDP")
@@ -401,10 +431,11 @@ func (report *surveyReport) scan(r io.Reader, base byte) error {
 				if v.ExchangeTradingSessionID() <= 0 || uint32(v.ExchangeTradingSessionID()) != report.Session {
 					return errors.New("чужой справочник")
 				}
-				c.Symbol, c.Alt, c.Status = string(v.Symbol()), string(v.SecurityAltID()), v.TradingStatus().String()
+				c.Symbol, c.Alt = string(v.Symbol()), string(v.SecurityAltID())
 				c.Definitions[leg]++
 				c.DefinitionNS[leg] = report.EndNS
-				c.terms[leg] = definitionTerms(v)
+				c.DefinitionSentNS[leg] = h.SendingTime
+				c.low, c.high = v.LowLimitPx(), v.HighLimitPx()
 				c.MarginBuy, c.MarginSell, c.Tick = v.InitialMarginOnBuy(), v.InitialMarginOnSell(), v.MinPriceIncrement()
 			}
 			if v, ok := m.Snapshot(); ok && group == base+1 {
@@ -451,5 +482,15 @@ func (report *surveyReport) scan(r io.Reader, base byte) error {
 		}
 	}
 	report.Missing = int(report.Last-report.First+1) - len(inc)
+	age := report.definitionAge
+	if age == 0 {
+		age = defaultDefinitionAge
+	}
+	at := time.Unix(0, int64(report.EndNS))
+	for id, c := range report.Instruments {
+		if c.Definitions != [2]int{} {
+			c.confirmDefinition(directory.Lookup(int32(report.Session), id, at, age, report.reference))
+		}
+	}
 	return nil
 }

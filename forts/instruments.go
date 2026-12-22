@@ -29,11 +29,14 @@ package forts
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/shopspring/decimal"
 	moex "github.com/tonymontanov/go-moex"
+	"github.com/tonymontanov/go-moex/forts/plaza"
 	"github.com/tonymontanov/go-moex/internal/simba"
 )
 
@@ -52,7 +55,7 @@ type Instrument struct {
 	ContractMultiplierExact  decimal.Decimal // Zero when absent in v8/v9.
 	TradingStatus            simba.SecurityTradingStatus
 	Currency                 string
-	SettlCurrency            string // SIMBA 120. Пустое поле не заменять валютой котировки.
+	SettlCurrency            string // SIMBA 120. Empty when absent.
 	MarketSegmentID          byte
 	TradingSessionID         uint8
 	ExchangeTradingSessionID int32
@@ -445,12 +448,12 @@ func decimal5(m int64) decimal.Decimal {
 	return decimalFromSIMBAMantissa(m)
 }
 
-func (s *InstrumentSession) onDefinition(v simba.SecurityDefinitionView, version uint16, sendingTime uint64) {
+func instrumentFromDefinition(v simba.SecurityDefinitionView, version uint16, sendingTime uint64) *Instrument {
 	var multiplier decimal.Decimal
 	if m, ok := v.ContractMultiplierDecimal8(); ok {
 		multiplier = decimal.New(m, -8)
 	}
-	var in Instrument = Instrument{
+	var in = &Instrument{
 		SecurityID:               v.SecurityID(),
 		Symbol:                   string(v.Symbol()),
 		SecurityAltID:            string(v.SecurityAltID()),
@@ -504,22 +507,25 @@ func (s *InstrumentSession) onDefinition(v simba.SecurityDefinitionView, version
 		var e simba.EventEntry = v.Event(i)
 		in.Events = append(in.Events, InstrumentEvent{Type: e.EventType, Date: e.EventDate, Time: e.EventTime})
 	}
+	return in
+}
 
+func (s *InstrumentSession) onDefinition(v simba.SecurityDefinitionView, version uint16, sendingTime uint64) {
+	var in = instrumentFromDefinition(v, version, sendingTime)
 	s.mu.Lock()
 	s.stats.Definitions++
 	s.stats.TotNumReports = v.TotNumReports()
 	s.totNum = v.TotNumReports()
-	var stored *Instrument = &in
 	if old, ok := s.byID[in.SecurityID]; ok && old.Symbol != in.Symbol {
 		delete(s.bySymbol, old.Symbol)
 	}
-	s.byID[in.SecurityID] = stored
+	s.byID[in.SecurityID] = in
 	s.bySymbol[in.Symbol] = in.SecurityID
 	if s.inCycle {
 		s.cycleSeen[in.SecurityID] = struct{}{}
 	}
 	var complete bool = s.inCycle && s.totNum != 0 && uint32(len(s.cycleSeen)) >= s.totNum
-	var cp Instrument = in
+	var cp Instrument = *in
 	s.mu.Unlock()
 	metricInc(s.met.definitions)
 	if s.cfg.OnDefinition != nil {
@@ -637,5 +643,295 @@ func (mc *MarketDataClient) WatchInstruments(ctx context.Context, cfg Instrument
 	return s, nil
 }
 
-// SettlementCurrency даёт валюту расчётов только при наличии поля SIMBA 120.
+// SettlementCurrency returns only the explicit SIMBA field 120.
 func (i *Instrument) SettlementCurrency() string { return i.SettlCurrency }
+
+// CurrencyEvidence keeps a currency tied to the field that supplied it.
+// Both strings are empty for an absent field.
+type CurrencyEvidence struct {
+	Code, Source string
+}
+
+func currencyEvidence(code, source string) CurrencyEvidence {
+	if code == "" {
+		return CurrencyEvidence{}
+	}
+	return CurrencyEvidence{Code: code, Source: source}
+}
+
+// FutureDefinition is an independent, caller-owned observation on one line.
+// SendingTime is the packet's UTC Unix time in nanoseconds.
+type FutureDefinition struct {
+	Received    time.Time
+	SendingTime uint64
+	MsgSeqNum   uint32
+	Instrument  Instrument
+	Present     FutureDecimalPresence
+}
+
+// FutureDecimalPresence distinguishes an explicit zero from a null in the
+// corresponding Instrument decimal field. Each line retains its own flags.
+type FutureDecimalPresence struct {
+	StrikePrice, ContractMultiplierExact                           bool
+	Volatility, HighLimitPx, LowLimitPx                            bool
+	MinPriceIncrement, MinPriceIncrementAmount                     bool
+	InitialMarginOnBuy, InitialMarginOnSell, InitialMarginSyntetic bool
+	TheorPrice, TheorPriceLimit, UnderlyingQty, SettlPrice         bool
+}
+
+// Future contains two agreeing definitions from the same complete replay
+// generation. ExpirationTime is raw event 101 time, zero if unconfirmed.
+// RefData is nil unless a matching ONLINE snapshot was supplied.
+type Future struct {
+	Generation         uint64 // SequenceReset SendingTime, not a local cycle counter.
+	TotNumReports      uint32
+	A, B               FutureDefinition
+	LastTradingDay     uint32
+	ClearingDay        uint32
+	ExpirationTime     uint64
+	QuoteCurrency      CurrencyEvidence
+	UnderlyingCurrency CurrencyEvidence
+	SettlementCurrency CurrencyEvidence
+	BaseCurrency       CurrencyEvidence
+	RefData            *plaza.FuturesReference
+}
+
+// Errors returned by the strict two-line directory.
+var (
+	ErrDirectoryIncomplete = errors.New("forts: incomplete futures directory")
+	ErrDefinitionStale     = errors.New("forts: stale or future definition")
+	ErrDefinitionMismatch  = errors.New("forts: definitions disagree")
+	ErrInvalidFuture       = errors.New("forts: missing or invalid outright future")
+	ErrAmbiguousSymbol     = errors.New("forts: ambiguous futures symbol")
+	ErrRefDataMismatch     = errors.New("forts: REFDATA mismatch")
+)
+
+type futureRecord struct {
+	received time.Time
+	header   simba.PacketHeader
+	view     simba.SecurityDefinitionView
+}
+
+type futureCycle struct {
+	generation   uint64
+	lastSent     uint64
+	lastReceived time.Time
+	version      uint16
+	first        uint32
+	next         uint32
+	session      int32
+	total        uint32
+	records      map[int32]*futureRecord
+}
+
+// FuturesDirectory collects FUT-INFO Replay separately for A and B. The
+// zero value is usable. Use a new directory for each receiver lifetime.
+// Feed HandlePacket in receive order. Lookups may run concurrently.
+type FuturesDirectory struct {
+	mu       sync.RWMutex
+	lines    [2]futureCycle
+	complete bool
+}
+
+func (d *FuturesDirectory) paired() bool {
+	a, b := &d.lines[0], &d.lines[1]
+	if a.generation != b.generation || a.first != b.first || a.version != b.version || a.session != b.session ||
+		a.total == 0 || a.total != b.total || uint32(len(a.records)) != a.total || uint32(len(b.records)) != b.total {
+		return false
+	}
+	for id := range a.records {
+		if _, ok := b.records[id]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// Lookup requires both observation times and both exchange timestamps to
+// be within [at-maxAge, at]. A non-nil reference must have been ONLINE
+// by at and match the contract in this session.
+func (d *FuturesDirectory) Lookup(session, securityID int32, at time.Time, maxAge time.Duration, reference *plaza.FuturesDirectory) (Future, error) {
+	return d.lookup(session, securityID, "", at, maxAge, reference)
+}
+
+// Records own immutable message bodies. Snapshot the pair under the lock
+// so decimal conversion and REFDATA scans cannot stall the receiver.
+type futurePair struct {
+	a, b       *futureRecord
+	generation uint64
+	version    uint16
+}
+
+func (d *FuturesDirectory) pair(session, id int32, symbol string, at time.Time, maxAge time.Duration) (futurePair, error) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if !d.complete || d.lines[0].session != session {
+		return futurePair{}, ErrDirectoryIncomplete
+	}
+	if symbol != "" {
+		var err error
+		id, err = d.symbolIDLocked(symbol)
+		if err != nil {
+			return futurePair{}, err
+		}
+	}
+	a, ok := d.lines[0].records[id]
+	if !ok {
+		return futurePair{}, ErrInvalidFuture
+	}
+	b := d.lines[1].records[id]
+	if !a.fresh(at, maxAge) || !b.fresh(at, maxAge) {
+		return futurePair{}, ErrDefinitionStale
+	}
+	for i := range d.lines {
+		line := &d.lines[i]
+		if at.Before(line.lastReceived) || at.Before(time.Unix(0, int64(line.lastSent))) {
+			return futurePair{}, ErrDirectoryIncomplete
+		}
+	}
+	return futurePair{a: a, b: b, generation: d.lines[0].generation, version: d.lines[0].version}, nil
+}
+
+func (d *FuturesDirectory) lookup(session, id int32, symbol string, at time.Time, maxAge time.Duration, reference *plaza.FuturesDirectory) (Future, error) {
+	pair, err := d.pair(session, id, symbol, at, maxAge)
+	if err != nil {
+		return Future{}, err
+	}
+	v := pair.a.view
+	if !v.Equal(pair.b.view) {
+		return Future{}, ErrDefinitionMismatch
+	}
+	last, clearing, expiry, ok := v.FuturesDates()
+	size, present := v.ContractMultiplierDecimal8()
+	if !ok || !present || !positiveTerm(size) || !positiveTerm(v.MinPriceIncrement()) ||
+		!positiveTerm(v.MinPriceIncrementAmount()) || !outrightFuture(v) {
+		return Future{}, ErrInvalidFuture
+	}
+	f := Future{
+		Generation: pair.generation, TotNumReports: v.TotNumReports(),
+		A: pair.a.definition(pair.version), B: pair.b.definition(pair.version),
+		LastTradingDay: last, ClearingDay: clearing, ExpirationTime: expiry,
+		QuoteCurrency:      currencyEvidence(string(v.Currency()), "SIMBA.Currency"),
+		UnderlyingCurrency: currencyEvidence(string(v.UnderlyingCurrency()), "SIMBA.UnderlyingCurrency"),
+		SettlementCurrency: currencyEvidence(string(v.SettlCurrency()), "SIMBA.SettlCurrency(120)"),
+	}
+	if reference != nil {
+		if reference.Online.After(at) {
+			return Future{}, fmt.Errorf("%w: ONLINE after lookup time", ErrRefDataMismatch)
+		}
+		ref, err := reference.Lookup(session, v.SecurityID())
+		if err != nil {
+			return Future{}, fmt.Errorf("%w: %w", ErrRefDataMismatch, err)
+		}
+		if err := f.checkReference(ref.Contract); err != nil {
+			return Future{}, err
+		}
+		f.BaseCurrency = currencyEvidence(ref.Base.Currency, "REFDATA.fut_vcb.curr")
+		f.RefData = &ref
+	}
+	return f, nil
+}
+
+func (r *futureRecord) fresh(at time.Time, maxAge time.Duration) bool {
+	sent := time.Unix(0, int64(r.header.SendingTime))
+	return maxAge > 0 && !at.Before(r.received) && at.Sub(r.received) <= maxAge &&
+		!at.Before(sent) && at.Sub(sent) <= maxAge
+}
+
+func (r *futureRecord) definition(version uint16) FutureDefinition {
+	v := r.view
+	_, multiplierPresent := v.ContractMultiplierDecimal8()
+	return FutureDefinition{
+		Received: r.received, SendingTime: r.header.SendingTime, MsgSeqNum: r.header.MsgSeqNum,
+		Instrument: *instrumentFromDefinition(v, version, r.header.SendingTime),
+		Present: FutureDecimalPresence{
+			StrikePrice:             v.StrikePrice() != simba.NullDecimalMantissa,
+			ContractMultiplierExact: multiplierPresent,
+			Volatility:              v.Volatility() != simba.NullDecimalMantissa,
+			HighLimitPx:             v.HighLimitPx() != simba.NullDecimalMantissa,
+			LowLimitPx:              v.LowLimitPx() != simba.NullDecimalMantissa,
+			MinPriceIncrement:       v.MinPriceIncrement() != simba.NullDecimalMantissa,
+			MinPriceIncrementAmount: v.MinPriceIncrementAmount() != simba.NullDecimalMantissa,
+			InitialMarginOnBuy:      v.InitialMarginOnBuy() != simba.NullDecimalMantissa,
+			InitialMarginOnSell:     v.InitialMarginOnSell() != simba.NullDecimalMantissa,
+			InitialMarginSyntetic:   v.InitialMarginSyntetic() != simba.NullDecimalMantissa,
+			TheorPrice:              v.TheorPrice() != simba.NullDecimalMantissa,
+			TheorPriceLimit:         v.TheorPriceLimit() != simba.NullDecimalMantissa,
+			UnderlyingQty:           v.UnderlyingQty() != simba.NullDecimalMantissa,
+			SettlPrice:              v.SettlPrice() != simba.NullDecimalMantissa,
+		},
+	}
+}
+
+func positiveTerm(n int64) bool { return n > 0 && n != simba.NullDecimalMantissa }
+
+func outrightFuture(v simba.SecurityDefinitionView) bool {
+	// Captured outright futures can have an empty SecurityType and a
+	// futures CFI. Calendar spreads have legs and are not outright futures.
+	kind, cfi := string(v.SecurityType()), v.CFICode()
+	return len(v.Symbol()) != 0 && v.LegsLen() == 0 && (kind == "FUT" || kind == "" && len(cfi) != 0) &&
+		(len(cfi) == 0 || cfi[0] == 'F')
+}
+
+// Match positive CGate d16.5 and d16.8 terms. Bound the coefficient to
+// 16 digits and derive the exponent solely from the fractional digits.
+func matchesReferenceDecimal(value string, scale int, want decimal.Decimal) bool {
+	if len(value) == 0 || len(value) > 17 {
+		return false
+	}
+	var coefficient int64
+	var whole, fraction int
+	var dot bool
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if c == '.' && !dot {
+			dot = true
+			continue
+		}
+		if c < '0' || c > '9' {
+			return false
+		}
+		if dot {
+			fraction++
+		} else {
+			whole++
+		}
+		if whole > 16-scale || fraction > scale {
+			return false
+		}
+		coefficient = coefficient*10 + int64(c-'0')
+	}
+	return whole > 0 && (!dot || fraction > 0) && coefficient > 0 &&
+		decimal.New(coefficient, -int32(fraction)).Equal(want)
+}
+
+func (f *Future) checkReference(row plaza.FuturesTerms) error {
+	in := &f.A.Instrument
+	if in.SecurityAltIDSource != '8' ||
+		!(in.Symbol == row.Short && in.SecurityAltID == row.Symbol || in.Symbol == row.Symbol && in.SecurityAltID == row.Short) {
+		return fmt.Errorf("%w: short_isin/isin", ErrRefDataMismatch)
+	}
+	if in.TradeModeID != row.Mode {
+		return fmt.Errorf("%w: trade_mode_id", ErrRefDataMismatch)
+	}
+	for _, field := range [...]struct {
+		name, value string
+		scale       int
+		want        decimal.Decimal
+	}{
+		{"min_step", row.Tick, 5, in.MinPriceIncrement},
+		{"step_price", row.TickValue, 5, in.MinPriceIncrementAmount},
+		{"xlot_volume", row.Size, 8, in.ContractMultiplierExact},
+	} {
+		if !matchesReferenceDecimal(field.value, field.scale, field.want) {
+			return fmt.Errorf("%w: %s", ErrRefDataMismatch, field.name)
+		}
+	}
+	if row.LastTrade != "" {
+		stamp, err := time.Parse("2006-01-02T15:04:05.000", row.LastTrade)
+		if err != nil || uint32(stamp.Year()*10000+int(stamp.Month())*100+stamp.Day()) != f.LastTradingDay {
+			return fmt.Errorf("%w: last_trade_date", ErrRefDataMismatch)
+		}
+	}
+	return nil
+}

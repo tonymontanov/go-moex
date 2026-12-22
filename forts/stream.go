@@ -20,6 +20,7 @@ import (
 	"github.com/shopspring/decimal"
 
 	moex "github.com/tonymontanov/go-moex"
+	"github.com/tonymontanov/go-moex/forts/plaza"
 	"github.com/tonymontanov/go-moex/internal/simba"
 	"github.com/tonymontanov/go-moex/orderbook"
 	rootTypes "github.com/tonymontanov/go-moex/types"
@@ -49,12 +50,40 @@ func (mc *MarketDataClient) NewBookSession(onBook func(securityID int32, engine 
 	})
 }
 
+// BySymbol resolves a unique symbol or exchange alias in the requested
+// session. Never use the first match or the client's lifetime cache as
+// evidence of uniqueness. Both lines participate in ambiguity detection.
+func (d *FuturesDirectory) BySymbol(session int32, symbol string, at time.Time, maxAge time.Duration, reference *plaza.FuturesDirectory) (Future, error) {
+	if symbol == "" {
+		return Future{}, ErrInvalidFuture
+	}
+	return d.lookup(session, 0, symbol, at, maxAge, reference)
+}
+
+func (d *FuturesDirectory) symbolIDLocked(symbol string) (int32, error) {
+	var id int32
+	for i := range d.lines {
+		for key, record := range d.lines[i].records {
+			v := record.view
+			if string(v.Symbol()) != symbol && (v.SecurityAltIDSource() != '8' || string(v.SecurityAltID()) != symbol) {
+				continue
+			}
+			if id != 0 && id != key {
+				return 0, ErrAmbiguousSymbol
+			}
+			id = key
+		}
+	}
+	return id, nil
+}
+
 // ResolveSecurityID maps a human symbol to the numeric SecurityID SIMBA
 // keys on, by briefly listening to the "Instruments" multicast feed for a
 // matching SecurityDefinition message (template 21 on schema version 8,
 // 27 on version 9 and 29 on version 10). Requires
 // Config.SIMBA.InstrumentsGroupA to be set; results are cached for the
-// lifetime of the Client.
+// lifetime of the Client. Use FuturesDirectory.BySymbol for agreement
+// across both lines and detection of ambiguous names.
 func (mc *MarketDataClient) ResolveSecurityID(ctx context.Context, symbol string) (int32, error) {
 	mc.c.simbaMu.Lock()
 	if id, ok := mc.c.symbolToSecurityID[symbol]; ok {

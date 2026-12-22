@@ -14,7 +14,7 @@ import (
 // Incremental (.84) groups from the 2026-05-15 main-session capture,
 // schema 8, cut to four instruments (one multileg) across two full
 // SequenceReset cycles; SecurityGroupStatus capped at 20 messages.
-func loadInfoFixture(t *testing.T) [][]byte {
+func loadInfoFixture(t testing.TB) [][]byte {
 	t.Helper()
 	var src *pcap.Source
 	var err error
@@ -36,6 +36,19 @@ func loadInfoFixture(t *testing.T) [][]byte {
 		out = append(out, append([]byte{}, pkt.Payload...))
 	}
 	return out
+}
+
+func BenchmarkInstrumentSessionDefinition(b *testing.B) {
+	var packet = loadInfoFixture(b)[3]
+	var session = NewInstrumentSession(InstrumentSessionConfig{})
+	session.HandlePacket(packet)
+	if session.Stats().Definitions != 1 {
+		b.Fatal("expected a definition")
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		session.HandlePacket(packet)
+	}
 }
 
 func TestInstrumentSessionFixture(t *testing.T) {

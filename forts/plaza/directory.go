@@ -10,8 +10,8 @@ import (
 // directory — отдельная проекция REFDATA без таблицы user.
 const directory Stream = "futures_directory"
 
-// FuturesTerms возвращает десятичные значения и время из CGate без
-// подстановки валюты расчётов или часового пояса.
+// FuturesTerms preserves CGate decimals and local time without assigning
+// a settlement currency or a time zone.
 type FuturesTerms struct {
 	Revision     int64  `json:"revision"`
 	Session      int32  `json:"sess_id"`
@@ -28,6 +28,8 @@ type FuturesTerms struct {
 	Mode         int32  `json:"trade_mode_id"`
 	State        int32  `json:"state"`
 }
+
+// FuturesBase is the fut_vcb row. Currency is the base contract's curr.
 type FuturesBase struct {
 	Revision int64  `json:"revision"`
 	Code     string `json:"base_contract_code"`
@@ -38,11 +40,58 @@ type directoryRow struct {
 	terms FuturesTerms
 	base  FuturesBase
 }
+
+// FuturesDirectory is a committed REFDATA snapshot at ONLINE.
 type FuturesDirectory struct {
 	Life      int64          `json:"life"`
 	Online    time.Time      `json:"online_at"`
 	Contracts []FuturesTerms `json:"contracts"`
 	Bases     []FuturesBase  `json:"bases"`
+}
+
+// FuturesReference ties one contract and its base to the same snapshot.
+type FuturesReference struct {
+	Life     int64
+	Online   time.Time
+	Contract FuturesTerms
+	Base     FuturesBase
+}
+
+// Lookup joins a unique (sess_id, isin_id) to its unique base_contract_code.
+// Recheck uniqueness for snapshots deserialized outside directorySnapshot.
+func (d *FuturesDirectory) Lookup(session, instrument int32) (FuturesReference, error) {
+	if d.Life <= 0 || d.Online.IsZero() || session <= 0 || instrument <= 0 {
+		return FuturesReference{}, errors.New("invalid REFDATA snapshot or key")
+	}
+	var ref = FuturesReference{Life: d.Life, Online: d.Online}
+	for _, row := range d.Contracts {
+		if row.Session != session || row.Instrument != instrument {
+			continue
+		}
+		if ref.Contract.Instrument != 0 || row.Base == "" || row.Short == "" || row.Symbol == "" {
+			return FuturesReference{}, errors.New("ambiguous or incomplete REFDATA contract")
+		}
+		ref.Contract = row
+	}
+	if ref.Contract.Instrument == 0 {
+		return FuturesReference{}, errors.New("missing REFDATA contract")
+	}
+	for _, base := range d.Bases {
+		if base.Code != ref.Contract.Base {
+			continue
+		}
+		if ref.Base.Code != "" {
+			return FuturesReference{}, errors.New("ambiguous REFDATA base")
+		}
+		ref.Base = base
+	}
+	if ref.Base.Code == "" {
+		return FuturesReference{}, errors.New("missing REFDATA base")
+	}
+	if ref.Contract.Revision <= 0 || ref.Base.Revision <= 0 {
+		return FuturesReference{}, errors.New("invalid REFDATA revision")
+	}
+	return ref, nil
 }
 
 func directorySnapshot(ctx context.Context, read func(func(Event) error) error) (FuturesDirectory, error) {

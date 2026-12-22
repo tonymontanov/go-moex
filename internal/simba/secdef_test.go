@@ -298,3 +298,73 @@ func TestDecimal8ContractMultiplier(t *testing.T) {
 		}
 	}
 }
+
+func TestOwnedSecurityDefinition(t *testing.T) {
+	for _, version := range []uint16{SchemaVersion8, SchemaVersion9, SchemaVersion10} {
+		raw := buildSecDefPacket(version)
+		p, err := ParsePacket(raw, version)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, ok, err := p.Next()
+		if !ok || err != nil {
+			t.Fatal(err)
+		}
+		owned, ok := m.OwnedSecurityDefinition()
+		view, valid := m.SecurityDefinitionView()
+		if !ok || !valid || !owned.Equal(view) {
+			t.Fatal("copy differs", version)
+		}
+		m.Body()[4] = 'X'
+		if owned.Equal(view) || string(owned.Symbol()) != "Si-12.26" {
+			t.Fatal("receive buffer retained", version)
+		}
+		// Remove one tail byte but keep all five groups and both var-data fields.
+		m.Header.BlockLength--
+		i := int(m.Header.BlockLength)
+		m.body = append(m.body[:i], m.body[i+1:]...)
+		if _, ok := m.SecurityDefinitionView(); !ok {
+			t.Fatal("legacy prefix rejected", version)
+		}
+		if _, ok := m.OwnedSecurityDefinition(); ok {
+			t.Fatal("incomplete directory record", version)
+		}
+	}
+}
+
+func TestFuturesDates(t *testing.T) {
+	le := binary.LittleEndian
+	const eventTime = 20261217210000000
+	for _, tc := range []struct {
+		name               string
+		eventType, date    uint32
+		flags, stamp, want uint64
+		valid              bool
+	}{
+		{"confirmed", 101, 20261218, 0x80000, eventTime, eventTime, true},
+		{"no exact flag", 101, 20261218, 0, eventTime, 0, true},
+		{"no time", 101, 20261218, 0x80000, 0, 0, true},
+		{"null time", 101, 20261218, 0x80000, math.MaxUint64, 0, true},
+		{"missing clearing", 5, 20261218, 0x80000, eventTime, 0, false},
+		{"duplicate last trade", 7, 20261218, 0, eventTime, 0, false},
+		{"bad date", 101, 20260229, 0, eventTime, 0, false},
+		{"reversed dates", 101, 20261216, 0, eventTime, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := decodeSecDef(t, SchemaVersion10)
+			le.PutUint64(v.body[186:], tc.flags)
+			event := v.groups[4].entry(0)
+			le.PutUint32(event, tc.eventType)
+			le.PutUint32(event[4:], tc.date)
+			le.PutUint64(event[8:], tc.stamp)
+			last, clearing, expiry, ok := v.FuturesDates()
+			if ok != tc.valid || ok && (last != 20261217 || clearing != 20261218 || expiry != tc.want) {
+				t.Fatal(last, clearing, expiry, ok)
+			}
+			le.PutUint32(v.groups[4].entry(1), 101)
+			if _, _, _, ok := v.FuturesDates(); tc.eventType == 101 && ok {
+				t.Fatal("duplicate clearing accepted")
+			}
+		})
+	}
+}

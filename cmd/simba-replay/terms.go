@@ -1,78 +1,74 @@
 package main
 
 import (
-	"strconv"
+	"errors"
 	"time"
 
-	"github.com/shopspring/decimal"
-	"github.com/tonymontanov/go-moex/internal/simba"
+	"github.com/tonymontanov/go-moex/forts"
+	"github.com/tonymontanov/go-moex/forts/plaza"
 )
 
-// Параметры публичного справочника для выбора инструмента. Дата клиринга
-// не даёт точного времени экспирации или разрешения на отправку приказа.
+// Offline policy for survey and prefix checks, measured at the archive end.
+// Allow about two observed FUT-INFO cycles. Live callers set their own age.
+const defaultDefinitionAge = 16 * time.Second
+
+// Keep the survey JSON names. ExpirationDay historically means clearing
+// day, which does not by itself establish an expiration time.
 type surveyTerms struct {
-	Quote, SettleCurrency, UnderlyingCurrency, Underlying string
-	PriceTick, TickValue, ContractSize                    string
-	TradeMode, BaseContractID                             int32
-	TradingSession, Segment                               uint8
-	LastTradingDay, ExpirationDay                         uint32
-	ExpirationTime                                        uint64
-	ExactTime                                             bool
-	Status                                                string
-	MarginBuy, MarginSell, Low, High                      int64
+	Quote, SettleCurrency, UnderlyingCurrency, Underlying       string
+	QuoteSource, SettleCurrencySource, UnderlyingCurrencySource string
+	BaseCurrency, BaseCurrencySource                            string
+	PriceTick, TickValue, ContractSize                          string
+	TradeMode, BaseContractID                                   int32
+	TradingSession, Segment                                     uint8
+	LastTradingDay, ExpirationDay, ClearingDay                  uint32
+	ExpirationTime                                              uint64
+	ExactTime                                                   bool
+	Status                                                      string
+	MarginBuy, MarginSell, Low, High                            int64
+	SecurityType, CFICode                                       string
+	SecurityAltIDSource                                         byte
+	Generation                                                  uint64
+	RefData                                                     *plaza.FuturesReference `json:",omitempty"`
 }
 
-func definitionTerms(v simba.SecurityDefinitionView) surveyTerms {
-	size, ok := v.ContractMultiplierDecimal8()
-	if !ok || size <= 0 || size == simba.NullDecimalMantissa ||
-		v.MinPriceIncrement() <= 0 || v.MinPriceIncrement() == simba.NullDecimalMantissa ||
-		v.MinPriceIncrementAmount() <= 0 || v.MinPriceIncrementAmount() == simba.NullDecimalMantissa {
-		return surveyTerms{}
-	}
-	t := surveyTerms{
-		Quote: string(v.Currency()), SettleCurrency: string(v.SettlCurrency()), UnderlyingCurrency: string(v.UnderlyingCurrency()),
-		PriceTick: decimal.New(v.MinPriceIncrement(), -5).String(), TickValue: decimal.New(v.MinPriceIncrementAmount(), -5).String(),
-		ContractSize: decimal.New(size, -8).String(), TradeMode: v.TradeModeID(), BaseContractID: v.BaseContractID(),
-		TradingSession: v.TradingSessionID(), Segment: v.MarketSegmentID(), ExactTime: v.Flags()&0x80000 != 0,
-		Status: v.TradingStatus().String(), MarginBuy: v.InitialMarginOnBuy(), MarginSell: v.InitialMarginOnSell(), Low: v.LowLimitPx(), High: v.HighLimitPx(),
-	}
-	if v.UnderlyingsLen() == 1 {
-		t.Underlying = string(v.Underlying(0).UnderlyingSymbol)
-	}
-	for i := 0; i < v.EventsLen(); i++ {
-		e := v.Event(i)
-		if e.EventType != 7 && e.EventType != 101 {
-			continue
-		}
-		if _, err := time.Parse("20060102", strconv.FormatUint(uint64(e.EventDate), 10)); err != nil {
-			return surveyTerms{}
-		}
-		switch e.EventType {
-		case 7:
-			if t.LastTradingDay != 0 {
-				return surveyTerms{}
-			}
-			t.LastTradingDay = e.EventDate
-		case 101:
-			if t.ExpirationDay != 0 {
-				return surveyTerms{}
-			}
-			t.ExpirationDay = e.EventDate
-			if t.ExactTime {
-				t.ExpirationTime = e.EventTime
-			}
-		}
-	}
-	return t
-}
-
-func (c *candidate) agreeTerms() bool {
+func (c *candidate) confirmDefinition(f forts.Future, err error) {
 	c.Terms = nil
-	if c.terms[0] != c.terms[1] {
-		return false
+	if err != nil {
+		switch {
+		case errors.Is(err, forts.ErrDirectoryIncomplete):
+			c.Result = "definition_incomplete"
+		case errors.Is(err, forts.ErrDefinitionStale):
+			c.Result = "definition_stale"
+		case errors.Is(err, forts.ErrRefDataMismatch):
+			c.Result = "refdata_mismatch"
+		default:
+			c.Result = "definition_mismatch"
+		}
+		return
 	}
-	if c.terms[0].PriceTick != "" {
-		c.Terms = &c.terms[0]
+	in := &f.A.Instrument
+	c.DefinitionNS = [2]uint64{uint64(f.A.Received.UnixNano()), uint64(f.B.Received.UnixNano())}
+	c.DefinitionSentNS = [2]uint64{f.A.SendingTime, f.B.SendingTime}
+	c.Status = in.TradingStatus.String()
+	c.Terms = &surveyTerms{
+		Generation: f.Generation, RefData: f.RefData,
+		SecurityType: in.SecurityType, CFICode: in.CFICode, SecurityAltIDSource: in.SecurityAltIDSource,
+		Quote: f.QuoteCurrency.Code, QuoteSource: f.QuoteCurrency.Source,
+		SettleCurrency: f.SettlementCurrency.Code, SettleCurrencySource: f.SettlementCurrency.Source,
+		UnderlyingCurrency: f.UnderlyingCurrency.Code, UnderlyingCurrencySource: f.UnderlyingCurrency.Source,
+		BaseCurrency: f.BaseCurrency.Code, BaseCurrencySource: f.BaseCurrency.Source,
+		PriceTick: in.MinPriceIncrement.String(), TickValue: in.MinPriceIncrementAmount.String(),
+		ContractSize: in.ContractMultiplierExact.String(), TradeMode: in.TradeModeID, BaseContractID: in.BaseContractID,
+		TradingSession: in.TradingSessionID, Segment: in.MarketSegmentID, Status: c.Status,
+		LastTradingDay: f.LastTradingDay, ClearingDay: f.ClearingDay, ExpirationDay: f.ClearingDay,
+		ExactTime: f.ExpirationTime != 0, ExpirationTime: f.ExpirationTime,
+		MarginBuy: c.MarginBuy, MarginSell: c.MarginSell, Low: c.low, High: c.high,
 	}
-	return true
+	if len(in.Underlyings) == 1 {
+		c.Terms.Underlying = in.Underlyings[0].Symbol
+	}
 }
+
+// Prefix validation and survey use the same result from the archive scan.
+func (c *candidate) agreeTerms() bool { return c.Terms != nil }

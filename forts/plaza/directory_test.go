@@ -3,6 +3,7 @@ package plaza
 import (
 	"context"
 	"testing"
+	"time"
 )
 
 func TestDirectory(t *testing.T) {
@@ -59,5 +60,37 @@ func TestDirectory(t *testing.T) {
 				t.Fatal(mode, got, e)
 			}
 		})
+	}
+}
+
+func TestFuturesDirectoryLookup(t *testing.T) {
+	row := FuturesTerms{Revision: 10, Session: 7, Instrument: 8, Base: "BR", Symbol: "BR-1.27", Short: "BRF7"}
+	other := row
+	other.Session++
+	base := FuturesBase{Revision: 11, Code: "BR", Currency: "USD"}
+	d := FuturesDirectory{Life: 1, Online: time.Unix(1, 0), Contracts: []FuturesTerms{other, row}, Bases: []FuturesBase{base}}
+	got, err := d.Lookup(7, 8)
+	if err != nil || got.Contract != row || got.Base != base || got.Life != 1 || got.Online != d.Online {
+		t.Fatal(got, err)
+	}
+	for i, damage := range []func(*FuturesDirectory){
+		func(d *FuturesDirectory) { d.Contracts[1].Revision = 0 },
+		func(d *FuturesDirectory) { d.Contracts[1].Revision = -1 },
+		func(d *FuturesDirectory) { d.Bases[0].Revision = 0 },
+		func(d *FuturesDirectory) { d.Bases[0].Revision = -1 },
+		func(d *FuturesDirectory) { d.Contracts = append(d.Contracts, row) },
+		func(d *FuturesDirectory) { d.Contracts = d.Contracts[:1] },
+		func(d *FuturesDirectory) { d.Bases = append(d.Bases, base) },
+		func(d *FuturesDirectory) { d.Bases = nil },
+		func(d *FuturesDirectory) { d.Life = 0 },
+		func(d *FuturesDirectory) { d.Online = time.Time{} },
+	} {
+		bad := d
+		bad.Contracts = []FuturesTerms{other, row}
+		bad.Bases = []FuturesBase{base}
+		damage(&bad)
+		if got, err := bad.Lookup(7, 8); err == nil || got != (FuturesReference{}) {
+			t.Fatal("invalid snapshot", i, got, err)
+		}
 	}
 }
