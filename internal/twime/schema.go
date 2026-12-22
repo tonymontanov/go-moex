@@ -320,10 +320,10 @@ func (s Side) String() string {
 type ReplaceMode uint8
 
 const (
-	ReplaceModeDontChangeOrderQty          ReplaceMode = 0
-	ReplaceModeChangeOrderQty              ReplaceMode = 1
-	ReplaceModeCheckOrderQtyAndCancelOrder ReplaceMode = 2
-	ReplaceModeFixStyleReplace             ReplaceMode = 3
+	ReplaceModeDontChangeOrderQty          ReplaceMode = 0 // Keep the working remainder.
+	ReplaceModeChangeOrderQty              ReplaceMode = 1 // Set a new remainder.
+	ReplaceModeCheckOrderQtyAndCancelOrder ReplaceMode = 2 // Schema only, outside the SDK profile.
+	ReplaceModeFixStyleReplace             ReplaceMode = 3 // Set a total including prior executions.
 )
 
 // SecurityType — set SecurityTypeSet (uint8 bitmask).

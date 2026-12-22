@@ -2,13 +2,26 @@
 FILE: forts/types/modify-order-request.go
 
 DESCRIPTION:
-Parameters for TradingClient.ModifyOrder → FIX 'Order Cancel/Replace
-Request' (§4.1.4). FORTS supports price/quantity replace only (no side
-switch, no symbol switch).
+Parameters for TradingClient.ModifyOrder over TWIME or FIX Gate.
+FORTS supports price/quantity replace only (no side or symbol switch).
 */
 package types
 
 import "github.com/shopspring/decimal"
+
+// TWIMEReplaceMode selects the quantity basis of OrderReplaceRequest.
+// The empty value preserves the SDK's automatic choice.
+type TWIMEReplaceMode string
+
+const (
+	// TWIMEReplaceKeepLeaves keeps the current remainder. NewQuantity must be zero.
+	TWIMEReplaceKeepLeaves TWIMEReplaceMode = "0"
+	// TWIMEReplaceSetLeaves sets a positive new remainder, excluding prior fills.
+	TWIMEReplaceSetLeaves TWIMEReplaceMode = "1"
+	// TWIMEReplaceSetTotal sets a positive target including all prior fills.
+	// An addressed cancellation at or below CumQty returns the canceled order.
+	TWIMEReplaceSetTotal TWIMEReplaceMode = "3"
+)
 
 // ModifyOrderRequest — order price/quantity replace parameters. Identify
 // the original as in CancelOrderRequest.
@@ -29,7 +42,9 @@ type ModifyOrderRequest struct {
 	OrigClientOrderID string
 	// NewPrice follows the same exact price and tick rules as CreateOrderRequest.Price.
 	NewPrice decimal.Decimal
-	// NewQuantity is mandatory and positive on FIX. On TWIME zero
-	// preserves the working quantity, positive values replace it.
+	// NewQuantity is mandatory and positive on FIX. By default on TWIME
+	// zero preserves the remainder and a positive value sets a new remainder.
 	NewQuantity int64
+	// ReplaceMode overrides the automatic choice on TWIME only.
+	ReplaceMode TWIMEReplaceMode
 }
