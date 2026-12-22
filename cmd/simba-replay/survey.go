@@ -17,12 +17,12 @@ import (
 	"github.com/tonymontanov/go-moex/forts"
 	"github.com/tonymontanov/go-moex/forts/plaza"
 	"github.com/tonymontanov/go-moex/internal/simba"
-	"github.com/tonymontanov/go-moex/orderbook"
 )
 
 // Сравнение тестовых полигонов. Не является разрешением на торговлю.
 type candidate struct {
-	PrefixPackets                              int `json:",omitempty"`
+	View                                       *forts.SIMBAView `json:",omitempty"`
+	PrefixPackets                              int              `json:",omitempty"`
 	low, high                                  int64
 	Terms                                      *surveyTerms `json:",omitempty"`
 	ID                                         int32
@@ -43,6 +43,7 @@ type candidate struct {
 	BookTimeNS                                 uint64
 }
 type surveyReport struct {
+	info                              *forts.SIMBAClient
 	reference                         *plaza.FuturesDirectory
 	definitionAge                     time.Duration
 	inc                               map[uint32][]byte
@@ -63,7 +64,9 @@ type fragmentSet struct {
 	seq, watermark uint32
 }
 
-func survey(args []string) error {
+func survey(args []string) error { return surveyTo(args, os.Stdout) }
+
+func surveyTo(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("survey", flag.ContinueOnError)
 	stand := fs.String("stand", "", "t0 или t1")
 	path := fs.String("frames", "", "публичная запись")
@@ -108,6 +111,7 @@ func survey(args []string) error {
 		if err != nil {
 			return err
 		}
+		proofs := make(map[uint32][2][]byte)
 		for _, path := range paths {
 			dir := filepath.Dir(path)
 			a, e := os.ReadFile(filepath.Join(dir, "primary.packet"))
@@ -120,7 +124,7 @@ func survey(args []string) error {
 			}
 			n := le.Uint32(a)
 			sid, _, e := orderLogIdentity(a, n)
-			if e != nil || sid != report.Session || inc[n] != nil || n < report.First || n > report.Last || filepath.Base(dir) != fmt.Sprint(n) {
+			if e != nil || sid != report.Session || inc[n] != nil || proofs[n][0] != nil || n < report.First || n > report.Last || filepath.Base(dir) != fmt.Sprint(n) {
 				return errors.New("чужое подтверждение")
 			}
 			stamp, e := os.ReadFile(path)
@@ -131,8 +135,10 @@ func survey(args []string) error {
 			if e != nil || verified.After(time.Now()) || verified.UnixNano() < int64(le.Uint64(a[8:])) {
 				return errors.New("время Replay")
 			}
-			inc[n] = a
-			report.Repaired++
+			proofs[n] = [2][]byte{a, b}
+		}
+		if err := report.verifyProofs(proofs); err != nil {
+			return err
 		}
 	}
 	// Пересчитываем котировки по единому порядку после восстановления.
@@ -202,15 +208,46 @@ func survey(args []string) error {
 			continue
 		}
 		c.Watermark = a.watermark
+		window := inc
 		if recovered != nil && a.watermark < report.First && recovered[a.watermark] != nil {
 			c.PrefixPackets = int(report.First - a.watermark)
-			c.Result = checkBook(c, a, recovered, report.Last)
-		} else {
-			c.Result = checkBook(c, a, inc, report.Last)
+			window = recovered
+		}
+		at := time.Unix(0, int64(report.EndNS))
+		c.Result = checkBookAt(c, a, window, report.Last, at)
+		if c.View != nil {
+			c.View.SIMBAPhaseView = report.info.Phase(c.View.Session, id, at)
 		}
 	}
 	report.CheckedNS = uint64(time.Now().UnixNano())
-	return json.NewEncoder(os.Stdout).Encode(report)
+	return json.NewEncoder(out).Encode(report)
+}
+
+// Only complete gaps bounded by original UDP packets may be inserted.
+// Stage all pairs before mutating the archive used by the quote oracle.
+func (report *surveyReport) verifyProofs(proofs map[uint32][2][]byte) error {
+	for n := report.First + 1; n < report.Last; {
+		if proofs[n][0] == nil {
+			n++
+			continue
+		}
+		left := n - 1
+		var pair [2][][]byte
+		for n < report.Last && proofs[n][0] != nil {
+			for i, raw := range proofs[n] {
+				pair[i] = append(pair[i], raw)
+			}
+			n++
+		}
+		if err := forts.VerifySIMBAInterior(report.Session, report.inc[left], report.inc[n], nil, pair); err != nil {
+			return err
+		}
+	}
+	for n, pair := range proofs {
+		report.inc[n] = pair[0]
+	}
+	report.Repaired += len(proofs)
+	return nil
 }
 
 func (c *candidate) observeQuote(v simba.BestPricesEntry, seq uint32, sent uint64) {
@@ -228,27 +265,34 @@ func (c *candidate) observeQuote(v simba.BestPricesEntry, seq uint32, sent uint6
 }
 
 func checkBook(c *candidate, s fragmentSet, inc map[uint32][]byte, last uint32) string {
+	return checkBookAt(c, s, inc, last, time.Unix(0, math.MaxInt64))
+}
+
+func checkBookAt(c *candidate, s fragmentSet, inc map[uint32][]byte, last uint32, at time.Time) (result string) {
 	if len(s.parts) == 0 || inc[s.watermark] == nil || s.watermark >= last {
 		return "outside_window"
 	}
-	if inc[s.watermark][6]&1 == 0 || binary.LittleEndian.Uint64(inc[s.watermark][8:]) > binary.LittleEndian.Uint64(s.parts[0][8:]) {
+	if len(inc[s.watermark]) < 16 || len(s.parts[0]) < 16 || inc[s.watermark][6]&1 == 0 || binary.LittleEndian.Uint64(inc[s.watermark][8:]) > binary.LittleEndian.Uint64(s.parts[0][8:]) {
 		return "invalid_boundary"
 	}
-	var tx uint64
-	var live bool
-	var session = forts.NewBookSession(forts.BookSessionConfig{
-		Offline: true,
-		OnState: func(_ int32, state forts.BookState) { live = state == forts.BookLive },
-		OnBook: func(_ int32, _ *orderbook.Engine) {
-			if live {
-				c.BookTimeNS = tx
-			}
-		},
-	})
-	defer session.EndOfInput()
-	engine := session.Subscribe(c.ID)
+	client := forts.NewSIMBAClient(forts.SIMBAClientConfig{Offline: true})
+	client.Subscribe(c.ID)
+	defer func() {
+		client.EndOfInput()
+		view := client.Snapshot(c.ID, at)
+		if view.Valid && (view.Packet != last || result == "incomplete") {
+			view.Valid = false
+			view.Reason = result
+			view.HasBid, view.HasAsk = false, false
+			view.Bid, view.Ask, view.BidSize, view.AskSize = 0, 0, 0, 0
+		}
+		c.View = &view
+		c.BookTimeNS = view.TransactionTime
+	}()
 	for _, p := range s.parts {
-		session.HandleSnapshotPacket(p)
+		if err := client.HandlePacket(forts.SIMBAPacket{Channel: forts.SIMBAOrdersSnapshot, Line: 'A', Data: p}); err != nil {
+			return "incomplete"
+		}
 	}
 	var previous uint64
 	complete := true
@@ -263,12 +307,14 @@ func checkBook(c *candidate, s fragmentSet, inc map[uint32][]byte, last uint32) 
 		}
 		// The survey supplies a contiguous archive, never asynchronous
 		// gap recovery. Do not enqueue a misnumbered packet.
-		if expected, ok := session.FeedExpected(); !ok || expected != n || simba.PacketHeaderSeq(p) != n {
+		if client.Snapshot(c.ID, at).Packet != n-1 || simba.PacketHeaderSeq(p) != n {
 			return "incomplete"
 		}
-		tx = binary.LittleEndian.Uint64(p[16:])
+		tx := binary.LittleEndian.Uint64(p[16:])
 		if len(p) == 36 && binary.LittleEndian.Uint16(p[30:]) == 1 {
-			session.HandleIncrementalPacket(p)
+			if err := client.HandlePacket(forts.SIMBAPacket{Channel: forts.SIMBAOrderLog, Line: 'A', Data: p}); err != nil {
+				return "incomplete"
+			}
 			continue
 		}
 		if !complete && tx != previous {
@@ -282,20 +328,21 @@ func checkBook(c *candidate, s fragmentSet, inc map[uint32][]byte, last uint32) 
 		if tx > binary.LittleEndian.Uint64(p[8:]) {
 			return "clock_inversion"
 		}
-		session.HandleIncrementalPacket(p)
+		if err := client.HandlePacket(forts.SIMBAPacket{Channel: forts.SIMBAOrderLog, Line: 'A', Data: p}); err != nil {
+			return "incomplete"
+		}
 		if n >= c.LastQuoteSeq && complete && c.LastQuoteSeq > s.watermark && binary.LittleEndian.Uint64(inc[c.LastQuoteSeq][16:]) == tx && transactionEnd(p) {
-			b, bq, bok := engine.BestBid()
-			a, aq, aok := engine.BestAsk()
-			c.QuoteAtTransactionEnd = bok && aok && b == c.Bid && a == c.Ask && bq == c.BidSize && aq == c.AskSize
+			v := client.Snapshot(c.ID, at)
+			c.QuoteAtTransactionEnd = v.Valid && v.HasBid && v.HasAsk && v.Bid == c.Bid && v.Ask == c.Ask && v.BidSize == c.BidSize && v.AskSize == c.AskSize
 		}
 	}
-	st := session.Stats()
-	state, _ := session.State(c.ID)
-	if state != forts.BookLive || st.Resyncs+st.UnknownOrders+st.DuplicateUpdates+st.EmptyBooks+st.SequenceResets+st.ParseErrors+st.BufferOverflows != 0 || !complete {
+	st := client.Stats()
+	view := client.Snapshot(c.ID, at)
+	if !view.Valid || view.Packet != last || view.Watermark != s.watermark || st.Resyncs+st.UnknownOrders+st.DuplicateUpdates+st.EmptyBooks+st.SequenceResets+st.ParseErrors+st.BufferOverflows != 0 || !complete {
 		return "incomplete"
 	}
-	bid, bq, bok := engine.BestBid()
-	ask, aq, aok := engine.BestAsk()
+	bid, bq, bok := view.Bid, view.BidSize, view.HasBid
+	ask, aq, aok := view.Ask, view.AskSize, view.HasAsk
 	if !bok || !aok || bid <= 0 || ask <= bid || bq <= 0 || aq <= 0 {
 		return "no_two_sides"
 	}
@@ -339,7 +386,8 @@ func (report *surveyReport) get(id int32) *candidate {
 	return report.Instruments[id]
 }
 func (report *surveyReport) scan(r io.Reader, base byte) error {
-	var directory forts.FuturesDirectory
+	report.info = forts.NewSIMBAClient(forts.SIMBAClientConfig{Offline: true})
+	var infoPackets []forts.SIMBAPacket
 	report.inc = map[uint32][]byte{}
 	report.seen = map[uint32]byte{}
 	report.snaps = [2]map[int32]fragmentSet{{}, {}}
@@ -382,15 +430,13 @@ func (report *surveyReport) scan(r io.Reader, base byte) error {
 		}
 		h := p.Header()
 		seq := h.MsgSeqNum
-		if group == base+2 {
+		if group == base+2 || group == base+3 {
 			if report.EndNS == 0 || report.EndNS > math.MaxInt64 {
 				return errors.New("неверное время приёма справочника")
 			}
-			if err := directory.HandlePacket(forts.SIMBAPacket{
-				Channel: forts.SIMBAInstruments, Line: head[1], Received: time.Unix(0, int64(report.EndNS)), Data: raw,
-			}); err != nil {
-				return err
-			}
+			infoPackets = append(infoPackets, forts.SIMBAPacket{
+				Channel: forts.SIMBAChannel(group - base), Line: head[1], Received: time.Unix(0, int64(report.EndNS)), Data: raw,
+			})
 		}
 		if group == base {
 			if prev := inc[seq]; prev != nil && !bytes.Equal(prev, raw) {
@@ -504,7 +550,17 @@ func (report *surveyReport) scan(r io.Reader, base byte) error {
 	at := time.Unix(0, int64(report.EndNS))
 	for id, c := range report.Instruments {
 		if c.Definitions != [2]int{} {
-			c.confirmDefinition(directory.Lookup(int32(report.Session), id, at, age, report.reference))
+			report.info.Subscribe(id)
+		}
+	}
+	for _, packet := range infoPackets {
+		if err := report.info.HandlePacket(packet); err != nil {
+			return err
+		}
+	}
+	for id, c := range report.Instruments {
+		if c.Definitions != [2]int{} {
+			c.confirmDefinition(report.info.Lookup(int32(report.Session), id, at, age, report.reference))
 		}
 	}
 	return nil
