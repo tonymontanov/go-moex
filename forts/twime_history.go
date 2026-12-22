@@ -8,28 +8,81 @@ import (
 	"path/filepath"
 	"slices"
 
+	"github.com/shopspring/decimal"
+
 	moex "github.com/tonymontanov/go-moex"
 	"github.com/tonymontanov/go-moex/internal/twime"
 )
 
+// TWIMEHistory describes the numbered replies in [First, Next). ServerNext
+// is the gateway observation. ConfirmedNext is the starting checkpoint or
+// zero for a separate full-history or last-five query.
 type TWIMEHistory struct {
-	First, Next  uint64
-	SystemEvents int
-	Hashes       [][sha256.Size]byte
-	proof        *historyProof
-}
-type historyProof struct {
-	raw     twime.History
-	addr    string
-	login   [sha256.Size]byte
-	account string
+	ServerNext, ConfirmedNext uint64
+	First, Next               uint64
+	SystemEvents              int
+	Hashes                    [][sha256.Size]byte
+	proof                     *historyProof
 }
 
-// ReadTWIMEHistory читает историю тестовой сессии по назначенному Unix-туннелю.
-// На транзакционном порту запрашивает последние пять ответов, на Recovery
-// весь доступный диапазон до 1000 ответов. Курсор задаётся до входа.
-// Не влияет на состояние торгового клиента или его рабочий курсор.
+type historyProof struct {
+	raw        twime.History
+	addr       string
+	login      [sha256.Size]byte
+	account    string
+	checkpoint *TWIMECheckpoint
+}
+
+// TWIMECheckpointFill is an owned 7019 report already included in a snapshot.
+type TWIMECheckpointFill = twime.ExecutionSingleReport
+
+// TWIMECheckpoint describes a single-instrument position immediately before
+// ConfirmedNext. Fills must include all executions in this session already
+// reflected in Quantity, so later copies cannot change the position again.
+type TWIMECheckpoint struct {
+	// PreviousServerNext is the last observed server position. It may
+	// exceed ConfirmedNext when the previous recovery was interrupted.
+	PreviousServerNext, ConfirmedNext uint64
+	Session, SecurityID               int32
+	Account, Symbol                   string
+	Quantity                          int64
+	AvgEntryPrice                     decimal.Decimal
+	Fills                             []TWIMECheckpointFill
+}
+
+// TWIMEVerifyHistory must independently verify the durable checkpoint for
+// this endpoint and login, ownership of the numbered events (including
+// cancels and replacements), and their reconciliation through serverNext-1.
+// Events include every sequence, including "system", "empty-book" and
+// "mass-cancel". Resolve mass cancel scope from the original request.
+// Missing replies, including 5007-5009, never establish a request outcome.
+// Verification must not publish state. Restore may still fail.
+type TWIMEVerifyHistory func(context.Context, TWIMECheckpoint, uint64, []TWIMEOrderEvent) error
+
+var errInvalidHistory = errors.New("inconsistent TWIME execution history")
+
+// ReadTWIMEHistory reads a test gateway over the designated Unix tunnel.
+// The transaction port supplies a five-reply sample. Recovery must cover
+// the entire history. Neither query advances the trading client's cursor.
 func ReadTWIMEHistory(ctx context.Context, cfg moex.TWIMEConfig, expected uint64) (TWIMEHistory, error) {
+	return readTWIMEHistory(ctx, cfg, expected, nil, nil, historyDialer(cfg))
+}
+
+// ReadTWIMEHistoryFrom reads only [checkpoint.ConfirmedNext, serverNext)
+// on Recovery. An owner verification error invalidates the entire result.
+// Use RestoreTWIMEExecutions to install the verified state before Connect.
+func ReadTWIMEHistoryFrom(ctx context.Context, cfg moex.TWIMEConfig, serverNext uint64, checkpoint TWIMECheckpoint, verify TWIMEVerifyHistory) (TWIMEHistory, error) {
+	return readTWIMEHistory(ctx, cfg, serverNext, &checkpoint, verify, historyDialer(cfg))
+}
+
+func historyDialer(cfg moex.TWIMEConfig) func(context.Context, string) (net.Conn, error) {
+	return func(ctx context.Context, _ string) (net.Conn, error) {
+		d := net.Dialer{Timeout: cfg.DialTimeout}
+		return d.DialContext(ctx, "unix", cfg.UnixSocket)
+	}
+}
+
+func readTWIMEHistory(ctx context.Context, cfg moex.TWIMEConfig, expected uint64, checkpoint *TWIMECheckpoint, verify TWIMEVerifyHistory, dial func(context.Context, string) (net.Conn, error)) (TWIMEHistory, error) {
 	var tail bool
 	switch cfg.Addr {
 	case "spectra-t0.moex.com:59000", "spectra-t1.moex.com:9000":
@@ -39,38 +92,100 @@ func ReadTWIMEHistory(ctx context.Context, cfg moex.TWIMEConfig, expected uint64
 		return TWIMEHistory{}, errors.New("expected a SPECTRA test endpoint")
 	}
 	_, port, _ := net.SplitHostPort(cfg.Addr)
-	if expected <= 1 || expected == twime.NullUint64 || !filepath.IsAbs(cfg.UnixSocket) || filepath.Base(cfg.UnixSocket) != port {
+	if expected == 0 || expected == twime.NullUint64 || expected == 1 && checkpoint == nil || !filepath.IsAbs(cfg.UnixSocket) || filepath.Base(cfg.UnixSocket) != port {
 		return TWIMEHistory{}, errors.New("missing TWIME cursor or tunnel")
 	}
-	raw, err := twime.ReadHistory(ctx, twime.Config{Addr: cfg.Addr, Credentials: cfg.Credentials, Journal: cfg.Journal, KeepaliveInterval: cfg.KeepaliveInterval, DialTimeout: cfg.DialTimeout, EstablishTimeout: cfg.EstablishTimeout,
-		Dialer: func(ctx context.Context, _ string) (net.Conn, error) {
-			d := net.Dialer{Timeout: cfg.DialTimeout}
-			return d.DialContext(ctx, "unix", cfg.UnixSocket)
-		}}, expected, tail)
+	tc := twime.Config{Addr: cfg.Addr, Credentials: cfg.Credentials, Journal: cfg.Journal,
+		KeepaliveInterval: cfg.KeepaliveInterval, DialTimeout: cfg.DialTimeout, EstablishTimeout: cfg.EstablishTimeout,
+		MaxRecoverMessages: cfg.MaxRecoverMessages, Dialer: dial}
+	var raw twime.History
+	var err error
+	if checkpoint == nil {
+		raw, err = twime.ReadHistory(ctx, tc, expected, tail)
+	} else {
+		if tail || verify == nil || !cfg.Journal.Guarded() || !checkpoint.valid(cfg.Account, expected) {
+			return TWIMEHistory{}, errInvalidHistory
+		}
+		snapshot := *checkpoint
+		snapshot.Fills = slices.Clone(checkpoint.Fills)
+		checkpoint = &snapshot
+		raw, err = twime.ReadHistoryFrom(ctx, tc, expected, checkpoint.ConfirmedNext)
+	}
 	if err != nil {
 		return TWIMEHistory{}, err
 	}
-	result := TWIMEHistory{First: raw.First, Next: raw.Next, SystemEvents: raw.SystemEvents, Hashes: slices.Clone(raw.Hashes)}
+	result := TWIMEHistory{ServerNext: raw.ServerNext, ConfirmedNext: raw.ConfirmedNext,
+		First: raw.First, Next: raw.Next, SystemEvents: raw.SystemEvents, Hashes: slices.Clone(raw.Hashes)}
 	if cfg.Journal.Guarded() && cfg.Account != "" {
-		result.proof = &historyProof{raw, cfg.Addr, sha256.Sum256([]byte(cfg.Credentials)), cfg.Account}
+		result.proof = &historyProof{raw: raw, addr: cfg.Addr, login: sha256.Sum256([]byte(cfg.Credentials)), account: cfg.Account, checkpoint: checkpoint}
+	}
+	if checkpoint != nil {
+		events, ok := rawOrderEvents(raw, checkpoint)
+		if !ok || len(events) != len(raw.Hashes) {
+			return TWIMEHistory{}, errInvalidHistory
+		}
+		ownerCopy := *checkpoint
+		ownerCopy.Fills = slices.Clone(checkpoint.Fills)
+		if err := verify(ctx, ownerCopy, expected, events); err != nil {
+			return TWIMEHistory{}, err
+		}
+		if err := ctx.Err(); err != nil {
+			return TWIMEHistory{}, err
+		}
 	}
 	return result, nil
 }
 
-// RestoreTWIMEExecutions восстанавливает только отчёты и изменение позиции
-// от нулевого начального остатка. Вызывается до первого Connect. Начальный
-// остаток, принадлежность сделок и итог проверяются независимо по Plaza.
-// История не создаёт активных заявок и не уведомляет подписчиков.
+func (cp TWIMECheckpoint) valid(account string, serverNext uint64) bool {
+	if cp.ConfirmedNext == 0 || cp.ConfirmedNext > cp.PreviousServerNext || cp.PreviousServerNext > serverNext ||
+		cp.Session <= 0 || cp.Session == twime.NullInt32 ||
+		cp.SecurityID <= 0 || cp.SecurityID == twime.NullInt32 || cp.Symbol == "" || cp.Account != account || len(account) != twime.AccountLen ||
+		uint64(len(cp.Fills)) >= cp.ConfirmedNext {
+		return false
+	}
+	for _, c := range []byte(account) {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z') {
+			return false
+		}
+	}
+	return cp.Quantity == 0 && cp.AvgEntryPrice.IsZero() || cp.Quantity != 0 && cp.AvgEntryPrice.IsPositive()
+}
+
+func (h TWIMEHistory) validRecovery() bool {
+	p := h.proof
+	if p == nil || (p.addr != "spectra-t0.moex.com:59001" && p.addr != "spectra-t1.moex.com:9001") {
+		return false
+	}
+	raw := &p.raw
+	if h.ServerNext != raw.ServerNext || h.ConfirmedNext != raw.ConfirmedNext || h.First != raw.First ||
+		h.Next != raw.Next || h.Next != h.ServerNext || h.First > h.Next || uint64(len(h.Hashes)) != h.Next-h.First ||
+		h.SystemEvents != raw.SystemEvents || !slices.Equal(h.Hashes, raw.Hashes) {
+		return false
+	}
+	if p.checkpoint == nil {
+		return h.First == 1 && h.Next > 1 && h.ConfirmedNext == 0
+	}
+	return h.First == h.ConfirmedNext && h.First == p.checkpoint.ConfirmedNext
+}
+
+// RestoreTWIMEExecutions installs a verified checkpoint and its reconciled
+// suffix, or the legacy full history with zero opening position. It does
+// not create open orders or notify subscribers. Install TWIMEApply first.
 func (c *Client) RestoreTWIMEExecutions(h TWIMEHistory, symbol string, session int32) error {
-	invalid := errors.New("inconsistent TWIME execution history")
+	invalid := errInvalidHistory
 	cfg := c.cfg.TWIME
 	p := h.proof
 	recovery := map[string]string{"spectra-t0.moex.com:59000": "spectra-t0.moex.com:59001", "spectra-t1.moex.com:9000": "spectra-t1.moex.com:9001"}
-	if p == nil || p.addr == "" || recovery[cfg.Addr] != p.addr || cfg.Account != p.account || !cfg.Journal.Guarded() || sha256.Sum256([]byte(cfg.Credentials)) != p.login || session <= 0 || symbol == "" || h.First != 1 || p.raw.First != 1 || h.Next != p.raw.Next || h.Next < 2 || !slices.Equal(h.Hashes, p.raw.Hashes) {
+	if !h.validRecovery() || recovery[cfg.Addr] != p.addr || cfg.Account != p.account || !cfg.Journal.Guarded() ||
+		sha256.Sum256([]byte(cfg.Credentials)) != p.login || session <= 0 || session == twime.NullInt32 || symbol == "" {
 		return invalid
 	}
 	security, ok := c.SecurityIDFor(symbol)
-	if !ok || security <= 0 {
+	if !ok || security <= 0 || security == twime.NullInt32 {
+		return invalid
+	}
+	cp := p.checkpoint
+	if cp != nil && (session != cp.Session || symbol != cp.Symbol || security != cp.SecurityID || cfg.Account != cp.Account) {
 		return invalid
 	}
 	rows, ok := p.raw.SingleExecutions()
@@ -112,11 +227,24 @@ func (c *Client) RestoreTWIMEExecutions(h TWIMEHistory, symbol string, session i
 	}
 	fills := make(map[twimeFillKey]twimeFillValue)
 	positions := newPositionTracker()
+	if cp != nil {
+		positions.Seed(symbol, cp.Quantity, cp.AvgEntryPrice)
+		for _, r := range cp.Fills {
+			if !validHistoryFill(r) || r.TradingSessionID != session || r.SecurityID != security {
+				return invalid
+			}
+			fill := singleFill(r)
+			if _, seen := fills[fill.key]; seen {
+				return invalid
+			}
+			fills[fill.key] = fill.value
+		}
+	}
 	for _, r := range rows {
 		if r.TradingSessionID != session || r.SecurityID != security {
 			continue
 		}
-		if r.OrderID <= 0 || r.TrdMatchID <= 0 || r.LastPx <= 0 || r.LastQty == 0 || r.LastQty == twime.NullUint32 || r.OrderQty == twime.NullUint32 || r.Side != twime.SideBuy && r.Side != twime.SideSell {
+		if !validHistoryFill(r) {
 			return invalid
 		}
 		fill := singleFill(r)
@@ -128,12 +256,19 @@ func (c *Client) RestoreTWIMEExecutions(h TWIMEHistory, symbol string, session i
 			continue
 		}
 		fills[k] = v
-		positions.ApplyFill(symbol, sideFromTWIME(r.Side), int64(r.LastQty), decimalFromSIMBAMantissa(r.LastPx), twimeMs(r.Timestamp))
+		if !positions.tryApplyFill(symbol, sideFromTWIME(r.Side), int64(r.LastQty), decimalFromSIMBAMantissa(r.LastPx), twimeMs(r.Timestamp)) {
+			return invalid
+		}
 	}
 	c.twimeMu.Lock()
 	defer c.twimeMu.Unlock()
 	c.openOrdersMu.Lock()
 	defer c.openOrdersMu.Unlock()
+	c.simbaMu.Lock()
+	defer c.simbaMu.Unlock()
+	if c.symbolToSecurityID[symbol] != security || c.securityIDToSymbol[security] != symbol {
+		return invalid
+	}
 	c.positions.mu.Lock()
 	defer c.positions.mu.Unlock()
 	if c.twimeLeg != nil || c.twimeNextSeq != 0 || c.twimeRestored || len(c.twimeFills) != 0 || len(c.openOrders) != 0 || len(c.positions.positions) != 0 || c.fillConflict.Load() {
@@ -144,7 +279,17 @@ func (c *Client) RestoreTWIMEExecutions(h TWIMEHistory, symbol string, session i
 	c.twimeFills = fills
 	c.positions.positions = positions.positions
 	c.twimeRestored = true
+	if cp != nil {
+		c.twimeNextSeq = h.Next
+		c.twimeLast = TWIMEState{ServerNext: h.ServerNext, Next: h.Next, Received: h.Next - 1, Decoded: h.Next - 1, Applied: h.Next - 1}
+	}
 	return nil
+}
+
+func validHistoryFill(r twime.ExecutionSingleReport) bool {
+	return r.OrderID > 0 && r.OrderID != twime.NullInt64 && r.TrdMatchID > 0 && r.TrdMatchID != twime.NullInt64 &&
+		r.LastPx > 0 && r.LastPx != twime.NullInt64 && r.LastQty > 0 && r.LastQty != twime.NullUint32 &&
+		r.OrderQty != twime.NullUint32 && (r.Side == twime.SideBuy || r.Side == twime.SideSell)
 }
 
 // TWIMEReplacement возвращает пару номеров при совпадении ссылки владельца.
@@ -174,24 +319,35 @@ func (c *Client) RecoveredTWIMECancel(session, link int32, order int64) bool {
 		r.OrderQty == 1 && r.Flags.Has(twime.FlagCancel) && !r.Flags.Has(twime.FlagCOD) && !r.Flags.Has(twime.FlagDueToCrossCancel)
 }
 
-// TWIMEOrderEvent описывает один ответ для сверки с журналом владельца.
-// У отмены и замены инструмент и сторона определяются по исходной заявке.
+// TWIMEOrderEvent is a numbered reply for reconciliation. Cancels and
+// replacements require instrument and side from the original order.
 type TWIMEOrderEvent struct {
 	Seq, ClientID           uint64
 	Link, Session, Security int32
 	Order, Previous, Trade  int64
 	Kind, Side, Price       string
 	Remaining, Quantity     uint32
+	// TotalAffectedOrders is the signed count from a "mass-cancel" summary.
+	// Zero is valid. Session and Security are absent on this template.
+	TotalAffectedOrders int32
+	// Lifecycle events and mass cancel summaries carry the wire timestamp.
+	EventID      int64
+	TradSesEvent uint8
+	Timestamp    uint64
 }
 
-// OrderEvents возвращает отдельную копию только для полной истории Recovery.
-// Неизвестный ответ запрещает использовать частичную последовательность.
+// OrderEvents returns copies for full Recovery only. Even a complete range
+// cannot establish the outcome of an absent request. Session rejects are
+// unnumbered. Checkpoint suffixes are available to TWIMEVerifyHistory only.
 func (h TWIMEHistory) OrderEvents() ([]TWIMEOrderEvent, bool) {
-	p := h.proof
-	if p == nil || h.First != 1 || p.raw.First != 1 || h.Next != p.raw.Next || h.Next < 2 || uint64(len(h.Hashes)) != h.Next-1 || !slices.Equal(h.Hashes, p.raw.Hashes) || (p.addr != "spectra-t0.moex.com:59001" && p.addr != "spectra-t1.moex.com:9001") {
+	if !h.validRecovery() || h.proof.checkpoint != nil {
 		return nil, false
 	}
-	rows, ok := p.raw.Replies()
+	return rawOrderEvents(h.proof.raw, nil)
+}
+
+func rawOrderEvents(raw twime.History, cp *TWIMECheckpoint) ([]TWIMEOrderEvent, bool) {
+	rows, ok := raw.Replies()
 	if !ok {
 		return nil, false
 	}
@@ -200,10 +356,33 @@ func (h TWIMEHistory) OrderEvents() ([]TWIMEOrderEvent, bool) {
 		e := TWIMEOrderEvent{Seq: row.Seq}
 		var side twime.Side
 		switch r := row.Message.(type) {
+		case twime.OrderMassCancelResponse:
+			// Only the checkpoint verifier can establish the scope of 7007.
+			if cp == nil || r.TotalAffectedOrders < 0 {
+				return nil, false
+			}
+			e.Kind, e.ClientID, e.Timestamp = "mass-cancel", r.ClOrdID, r.Timestamp
+			e.TotalAffectedOrders = r.TotalAffectedOrders
+			out = append(out, e)
+			continue
+		case twime.SystemEvent:
+			if cp == nil {
+				continue
+			}
+			e.Kind, e.Session, e.Timestamp = "system", r.TradingSessionID, r.Timestamp
+			e.EventID, e.TradSesEvent = r.EventID, uint8(r.TradSesEvent)
+		case twime.EmptyBook:
+			if cp == nil {
+				continue
+			}
+			e.Kind, e.Session, e.Timestamp = "empty-book", r.TradingSessionID, r.Timestamp
 		case twime.NewOrderSingleResponse:
 			e.Kind, e.ClientID, e.Link, e.Order, e.Session, e.Security, e.Remaining, side = "new", r.ClOrdID, r.ClOrdLinkID, r.OrderID, r.TradingSessionID, r.SecurityID, r.OrderQty, r.Side
 			e.Price = decimalFromSIMBAMantissa(r.Price).String()
 		case twime.ExecutionSingleReport:
+			if cp != nil && !validHistoryFill(r) {
+				return nil, false
+			}
 			e.Kind, e.ClientID, e.Link, e.Order, e.Session, e.Security, e.Remaining, side = "fill", r.ClOrdID, r.ClOrdLinkID, r.OrderID, r.TradingSessionID, r.SecurityID, r.OrderQty, r.Side
 			e.Price, e.Quantity, e.Trade = decimalFromSIMBAMantissa(r.LastPx).String(), r.LastQty, r.TrdMatchID
 		case twime.OrderCancelResponse:
@@ -217,7 +396,13 @@ func (h TWIMEHistory) OrderEvents() ([]TWIMEOrderEvent, bool) {
 		default:
 			return nil, false
 		}
+		if cp != nil && (e.Session != cp.Session || e.Remaining == twime.NullUint32) {
+			return nil, false
+		}
 		if e.Kind == "new" || e.Kind == "fill" {
+			if cp != nil && e.Security != cp.SecurityID {
+				return nil, false
+			}
 			switch side {
 			case twime.SideBuy:
 				e.Side = "buy"

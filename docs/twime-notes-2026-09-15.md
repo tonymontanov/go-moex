@@ -74,11 +74,11 @@
 - `RetransmitRequest` на транзакционном шлюзе — ≤ 10 сообщений за запрос,
   `Retransmission` приходит примерно через секунду, за ней ровно `Count`
   прикладных кадров; в это время сервер не шлёт живые сообщения. Отдельный
-  recovery-шлюз (тот же логин, другой порт) отдаёт до 1000 за запрос — не
-  реализован.
+  recovery-шлюз (тот же логин, другой порт) отдаёт до 1000 за запрос.
 - Сообщения чистятся между 01:00 и 05:00 MSK, счётчик сбрасывается: новый
-  `NextSeqNo` может быть меньше прежнего — сессия принимает серверное
-  значение без recovery.
+  `NextSeqNo` может быть меньше прежнего.
+  The current SDK blocks a reconnect below the saved cursor. See
+  [checkpoint recovery and limits](twime-journal.md#reconciliation-from-a-checkpoint).
 - Terminate — рукопожатие: инициатор ждёт ответный `Terminate` (ранний
   разрыв TCP теряет `ExecutionSingleReport` в полёте). Сервер после своего
   `Terminate` закрывает TCP сам.

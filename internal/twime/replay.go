@@ -2,11 +2,29 @@ package twime
 
 import "fmt"
 
-// Replay запрашивает уже опубликованный диапазон на выделенной сессии.
-// Обработчик обязан отличать Retransmitted от новых ответов. Разбивка на
-// блоки та же, что при автоматическом восстановлении. До завершения
-// выдачи новые команды заблокированы. После Recovered проверить Err.
+// replayRange is half-open. Validate in uint64 before narrowing a block
+// count to its wire type. The server position is an upper bound, not a count.
+type replayRange struct {
+	first, next uint64
+}
+
+func (r replayRange) validate(serverNext uint64, limit int) error {
+	if r.first == 0 || r.first >= r.next || r.next > serverNext || r.next == NullUint64 {
+		return fmt.Errorf("%w: invalid replay range [%d,%d)", ErrRecovery, r.first, r.next)
+	}
+	if limit < 0 || r.next-r.first > uint64(limit) {
+		return fmt.Errorf("%w: gap %d over limit", ErrRecovery, r.next-r.first)
+	}
+	return nil
+}
+
+// Replay requests previously published replies on a dedicated session.
+// It does not rewind application progress. Check Err after Recovered.
 func (s *Session) Replay(from uint64, count uint32) error {
+	return s.replay(replayRange{from, from + uint64(count)})
+}
+
+func (s *Session) replay(r replayRange) error {
 	s.recMu.Lock()
 	select {
 	case <-s.done:
@@ -18,15 +36,10 @@ func (s *Session) Replay(from uint64, count uint32) error {
 		s.recMu.Unlock()
 		return ErrRecovering
 	}
-	next := s.nextSeq.Load()
-	if from == 0 || count == 0 || from >= next || uint64(count) > next-from || s.cfg.MaxRecoverMessages < 0 || uint64(count) > uint64(s.cfg.MaxRecoverMessages) {
-		s.recMu.Unlock()
-		return fmt.Errorf("%w: invalid replay range", ErrRecovery)
-	}
-	s.startRecoveryLocked(from, from+uint64(count))
-	err := s.requestNextChunkLocked()
+	err := s.startRecoveryLocked(r)
+	started := s.recActive
 	s.recMu.Unlock()
-	if err != nil {
+	if err != nil && started {
 		s.fail(err)
 	}
 	return err
