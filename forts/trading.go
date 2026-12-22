@@ -39,14 +39,22 @@ type massCancelResult struct {
 }
 
 // CreateOrder sends a New Order Single and waits for the first Execution
-// Report (ExecType=New or Rejected). Further fills are delivered via
-// WatchOpenOrders / GetOpenOrders, not this call's return value.
+// Report (ExecType=New or Rejected) — or, on TWIME, for
+// NewOrderSingleResponse / BusinessMessageReject. Further fills are
+// delivered via WatchOpenOrders / GetOpenOrders, not this call's return
+// value.
 func (tc *TradingClient) CreateOrder(ctx context.Context, req types.CreateOrderRequest) (*types.OrderInfo, error) {
 	if req.Quantity <= 0 {
-		return nil, moex.NewError(moex.TransportFIX, moex.ErrorKindInvalidRequest, "", "forts: CreateOrderRequest.Quantity must be > 0", nil)
+		return nil, moex.NewError(tc.c.orderEntryTransport(), moex.ErrorKindInvalidRequest, "", "forts: CreateOrderRequest.Quantity must be > 0", nil)
 	}
 	if req.Price.IsZero() {
-		return nil, moex.NewError(moex.TransportFIX, moex.ErrorKindInvalidRequest, "", "forts: CreateOrderRequest.Price is required — FORTS FIX Gate has no Market OrdType, send an aggressive limit price with TimeInForceIOC/FOK instead", nil)
+		return nil, moex.NewError(tc.c.orderEntryTransport(), moex.ErrorKindInvalidRequest, "", "forts: CreateOrderRequest.Price is required — FORTS has no Market OrdType, send an aggressive limit price with TimeInForceIOC/FOK instead", nil)
+	}
+	if leg := tc.c.twime(); leg != nil {
+		return leg.createOrder(ctx, req)
+	}
+	if req.ClOrdLinkID != 0 || req.ExpectedSecurityID != 0 {
+		return nil, moex.NewError(moex.TransportFIX, moex.ErrorKindInvalidRequest, "", "forts: order link or security ID requires TWIME", nil)
 	}
 
 	var session *fix.Session
@@ -90,6 +98,9 @@ func (tc *TradingClient) CreateOrder(ctx context.Context, req types.CreateOrderR
 // CancelOrder sends an Order Cancel Request and waits for the resulting
 // Execution Report (ExecType=Canceled) or Order Cancel Reject.
 func (tc *TradingClient) CancelOrder(ctx context.Context, req types.CancelOrderRequest) (*types.OrderInfo, error) {
+	if leg := tc.c.twime(); leg != nil {
+		return leg.cancelOrder(ctx, req)
+	}
 	var session *fix.Session
 	var err error
 	session, err = tc.c.session()
@@ -129,6 +140,13 @@ func (tc *TradingClient) CancelOrder(ctx context.Context, req types.CancelOrderR
 // ModifyOrder sends an Order Cancel/Replace Request (price/quantity only —
 // FORTS does not support side/symbol replacement).
 func (tc *TradingClient) ModifyOrder(ctx context.Context, req types.ModifyOrderRequest) (*types.OrderInfo, error) {
+	if leg := tc.c.twime(); leg != nil {
+		return leg.modifyOrder(ctx, req)
+	}
+	if req.ClOrdLinkID != 0 {
+		return nil, moex.NewError(moex.TransportFIX, moex.ErrorKindInvalidRequest, "", "forts: ClOrdLinkID requires TWIME", nil)
+	}
+
 	var session *fix.Session
 	var err error
 	session, err = tc.c.session()
@@ -170,6 +188,9 @@ func (tc *TradingClient) ModifyOrder(ctx context.Context, req types.ModifyOrderR
 // symbol/side/account as provided (zero values mean "all", matching the
 // FIX Gate default semantics — see fields.go doc on MassCancelRequestType).
 func (tc *TradingClient) CancelAllOrders(ctx context.Context, symbol string, side types.Side, account string) error {
+	if leg := tc.c.twime(); leg != nil {
+		return leg.cancelAll(ctx, symbol, side, account)
+	}
 	var session *fix.Session
 	var err error
 	session, err = tc.c.session()
@@ -210,6 +231,15 @@ func (tc *TradingClient) CancelAllOrders(ctx context.Context, symbol string, sid
 	return nil
 }
 
+// Каждый читатель получает свой снимок. Входящие исполнения меняют
+// внутреннюю заявку под openOrdersMu и не должны менять уже выданные данные.
+func orderCopy(o *types.OrderInfo) *types.OrderInfo {
+	v := *o
+	v.Price = o.Price.Copy()
+	v.AvgPx = o.AvgPx.Copy()
+	return &v
+}
+
 // GetOpenOrders returns the local snapshot of tracked orders. FIX Gate has
 // no "list all open orders" request — this reflects every Execution Report
 // observed since Connect(). Call it AFTER Connect, before assuming it is
@@ -227,7 +257,7 @@ func (tc *TradingClient) GetOpenOrders(symbol string) []*types.OrderInfo {
 		if symbol != "" && o.Symbol != symbol {
 			continue
 		}
-		out = append(out, o)
+		out = append(out, orderCopy(o))
 	}
 	return out
 }
@@ -296,9 +326,9 @@ func (c *Client) handleExecutionReport(msg *fix.Message) {
 	var execType, _ = msg.GetStr(fix.TagExecType)
 	switch execType {
 	case string(types.ExecTypeCanceled):
-		c.cancelCorrelator.Resolve(clOrdID, info, nil)
+		c.cancelCorrelator.Resolve(clOrdID, orderCopy(info), nil)
 	default:
-		c.orderCorrelator.Resolve(clOrdID, info, nil)
+		c.orderCorrelator.Resolve(clOrdID, orderCopy(info), nil)
 	}
 
 	c.fanOutOrder(info)
@@ -337,7 +367,7 @@ func (c *Client) fanOutOrder(info *types.OrderInfo) {
 	defer c.orderWatchMu.Unlock()
 	for _, ch := range c.orderWatchers {
 		select {
-		case ch <- info:
+		case ch <- orderCopy(info):
 		default:
 			c.logger.Warn("forts: WatchOpenOrders subscriber is too slow, dropping update", moex.Int("order_id", info.OrderID))
 		}

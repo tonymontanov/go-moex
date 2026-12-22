@@ -13,6 +13,10 @@ import "github.com/shopspring/decimal"
 // ModifyOrderRequest — order price/quantity replace parameters. Exactly one
 // of OrderID / OrigClientOrderID must be set, same rule as CancelOrderRequest.
 type ModifyOrderRequest struct {
+	// ClOrdLinkID — внешний номер TWIME, тег 583. Ноль оставляет обычное
+	// поведение SDK. Область уникальности обеспечивает владелец сессии.
+	ClOrdLinkID int32
+
 	Symbol string
 	Side   Side
 	// ClientOrderID — new ClOrdID for the replaced order (tag 11, mandatory).
