@@ -41,8 +41,8 @@ func TestMantissaFromDecimal(t *testing.T) {
 		if err != nil {
 			t.Fatalf("decimal.NewFromString(%q): %v", c.in, err)
 		}
-		var got int64 = mantissaFromDecimal(d)
-		if got != c.want {
+		got, ok := mantissaFromDecimal(d)
+		if !ok || got != c.want {
 			t.Errorf("mantissaFromDecimal(%s) = %d, want %d", c.in, got, c.want)
 		}
 	}
@@ -51,8 +51,8 @@ func TestMantissaFromDecimal(t *testing.T) {
 func TestMantissaDecimalRoundTrip(t *testing.T) {
 	var mantissas = []int64{0, 123450, -987650, 100000, 1}
 	for _, m := range mantissas {
-		var got int64 = mantissaFromDecimal(decimalFromSIMBAMantissa(m))
-		if got != m {
+		got, ok := mantissaFromDecimal(decimalFromSIMBAMantissa(m))
+		if !ok || got != m {
 			t.Errorf("round trip mismatch: mantissa=%d -> decimal -> mantissa=%d", m, got)
 		}
 	}
@@ -89,5 +89,40 @@ func TestFixNowTimestampFormat(t *testing.T) {
 	}
 	if parseFIXTimestampMs(s) == 0 {
 		t.Errorf("fixNowTimestamp() produced a string that parseFIXTimestampMs rejects: %q", s)
+	}
+}
+
+func BenchmarkOrderDecimal5(b *testing.B) {
+	price := decimal.RequireFromString("33191.5")
+	b.ReportAllocs()
+	for b.Loop() {
+		if m, ok := mantissaFromDecimal(price); !ok || m != 3319150000 {
+			b.Fatal("incorrect price")
+		}
+	}
+}
+
+func TestExactDecimal5Boundaries(t *testing.T) {
+	for _, tc := range []struct {
+		input string
+		want  int64
+	}{
+		{"1.0000000000000000000000000", 100000}, {"0.00001", 1},
+		{"99999999999.99999", 9999999999999999}, {"-99999999999.99999", -9999999999999999},
+		{"1e10", 1000000000000000},
+	} {
+		got, ok := mantissaFromDecimal(decimal.RequireFromString(tc.input))
+		if !ok || got != tc.want {
+			t.Fatalf("%s: %d %v", tc.input, got, ok)
+		}
+	}
+	for _, d := range []decimal.Decimal{
+		decimal.New(1, 2147483647), decimal.New(1, -2147483648),
+		decimal.RequireFromString("1.000001"), decimal.RequireFromString("-100000000000"),
+		decimal.RequireFromString("184467440737095.51617"), decimal.RequireFromString("0.0000099"),
+	} {
+		if _, ok := mantissaFromDecimal(d); ok {
+			t.Fatal("inexact or out-of-range value accepted")
+		}
 	}
 }

@@ -301,7 +301,7 @@ func TestManagedTWIMEFinalRecoveryFailure(t *testing.T) {
 				synctest.Wait()
 				state := c.TWIMEState()
 				if state.Recovering != replay || state.Received != 2 || state.Decoded != 2 || state.Applied != 1 ||
-					len(l.pending) != 1 || len(g.Inbound()) != 0 || len(sent) != 0 {
+					len(c.twimeIntents) != 1 || c.twimeIntents[41].kind != twimeReqNew || len(l.orderCorrelator.pending) != 1 || len(g.Inbound()) != 0 || len(sent) != 0 {
 					t.Errorf("missing pending order or premature send %+v", state)
 				}
 				close(release)

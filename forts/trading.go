@@ -20,6 +20,8 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/shopspring/decimal"
@@ -29,45 +31,32 @@ import (
 )
 
 // TradingClient — FORTS order entry.
-type TradingClient struct{ c *Client }
-
-// massCancelResult — outcome of an Order Mass Cancel Request (§4.1.3/4.1.8).
-type massCancelResult struct {
-	Accepted            bool
-	TotalAffectedOrders int64
-	RejectReasonText    string
+type TradingClient struct {
+	c       *Client
+	futures atomic.Pointer[orderDirectory]
 }
 
-// CreateOrder sends a New Order Single and waits for the first Execution
-// Report (ExecType=New or Rejected) — or, on TWIME, for
-// NewOrderSingleResponse / BusinessMessageReject. Further fills are
-// delivered via WatchOpenOrders / GetOpenOrders, not this call's return
-// value.
-func (tc *TradingClient) CreateOrder(ctx context.Context, req types.CreateOrderRequest) (*types.OrderInfo, error) {
-	if req.Quantity <= 0 {
-		return nil, moex.NewError(tc.c.orderEntryTransport(), moex.ErrorKindInvalidRequest, "", "forts: CreateOrderRequest.Quantity must be > 0", nil)
-	}
-	if req.Price.IsZero() {
-		return nil, moex.NewError(tc.c.orderEntryTransport(), moex.ErrorKindInvalidRequest, "", "forts: CreateOrderRequest.Price is required — FORTS has no Market OrdType, send an aggressive limit price with TimeInForceIOC/FOK instead", nil)
-	}
-	if leg := tc.c.twime(); leg != nil {
-		return leg.createOrder(ctx, req)
-	}
-	if req.ClOrdLinkID != 0 || req.ExpectedSecurityID != 0 {
-		return nil, moex.NewError(moex.TransportFIX, moex.ErrorKindInvalidRequest, "", "forts: order link or security ID requires TWIME", nil)
-	}
+type orderDirectory struct {
+	directory *FuturesDirectory
+	session   int32
+	maxAge    time.Duration
+	unique    sync.Map // SecurityID -> generation with a unique primary symbol
+}
 
-	var session *fix.Session
-	var err error
-	session, err = tc.c.session()
-	if err != nil {
-		return nil, err
-	}
+// SetFuturesDirectory requires fresh, agreeing definitions for subsequent
+// CreateOrder and ModifyOrder calls on this client. Nil or incomplete data
+// blocks both operations. Known TWIME orders can still be canceled.
+// Without this setting the client checks wire precision and range only.
+func (tc *TradingClient) SetFuturesDirectory(d *FuturesDirectory, session int32, maxAge time.Duration) {
+	tc.futures.Store(&orderDirectory{directory: d, session: session, maxAge: maxAge})
+}
 
-	var clOrdID string = req.ClientOrderID
-	if clOrdID == "" {
-		clOrdID = tc.c.clOrdIDGen.Next()
-	}
+func (p orderParams) setFIXFields(msg *fix.Message) {
+	msg.SetInt(fix.TagOrderQty, p.quantity)
+	msg.SetStr(fix.TagPrice, decimalFromSIMBAMantissa(p.price).StringFixed(5))
+}
+
+func (p orderParams) newFIXOrder(clOrdID string, req types.CreateOrderRequest) *fix.Message {
 	var tif types.TimeInForce = req.TimeInForce
 	if tif == "" {
 		tif = types.TimeInForceDay
@@ -80,12 +69,65 @@ func (tc *TradingClient) CreateOrder(ctx context.Context, req types.CreateOrderR
 	msg.SetStr(fix.TagAccount, req.Account)
 	msg.SetStr(fix.TagTimeInForce, string(tif))
 	msg.SetStr(fix.TagSide, string(req.Side))
-	msg.SetInt(fix.TagOrderQty, req.Quantity)
-	msg.SetStr(fix.TagPrice, req.Price.StringFixed(5))
+	p.setFIXFields(msg)
 	msg.SetStr(fix.TagTransactTime, fixNowTimestamp())
 	if tif == types.TimeInForceGTD {
 		msg.SetStr(fix.TagExpireDate, req.ExpireDateYYYYMMDD)
 	}
+	return msg
+}
+
+func (p orderParams) replaceFIXOrder(clOrdID string, req types.ModifyOrderRequest) *fix.Message {
+	var msg *fix.Message = fix.NewMessage(fix.MsgTypeOrderCancelReplace)
+	msg.SetStr(fix.TagClOrdID, clOrdID)
+	if req.OrderID != 0 {
+		msg.SetInt(fix.TagOrderID, req.OrderID)
+	}
+	if req.OrigClientOrderID != "" {
+		msg.SetStr(fix.TagOrigClOrdID, req.OrigClientOrderID)
+	}
+	p.setFIXFields(msg)
+	msg.SetStr(fix.TagSymbol, req.Symbol)
+	msg.SetStr(fix.TagSide, string(req.Side))
+	msg.SetStr(fix.TagTransactTime, fixNowTimestamp())
+	return msg
+}
+
+// massCancelResult — outcome of an Order Mass Cancel Request (§4.1.3/4.1.8).
+type massCancelResult struct {
+	Accepted            bool
+	TotalAffectedOrders int64
+	RejectReasonText    string
+}
+
+// CreateOrder sends a New Order Single and waits for the first Execution
+// Report (ExecType=New or Rejected) — or, on TWIME, for
+// NewOrderSingleResponse, an early execution or a reject. Further fills are
+// delivered via WatchOpenOrders / GetOpenOrders, not this call's return
+// value.
+func (tc *TradingClient) CreateOrder(ctx context.Context, req types.CreateOrderRequest) (*types.OrderInfo, error) {
+	params, err := tc.orderParams(req.Symbol, req.ExpectedSecurityID, req.Price, req.Quantity, false)
+	if err != nil {
+		return nil, err
+	}
+	if leg := tc.c.twime(); leg != nil {
+		return leg.createOrder(ctx, req, params)
+	}
+	if req.ClOrdLinkID != 0 || req.ExpectedSecurityID != 0 {
+		return nil, moex.NewError(moex.TransportFIX, moex.ErrorKindInvalidRequest, "", "forts: order link or security ID requires TWIME", nil)
+	}
+
+	var session *fix.Session
+	session, err = tc.c.session()
+	if err != nil {
+		return nil, err
+	}
+
+	var clOrdID string = req.ClientOrderID
+	if clOrdID == "" {
+		clOrdID = tc.c.clOrdIDGen.Next()
+	}
+	msg := params.newFIXOrder(clOrdID, req)
 
 	var ch chan result[*types.OrderInfo] = tc.c.orderCorrelator.Register(clOrdID)
 	if _, err = session.SendApp(msg); err != nil {
@@ -143,12 +185,15 @@ func (tc *TradingClient) ModifyOrder(ctx context.Context, req types.ModifyOrderR
 	if leg := tc.c.twime(); leg != nil {
 		return leg.modifyOrder(ctx, req)
 	}
-	if req.ClOrdLinkID != 0 {
-		return nil, moex.NewError(moex.TransportFIX, moex.ErrorKindInvalidRequest, "", "forts: ClOrdLinkID requires TWIME", nil)
+	if req.ClOrdLinkID != 0 || req.ExpectedSecurityID != 0 {
+		return nil, moex.NewError(moex.TransportFIX, moex.ErrorKindInvalidRequest, "", "forts: order link or security ID requires TWIME", nil)
+	}
+	params, err := tc.orderParams(req.Symbol, 0, req.NewPrice, req.NewQuantity, true)
+	if err != nil {
+		return nil, err
 	}
 
 	var session *fix.Session
-	var err error
 	session, err = tc.c.session()
 	if err != nil {
 		return nil, err
@@ -162,19 +207,7 @@ func (tc *TradingClient) ModifyOrder(ctx context.Context, req types.ModifyOrderR
 		clOrdID = tc.c.clOrdIDGen.Next()
 	}
 
-	var msg *fix.Message = fix.NewMessage(fix.MsgTypeOrderCancelReplace)
-	msg.SetStr(fix.TagClOrdID, clOrdID)
-	if req.OrderID != 0 {
-		msg.SetInt(fix.TagOrderID, req.OrderID)
-	}
-	if req.OrigClientOrderID != "" {
-		msg.SetStr(fix.TagOrigClOrdID, req.OrigClientOrderID)
-	}
-	msg.SetInt(fix.TagOrderQty, req.NewQuantity)
-	msg.SetStr(fix.TagPrice, req.NewPrice.StringFixed(5))
-	msg.SetStr(fix.TagSymbol, req.Symbol)
-	msg.SetStr(fix.TagSide, string(req.Side))
-	msg.SetStr(fix.TagTransactTime, fixNowTimestamp())
+	msg := params.replaceFIXOrder(clOrdID, req)
 
 	var ch chan result[*types.OrderInfo] = tc.c.orderCorrelator.Register(clOrdID)
 	if _, err = session.SendApp(msg); err != nil {
@@ -254,7 +287,7 @@ func (tc *TradingClient) GetOpenOrders(symbol string) []*types.OrderInfo {
 		if o.Status == types.OrdStatusFilled || o.Status == types.OrdStatusCanceled || o.Status == types.OrdStatusRejected {
 			continue
 		}
-		if symbol != "" && o.Symbol != symbol {
+		if symbol != "" && o.Symbol != symbol && tc.c.twimeOrders[o.OrderID].alias != symbol {
 			continue
 		}
 		out = append(out, orderCopy(o))

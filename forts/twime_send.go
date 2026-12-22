@@ -19,9 +19,9 @@ type TWIMESendGuard = twime.SendGuard
 // ErrTWIMESendRevoked indicates that the local guard refused transmission.
 var ErrTWIMESendRevoked = twime.ErrSendRevoked
 
-// ErrTWIMERequestReserved prevents overwriting a waiter or repeating a
-// request whose outcome is unknown, including after a reconnect.
-var ErrTWIMERequestReserved = errors.New("forts: TWIME request pending or awaiting reconciliation")
+// ErrTWIMERequestReserved prevents reuse of a transmitted ClOrdID or
+// overwriting a waiter, including across reconnects on the same client.
+var ErrTWIMERequestReserved = errors.New("forts: TWIME request pending or ID already used")
 
 // SetTWIMESendGuard installs the guard for subsequent TWIME connections.
 // Configure it before Connect. A nil guard disables local authorization.
@@ -41,66 +41,132 @@ func (c *Client) SetTWIMESendGuard(guard TWIMESendGuard) error {
 // reply arrives. Reconciliation must never resubmit the same request.
 func (c *Client) TWIMEUncertainIDs() []uint64 {
 	c.twimeRequestsMu.Lock()
-	var ids []uint64
-	for id, unknown := range c.twimeRequests {
-		if unknown {
-			ids = append(ids, id)
-		}
-	}
+	ids := slices.Clone(c.twimeUncertain)
 	c.twimeRequestsMu.Unlock()
 	slices.Sort(ids)
 	return ids
 }
 
-func sendTWIMERequest[T any](ctx context.Context, l *twimeLeg, corr *correlator[T], id uint64, msg twime.Marshaler, p twimePending) (T, error) {
-	var zero T
+// Only cancellations may proceed after a conflict. Check both before
+// consuming an external permit and after the callback returns.
+func (p twimePending) canWrite(c *Client) bool {
+	switch p.kind {
+	case twimeReqNew, twimeReqReplace:
+		return !p.authorized && !c.TWIMEFillConflict()
+	case twimeReqCancel, twimeReqMassCancel:
+		return !p.authorized
+	default:
+		return false
+	}
+}
+
+// A waiter can be registered while the session is still replaying old
+// responses or waiting for budget. Only expose its terms to the reader
+// at the write boundary. A replay that claimed the ID first vetoes Write.
+func (l *twimeLeg) authorize(ctx context.Context, template uint16, id uint64) bool {
 	c := l.c
-	c.twimeRequestsMu.Lock()
-	if _, exists := c.twimeRequests[id]; exists {
+	if l.guard != nil {
+		c.twimeRequestsMu.Lock()
+		p := c.twimeIntents[id]
 		c.twimeRequestsMu.Unlock()
-		return zero, moex.NewError(moex.TransportTWIME, moex.ErrorKindInvalidRequest, "RequestReserved", "forts: TWIME not sent", ErrTWIMERequestReserved)
-	}
-	if c.twimeRequests == nil {
-		c.twimeRequests = make(map[uint64]bool)
-	}
-	// The next leg may receive the reply before this waiter has returned
-	// from SendTracked. Publish the terms with the ID reservation.
-	if c.twimeApply != nil && (p.kind == twimeReqNew || p.kind == twimeReqReplace) {
-		if c.twimeIntents == nil {
-			c.twimeIntents = make(map[uint64]twimePending)
+		if !p.canWrite(c) || !l.guard(ctx, template, id) {
+			return false
 		}
-		c.twimeIntents[id] = p
 	}
-	c.twimeRequests[id] = false
-	c.twimeRequestsMu.Unlock()
+	c.twimeRequestsMu.Lock()
+	defer c.twimeRequestsMu.Unlock()
+	p := c.twimeIntents[id]
+	if !p.canWrite(c) {
+		return false
+	}
+	p.authorized = true
+	c.twimeIntents[id] = p
+	return true
+}
 
-	// Reserve across all three correlators before publishing the waiter.
-	// The session watcher may retire this leg while Write is in progress.
-	key := clOrdKey(id)
-	l.pendingMu.Lock()
-	l.pending[id] = p
-	ch := corr.Register(key)
-	l.pendingMu.Unlock()
+func (c *Client) initTWIMERequestsLocked() {
+	if c.twimeRequests == nil {
+		c.twimeRequests = make(map[uint64]struct{})
+		c.twimeIntents = make(map[uint64]twimePending)
+	}
+}
 
+func reservedTWIMERequest() error {
+	return moex.NewError(moex.TransportTWIME, moex.ErrorKindInvalidRequest, "RequestReserved", "forts: TWIME not sent", ErrTWIMERequestReserved)
+}
+
+type twimeRequest[T any] struct {
+	leg  *twimeLeg
+	corr *correlator[T]
+	id   uint64
+	key  string
+	ch   chan result[T]
+}
+
+// Register only after claiming an ID across all request kinds and legs.
+// Automatic generation retries only a local collision, never a send.
+func reserveTWIMERequest[T any](l *twimeLeg, corr *correlator[T], requested string, p twimePending) (twimeRequest[T], error) {
+	c := l.c
+	for {
+		id, err := l.nextClOrdID(requested)
+		if err != nil {
+			return twimeRequest[T]{}, err
+		}
+		key := clOrdKey(id)
+		c.openOrdersMu.RLock()
+		_, bound := c.clOrdToOrder[key]
+		_, replaced := c.twimeReplacements[id]
+		_, canceled := c.twimeRestoredCancels[id]
+		c.twimeRequestsMu.Lock()
+		c.openOrdersMu.RUnlock()
+		if _, exists := c.twimeRequests[id]; exists || bound || replaced || canceled {
+			c.twimeRequestsMu.Unlock()
+			if requested != "" {
+				return twimeRequest[T]{}, reservedTWIMERequest()
+			}
+			continue
+		}
+		c.initTWIMERequestsLocked()
+		c.twimeRequests[id] = struct{}{}
+		c.twimeIntents[id] = p
+		ch := corr.Register(key)
+		c.twimeRequestsMu.Unlock()
+		return twimeRequest[T]{leg: l, corr: corr, id: id, key: key, ch: ch}, nil
+	}
+}
+
+func (r twimeRequest[T]) send(ctx context.Context, msg twime.Marshaler) (T, error) {
+	var zero T
+	c := r.leg.c
 	var result T
-	n, err := l.sess.SendTracked(ctx, msg)
+	n, err := r.leg.sess.SendTracked(ctx, msg)
 	unknown := n != 0
 	if err != nil {
-		corr.Resolve(key, zero, nil)
-		l.takePending(id)
-		err = l.sendErr(err)
+		r.corr.Resolve(r.key, zero, nil)
+		err = r.leg.sendErr(err)
 	} else {
-		result, err = corr.Wait(ctx, key, ch)
+		result, err = r.corr.Wait(ctx, r.key, r.ch)
 		// A matched response or explicit reject settles the request.
 		// Cancellation of Wait, disconnect and correlation errors do not.
 		unknown = err != nil && !moex.IsExchange(err) && !moex.IsRateLimit(err) && !moex.IsInvalidRequest(err)
 	}
+	if n != 0 && !unknown {
+		return result, err
+	}
+	id := r.id
 	c.twimeRequestsMu.Lock()
-	if unknown {
-		c.twimeRequests[id] = true
+	// Only a proven zero-byte send releases the ID. An execution can
+	// satisfy CreateOrder before the ACK consumes its terms.
+	if n == 0 {
+		if c.twimeIntents[id].kind == 0 {
+			// A historical response claimed this ID before authorization.
+			err = reservedTWIMERequest()
+		} else {
+			delete(c.twimeRequests, id)
+			delete(c.twimeIntents, id)
+		}
 	} else {
-		delete(c.twimeRequests, id)
-		delete(c.twimeIntents, id)
+		c.twimeUncertain = append(c.twimeUncertain, id)
 	}
 	c.twimeRequestsMu.Unlock()
 	return result, err

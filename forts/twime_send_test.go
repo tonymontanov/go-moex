@@ -80,15 +80,20 @@ func (c faultConn) Write(b []byte) (int, error) {
 
 func checkNoWaiters(t *testing.T, l *twimeLeg) {
 	t.Helper()
-	l.pendingMu.Lock()
-	defer l.pendingMu.Unlock()
+	l.c.twimeRequestsMu.Lock()
+	defer l.c.twimeRequestsMu.Unlock()
+	for id := range l.c.twimeIntents {
+		if !slices.Contains(l.c.twimeUncertain, id) {
+			t.Fatalf("orphaned terms for %d", id)
+		}
+	}
 	l.orderCorrelator.mu.Lock()
 	defer l.orderCorrelator.mu.Unlock()
 	l.cancelCorrelator.mu.Lock()
 	defer l.cancelCorrelator.mu.Unlock()
 	l.massCancelCorrelator.mu.Lock()
 	defer l.massCancelCorrelator.mu.Unlock()
-	if len(l.pending)+len(l.orderCorrelator.pending)+len(l.cancelCorrelator.pending)+len(l.massCancelCorrelator.pending) != 0 {
+	if len(l.orderCorrelator.pending)+len(l.cancelCorrelator.pending)+len(l.massCancelCorrelator.pending) != 0 {
 		t.Fatal("request still registered")
 	}
 }
@@ -112,8 +117,8 @@ func TestPipeSocketOutcome(t *testing.T) {
 			})
 			l := connectPipe(t, c, g, faultConn{conn, mode})
 			req := pipeOrder("41")
-			// Pause watch between failing the order waiter and clearing
-			// pending. Retirement must not be visible in that interval.
+			// Pause watch between failing the order waiter and failing
+			// the other waiters. Retirement must not be visible in that interval.
 			if mode == "drop-after-full" {
 				l.cancelCorrelator.mu.Lock()
 			}

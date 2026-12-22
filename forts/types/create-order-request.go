@@ -20,13 +20,14 @@ type CreateOrderRequest struct {
 	Side   Side
 	// Price — limit price. Mandatory: FORTS FIX Gate has no Market OrdType
 	// (see enums.go doc) — pass an aggressive price + TimeInForceIOC/FOK to
-	// emulate one.
+	// emulate one. Must be nonzero and exactly representable in Price16.5.
+	// SetFuturesDirectory additionally enforces the confirmed price step.
 	Price decimal.Decimal
 	// Quantity — order size in contracts (must be > 0).
 	Quantity int64
-	// ClientOrderID — idempotency key (tag 11). If empty, the SDK generates
-	// one (see forts/id-mapping.go), matching the spec's ClientOrderId
-	// requirement (§5.4 Order lifecycle).
+	// ClientOrderID (tag 11) is generated when empty. FIX treats it as
+	// text. TWIME accepts decimal integers in [1, 2^64-2], ignoring
+	// leading zeros. Use a fresh ID for every transmitted request.
 	ClientOrderID string
 	// TimeInForce — default TimeInForceDay if zero value.
 	TimeInForce TimeInForce
