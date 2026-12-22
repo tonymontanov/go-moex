@@ -13,15 +13,17 @@ import (
 	"time"
 )
 
-// AccountRecord предназначен для независимого разбора закрытой записи.
-// Границы времени относятся к получению событий, а не к чтению файла.
+// AccountRecord describes a closed recording using original event times.
 type AccountRecord struct {
 	Snapshot    Snapshot
 	Funds       FundsSnapshot
 	Start, End  time.Time
 	Last        map[Stream]time.Time
 	Empty       bool
-	Interrupted bool // Была потеря границы потока. Новый снимок не доказывает непрерывность.
+	Interrupted bool // A fresh snapshot cannot restore lost continuity.
+	// MissingFields reports a non-deleted POS or PART row without its
+	// extension, even if the row was later overwritten or rolled back.
+	MissingFields bool
 }
 
 type accountOpening struct {
@@ -78,6 +80,10 @@ func (f accountFrame) apply(r *Replica, out *AccountRecord) error {
 		}
 		f.Row.funds = p
 	}
+	if f.Row != nil && !f.Row.Removed &&
+		(f.Stream == Positions && f.Opening == nil || f.Stream == Participant && f.Funds == nil) {
+		out.MissingFields = true
+	}
 	if f.Kind == "close" || f.Kind == "life" && r.states[f.Stream].life != 0 {
 		out.Interrupted = true
 	}
@@ -88,7 +94,10 @@ func (f accountFrame) apply(r *Replica, out *AccountRecord) error {
 	case "close", "life":
 		delete(out.Last, f.Stream)
 	case "online", "commit", "rollback", "clear":
-		out.Last[f.Stream] = at
+		// An in-transaction clear is pending until commit and may roll back.
+		if !r.states[f.Stream].tx {
+			out.Last[f.Stream] = at
+		}
 	}
 	return nil
 }
@@ -99,36 +108,56 @@ func (out *AccountRecord) finish(r *Replica) error {
 	out.Empty = why == EmptyVisibility
 	var ok bool
 	out.Funds, ok = r.ParticipantFunds()
-	if !ok || why != "" && !out.Empty || len(out.Last) != 4 || out.Snapshot.LatestEventSession <= 0 {
+	if !ok || why != "" && !out.Empty || out.Snapshot.LatestEventSession <= 0 {
+		return errAccountRecord
+	}
+	for _, stream := range accountStreams {
+		cursor := out.Snapshot.Cursors[stream]
+		if !cursor.Online || cursor.Life <= 0 || out.Last[stream].IsZero() {
+			return errAccountRecord
+		}
+	}
+	// A filtered tombstone may advance the table beyond the selected row.
+	part := out.Snapshot.Cursors[Participant]
+	if part.Life != out.Funds.Life || part.Revisions["part"] < out.Funds.Revision {
 		return errAccountRecord
 	}
 	return nil
 }
 
-// AccountRecorder принимает только отфильтрованные события одного ReadAccountWithFunds.
-// Вызывающий отвечает за закрытый файл 0600, Sync и публикацию после Finish.
+// AccountRecorder consumes filtered events of a single account connection.
+// The caller owns the private file (0600), sync and publication after Finish.
 type AccountRecorder struct {
 	dst     io.Writer
+	encoder *json.Encoder
 	digest  hash.Hash
 	replica *Replica
 	out     AccountRecord
 }
 
+// NewAccountRecorder starts a v2 journal for the selected account.
 func NewAccountRecorder(dst io.Writer, account string) (*AccountRecorder, error) {
 	if dst == nil || len(account) != 7 {
 		return nil, errAccountRecord
 	}
 	w := &AccountRecorder{dst: dst, digest: sha256.New(), replica: NewParticipantReplica(account), out: AccountRecord{Last: make(map[Stream]time.Time)}}
-	if err := json.NewEncoder(io.MultiWriter(dst, w.digest)).Encode(RecordHeader{2, account}); err != nil {
+	w.encoder = json.NewEncoder(io.MultiWriter(dst, w.digest))
+	if err := w.encoder.Encode(RecordHeader{2, account}); err != nil {
 		return nil, err
 	}
 	return w, nil
 }
+
+// WriteEvent preserves the callback time, including on transaction boundaries.
+// For callers without a timestamp the time of this call is used.
 func (w *AccountRecorder) WriteEvent(e Event) error {
 	if w.dst == nil {
 		return errAccountRecord
 	}
-	f := accountFrame{Event: e, At: time.Now().UnixNano()}
+	f := accountFrame{Event: e, At: e.ReceivedNS}
+	if f.At == 0 {
+		f.At = time.Now().UnixNano()
+	}
 	if e.Row != nil {
 		row := *e.Row
 		f.Row = &row
@@ -141,23 +170,26 @@ func (w *AccountRecorder) WriteEvent(e Event) error {
 			f.Funds = row.funds
 		}
 	}
-	if err := f.apply(w.replica, &w.out); err != nil {
-		w.dst = nil
-		return err
+	err := f.apply(w.replica, &w.out)
+	if err == nil {
+		err = w.encoder.Encode(f)
 	}
-	err := json.NewEncoder(io.MultiWriter(w.dst, w.digest)).Encode(f)
 	if err != nil {
-		w.dst = nil
+		w.dst, w.encoder = nil, nil
 	}
 	return err
 }
+
+// Ready reports whether the four streams have reached a publishable boundary.
 func (w *AccountRecorder) Ready() bool { return w.dst != nil && w.out.finish(w.replica) == nil }
+
+// Finish writes the checksum and returns the final state without closing dst.
 func (w *AccountRecorder) Finish() (AccountRecord, error) {
 	if !w.Ready() {
 		return AccountRecord{}, errAccountRecord
 	}
 	dst := w.dst
-	w.dst = nil
+	w.dst, w.encoder = nil, nil
 	if err := json.NewEncoder(dst).Encode(accountFrame{Event: Event{Kind: "end"}, Digest: hex.EncodeToString(w.digest.Sum(nil))}); err != nil {
 		return AccountRecord{}, err
 	}
@@ -176,9 +208,8 @@ type RecordedEvent struct {
 	Received time.Time
 }
 
-// AccountEvents выдаёт события только после проверки всей записи v2.
-// Для длинных журналов без необходимости хранить события используйте ReplayAccount.
-// Ограничение количества событий задаёт вызывающий код.
+// AccountEvents returns events only after validating the entire v2 recording.
+// The limit includes control events. ReplayAccount does not retain the events.
 func AccountEvents(src io.Reader, account string, limit int) (AccountRecord, []RecordedEvent, error) {
 	var events []RecordedEvent
 	out, err := replayAccount(src, account, func(e RecordedEvent) error {
@@ -243,6 +274,7 @@ func replayAccount(src io.Reader, account string, collect func(RecordedEvent) er
 			return empty, err
 		}
 		if collect != nil {
+			f.Event.ReceivedNS = f.At
 			if err = collect(RecordedEvent{f.Event, out.End}); err != nil {
 				return empty, err
 			}

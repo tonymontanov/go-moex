@@ -12,6 +12,15 @@ type ParticipantMoney struct {
 	Moment    string `json:"moment"`
 }
 
+// ParticipantMoney returns a copy of the selected PART fields. Visibility-only
+// rows and tombstones carry no monetary evidence.
+func (r *Row) ParticipantMoney() (ParticipantMoney, bool) {
+	if r == nil || r.Removed || r.funds == nil {
+		return ParticipantMoney{}, false
+	}
+	return *r.funds, true
+}
+
 type FundsSnapshot struct {
 	Account  string `json:"account"`
 	Life     int64  `json:"part_life"`
