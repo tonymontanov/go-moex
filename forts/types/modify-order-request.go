@@ -10,22 +10,26 @@ package types
 
 import "github.com/shopspring/decimal"
 
-// ModifyOrderRequest — order price/quantity replace parameters. Exactly one
-// of OrderID / OrigClientOrderID must be set, same rule as CancelOrderRequest.
+// ModifyOrderRequest — order price/quantity replace parameters. Identify
+// the original as in CancelOrderRequest.
 type ModifyOrderRequest struct {
 	// ClOrdLinkID — внешний номер TWIME, тег 583. Ноль оставляет обычное
 	// поведение SDK. Область уникальности обеспечивает владелец сессии.
 	ClOrdLinkID int32
+	// ExpectedSecurityID pins the TWIME instrument when nonzero.
+	ExpectedSecurityID int32
 
 	Symbol string
 	Side   Side
 	// ClientOrderID — new ClOrdID for the replaced order (tag 11, mandatory).
-	// If empty, the SDK generates one.
+	// If empty, the SDK generates one. TWIME uses the same canonical
+	// decimal format for this ID and OrigClientOrderID.
 	ClientOrderID     string
 	OrderID           int64
 	OrigClientOrderID string
-	// NewPrice — new limit price (tag 44, mandatory for OrdType=Limit).
+	// NewPrice follows the same exact price and tick rules as CreateOrderRequest.Price.
 	NewPrice decimal.Decimal
-	// NewQuantity — new order size in contracts (tag 38, mandatory).
+	// NewQuantity is mandatory and positive on FIX. On TWIME zero
+	// preserves the working quantity, positive values replace it.
 	NewQuantity int64
 }

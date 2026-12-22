@@ -62,8 +62,9 @@ type Client struct {
 	twimeApply      TWIMEApply
 	twimeLast       TWIMEState // retained progress and error after retirement
 	twimeRequestsMu sync.Mutex
-	twimeRequests   map[uint64]bool         // false while waiting, true if reconciliation is required
-	twimeIntents    map[uint64]twimePending // managed request terms, protected by twimeRequestsMu
+	twimeRequests   map[uint64]struct{}     // IDs reserved or already used on this client
+	twimeUncertain  []uint64                // Append once per indeterminate send, under twimeRequestsMu.
+	twimeIntents    map[uint64]twimePending // request terms, protected by twimeRequestsMu
 	twimeNextSeq    uint64                  // carried across TWIME sessions for recovery.
 	twimeRestored   bool
 	twimeClOrdID    atomic.Uint64 // last ClOrdID issued on TWIME.
@@ -77,7 +78,7 @@ type Client struct {
 	twimeRestoredCancels map[uint64]cancelAck
 	twimeReplacements    map[uint64]replacementAck
 	twimeFills           map[twimeFillKey]twimeFillValue
-	twimeUnpriced        map[int64]int64 // Объём из подтверждения до прихода отчёта об исполнении.
+	twimeOrders          map[int64]twimeOrderState // Additional evidence for entries in openOrders.
 	fillConflict         atomic.Bool
 	openOrdersMu         sync.RWMutex
 	openOrders           map[int64]*types.OrderInfo
@@ -139,6 +140,7 @@ func NewClient(root *moex.Client) *Client {
 		cancelCorrelator:     newCorrelator[*types.OrderInfo](),
 		massCancelCorrelator: newCorrelator[massCancelResult](),
 		openOrders:           make(map[int64]*types.OrderInfo),
+		twimeOrders:          make(map[int64]twimeOrderState),
 		clOrdToOrder:         make(map[string]int64),
 		positions:            newPositionTracker(),
 		engines:              make(map[int32]*orderbook.Engine),
