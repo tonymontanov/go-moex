@@ -2,6 +2,7 @@ package forts
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -14,6 +15,95 @@ import (
 	"github.com/tonymontanov/go-moex/forts/twimetest"
 	"github.com/tonymontanov/go-moex/internal/twime"
 )
+
+func TestTWIMEReplaceHistory(t *testing.T) {
+	cancel := twime.OrderCancelResponse{ClOrdID: 42, TradingSessionID: 12, OrderID: 410,
+		ClOrdLinkID: 17, OrderQty: 6, Flags: twime.FlagCancel}
+	replace := twime.OrderReplaceResponse{ClOrdID: 42, TradingSessionID: 12, PrevOrderID: 410,
+		OrderID: 411, ClOrdLinkID: 42, OrderQty: 4, Price: 200000, Flags: twime.FlagReplace}
+	for _, test := range []string{"7017", "7018", "unsolicited", "zero", "null-replace", "changed", "same-request", "same-order", "fill"} {
+		t.Run(test, func(t *testing.T) {
+			r, other := cancel, replace
+			var messages []twime.Marshaler
+			switch test {
+			case "7017":
+				messages = []twime.Marshaler{r, r}
+			case "7018":
+				messages = []twime.Marshaler{other, other}
+			case "unsolicited":
+				r.ClOrdID = twime.NullUint64
+				messages = []twime.Marshaler{r}
+			case "zero":
+				r.ClOrdID = 0
+				messages = []twime.Marshaler{r}
+			case "null-replace":
+				other.ClOrdID = twime.NullUint64
+				messages = []twime.Marshaler{other}
+			case "changed":
+				r.OrderQty--
+				messages = []twime.Marshaler{cancel, r}
+			case "same-request":
+				other.PrevOrderID++
+				other.OrderID++
+				messages = []twime.Marshaler{r, other}
+			case "same-order":
+				other.ClOrdID++
+				messages = []twime.Marshaler{other, r}
+			case "fill":
+				fill := managedExecution(1)
+				fill.ClOrdID = r.ClOrdID
+				messages = []twime.Marshaler{r, fill}
+			}
+			h, err := readCheckpointPipe(t, nil, nil, messages...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := checkpointClient(t)
+			err = c.RestoreTWIMEExecutions(h, twSymbol, 12)
+			events, ok := h.OrderEvents()
+			switch test {
+			case "unsolicited":
+				if err != nil || ok || len(c.twimeCancels) != 0 {
+					t.Fatal("unsolicited cancel bound to request", events, err)
+				}
+			case "7017", "7018":
+				if err != nil || !ok || len(events) != 2 || events[0].ClientID != 42 || events[1].ClientID != 42 ||
+					c.RecoveredTWIMECancel(12, 17, 410) {
+					t.Fatal("incorrect recovery evidence", events, err)
+				}
+				if _, ok := c.TWIMEReplacement(12, 42, 410, "2"); ok {
+					t.Fatal("multi-contract reply confirmed as a single contract")
+				}
+				leg := twimeLeg{c: c}
+				a := TWIMEApplication{}
+				if test == "7017" {
+					if events[0].Kind != "cancel" || events[0].Order != 410 || events[0].Link != 17 || events[0].Remaining != 6 {
+						t.Fatal(events)
+					}
+					a.TemplateID, a.Cancel = twime.TemplateOrderCancelResponse, r
+				} else {
+					if events[0].Kind != "replace" || events[0].Previous != 410 || events[0].Order != 411 || events[0].Remaining != 4 {
+						t.Fatal(events)
+					}
+					a.TemplateID, a.Replace = twime.TemplateOrderReplaceResponse, other
+				}
+				if err := leg.validateApplication(&a, &twimeReply{}); err != nil || !a.Duplicate || len(c.twimeIntents) != 0 {
+					t.Fatal("duplicate after restore", a.Duplicate, err)
+				}
+				a.Duplicate = false
+				a.Cancel.OrderQty++
+				a.Replace.OrderQty++
+				if err := leg.validateApplication(&a, &twimeReply{}); !errors.Is(err, ErrTWIMEApply) || a.Duplicate {
+					t.Fatal("changed replay accepted", err)
+				}
+			default:
+				if !errors.Is(err, errInvalidHistory) || c.twimeRestored || len(c.twimeCancels)+len(c.twimeReplacements) != 0 {
+					t.Fatal("conflicting history published", err)
+				}
+			}
+		})
+	}
+}
 
 func TestHistoryUnixIsolation(t *testing.T) {
 	base, err := os.MkdirTemp("", "history-")

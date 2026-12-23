@@ -64,14 +64,18 @@ func (p twimePending) canWrite(c *Client) bool {
 // responses or waiting for budget. Only expose its terms to the reader
 // at the write boundary. A replay that claimed the ID first vetoes Write.
 func (l *twimeLeg) authorize(ctx context.Context, template uint16, id uint64) bool {
-	c := l.c
-	if l.guard != nil {
-		c.twimeRequestsMu.Lock()
-		p := c.twimeIntents[id]
-		c.twimeRequestsMu.Unlock()
-		if !p.canWrite(c) || !l.guard(ctx, template, id) {
-			return false
-		}
+	if l.guard != nil && (!l.c.checkTWIMEWrite(template, id, false) || !l.guard(ctx, template, id)) {
+		return false
+	}
+	return l.c.checkTWIMEWrite(template, id, true)
+}
+
+// Use the reader's lock order. Never hold either lock across the external
+// guard. Fills during recovery, pacing or the guard can invalidate mode 3.
+func (c *Client) checkTWIMEWrite(template uint16, id uint64, authorize bool) bool {
+	if template == twime.TemplateOrderReplaceRequest {
+		c.openOrdersMu.RLock()
+		defer c.openOrdersMu.RUnlock()
 	}
 	c.twimeRequestsMu.Lock()
 	defer c.twimeRequestsMu.Unlock()
@@ -79,8 +83,14 @@ func (l *twimeLeg) authorize(ctx context.Context, template uint16, id uint64) bo
 	if !p.canWrite(c) {
 		return false
 	}
-	p.authorized = true
-	c.twimeIntents[id] = p
+	if p.kind == twimeReqReplace && p.mode == twime.ReplaceModeFixStyleReplace &&
+		(template != twime.TemplateOrderReplaceRequest || !c.twimeOrders[p.orderID].canSetTotal(c.openOrders[p.orderID])) {
+		return false
+	}
+	if authorize {
+		p.authorized = true
+		c.twimeIntents[id] = p
+	}
 	return true
 }
 
@@ -116,7 +126,7 @@ func reserveTWIMERequest[T any](l *twimeLeg, corr *correlator[T], requested stri
 		c.openOrdersMu.RLock()
 		_, bound := c.clOrdToOrder[key]
 		_, replaced := c.twimeReplacements[id]
-		_, canceled := c.twimeRestoredCancels[id]
+		_, canceled := c.twimeCancels[id]
 		c.twimeRequestsMu.Lock()
 		c.openOrdersMu.RUnlock()
 		if _, exists := c.twimeRequests[id]; exists || bound || replaced || canceled {

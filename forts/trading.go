@@ -185,6 +185,9 @@ func (tc *TradingClient) ModifyOrder(ctx context.Context, req types.ModifyOrderR
 	if leg := tc.c.twime(); leg != nil {
 		return leg.modifyOrder(ctx, req)
 	}
+	if req.ReplaceMode != "" {
+		return nil, moex.NewError(moex.TransportFIX, moex.ErrorKindInvalidRequest, "", "forts: explicit replace mode requires TWIME", nil)
+	}
 	if req.ClOrdLinkID != 0 || req.ExpectedSecurityID != 0 {
 		return nil, moex.NewError(moex.TransportFIX, moex.ErrorKindInvalidRequest, "", "forts: order link or security ID requires TWIME", nil)
 	}

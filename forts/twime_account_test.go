@@ -6,9 +6,11 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/shopspring/decimal"
@@ -18,6 +20,210 @@ import (
 	"github.com/tonymontanov/go-moex/forts/types"
 	"github.com/tonymontanov/go-moex/internal/twime"
 )
+
+func TestAccountGatewayReplaceModes(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		mode      types.TWIMEReplaceMode
+		qty, left int64
+		fault     string
+	}{
+		{"keep", types.TWIMEReplaceKeepLeaves, 0, 6, ""},
+		{"set", types.TWIMEReplaceSetLeaves, 8, 8, ""},
+		{"total", types.TWIMEReplaceSetTotal, 8, 4, ""},
+		{"reached", types.TWIMEReplaceSetTotal, 4, 0, ""},
+		{"below", types.TWIMEReplaceSetTotal, 3, 0, ""},
+		{"rejected", types.TWIMEReplaceSetTotal, 4, 6, "reject"},
+		{"lost-7017", types.TWIMEReplaceSetTotal, 4, 0, "lost"},
+		{"lost-7018", types.TWIMEReplaceSetTotal, 8, 4, "lost"},
+		{"refused-7017", types.TWIMEReplaceSetTotal, 4, 0, "refuse"},
+		{"refused-7018", types.TWIMEReplaceSetTotal, 8, 4, "refuse"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				g, conn := twimetest.NewAccountPipe(t, twAccount, twSecurityID)
+				c := pipeClient(t, nil, nil)
+				var events []TWIMEApplication
+				if err := c.SetTWIMEApply(func(a TWIMEApplication) (uint64, error) {
+					if tc.fault == "refuse" && a.SeqNo == 3 && !a.Retransmitted {
+						return 0, errors.New("owner refused reply")
+					}
+					events = append(events, a)
+					return a.SeqNo, nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				connectPipe(t, c, g.Gateway, conn)
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				tr := c.Trading()
+				req := pipeOrder("41")
+				req.Quantity, req.ClOrdLinkID = 10, 41
+				old, err := tr.CreateOrder(ctx, req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				w, ok := g.Working(old.OrderID)
+				if !ok || !g.PublishPartialFill(w, 4) || !g.RequireOrderPermitWithMarket(42, 2, time.Now().Add(time.Second), func() bool {
+					return tc.fault != "reject"
+				}) {
+					t.Fatal("account setup")
+				}
+				synctest.Wait()
+				if tc.fault == "lost" {
+					g.LoseNextReplaceAck()
+				}
+				updates := tr.WatchOpenOrders(ctx)
+				modify := types.ModifyOrderRequest{ClientOrderID: "42", ClOrdLinkID: 42, OrderID: old.OrderID,
+					NewPrice: decimal.NewFromInt(2), NewQuantity: tc.qty, ReplaceMode: tc.mode}
+				got, err := tr.ModifyOrder(ctx, modify)
+				synctest.Wait()
+				var buf bytes.Buffer
+				if e := g.WriteCapture(&buf); e != nil {
+					t.Fatal(e)
+				}
+				s, e := plaza.Replay(&buf, twAccount)
+				if e != nil || !s.Complete() || len(s.Deals) != 1 || s.Positions[0].Quantity != 4 || ctx.Err() != nil {
+					t.Fatal(s, e, err)
+				}
+				if tc.fault == "reject" {
+					open := tr.GetOpenOrders(twSymbol)
+					if !moex.IsExchange(err) || got != nil || len(c.TWIMEUncertainIDs()) != 0 || len(c.twimeIntents) != 0 ||
+						len(events) != 2 || len(updates) != 0 || len(s.OrderLog) != 2 || len(open) != 1 ||
+						open[0].OrderID != old.OrderID || open[0].LeavesQty != 6 || open[0].CumQty != 4 {
+						t.Fatal("rejection changed the order", open, err)
+					}
+					return
+				}
+				next := g.Gateway
+				if tc.fault != "" {
+					if err == nil || got != nil || len(updates) != 0 || !slices.Equal(c.TWIMEUncertainIDs(), []uint64{42}) ||
+						c.TWIMEState().Applied != 2 || len(events) != 2 || len(c.twimeIntents) != 1 {
+						t.Fatal("premature settlement", err, c.TWIMEState())
+					}
+					next, conn = g.RecoveryPipe(t)
+					connectPipe(t, c, next, conn)
+					synctest.Wait()
+					if !slices.Equal(c.TWIMEUncertainIDs(), []uint64{42}) || len(events) != 3 || !events[2].Retransmitted {
+						t.Fatal("lost reply was not reconciled", c.TWIMEState())
+					}
+					if _, err := tr.CreateOrder(ctx, pipeOrder("42")); !errors.Is(err, ErrTWIMERequestReserved) {
+						t.Fatal("retried a transmitted ID")
+					}
+				} else if err != nil || got == nil || len(c.TWIMEUncertainIDs()) != 0 {
+					t.Fatal(got, err)
+				}
+				if len(events) != 3 || c.TWIMEState().Applied != 3 || len(c.twimeIntents) != 0 || c.TWIMEFillConflict() ||
+					c.Account().GetSymbolPosition(twSymbol).Quantity != 4 || s.OrderLog[2].Action != 0 || s.OrderLog[2].Order != old.OrderID {
+					t.Fatal("inconsistent replacement", c.TWIMEState(), s)
+				}
+				closed := nextUpdate(t, updates)
+				if closed.Status != types.OrdStatusCanceled || closed.OrderID != old.OrderID || closed.LeavesQty != 0 || closed.CumQty != 4 {
+					t.Fatal(closed)
+				}
+				if tc.left == 0 {
+					r := events[2].Cancel
+					if events[2].TemplateID != twime.TemplateOrderCancelResponse || r.ClOrdID != 42 || r.ClOrdLinkID != 41 ||
+						r.OrderID != old.OrderID || r.OrderQty != 6 || closed.TWIMECancelID != 42 || closed.TWIMECancelQty != 6 ||
+						len(tr.GetOpenOrders("")) != 0 || len(s.Orders) != 0 || len(s.OrderLog) != 3 || len(c.twimeReplacements) != 0 ||
+						(got != nil && (got.TWIMECancelID != 42 || got.OrderID != old.OrderID || got.Status != types.OrdStatusCanceled)) {
+						t.Fatal("7017 did not close the original", closed, got, s)
+					}
+					next.Push(r)
+				} else {
+					r := events[2].Replace
+					successor := nextUpdate(t, updates)
+					w, ok = g.Working(r.OrderID)
+					if events[2].TemplateID != twime.TemplateOrderReplaceResponse || r.ClOrdID != 42 || r.PrevOrderID != old.OrderID ||
+						!ok || w.Quantity != 4+tc.left || w.Remaining != tc.left || len(s.OrderLog) != 4 || len(s.Orders) != 1 ||
+						s.Orders[0].Order != r.OrderID || s.Orders[0].Remaining != tc.left || successor.OrderID != r.OrderID ||
+						successor.Quantity != 4+tc.left || successor.CumQty != 4 || successor.LeavesQty != tc.left ||
+						(got != nil && (got.OrderID != r.OrderID || got.LeavesQty != tc.left)) {
+						t.Fatal("7018 quantity mismatch", successor, got, w, s)
+					}
+					next.Push(r)
+				}
+				synctest.Wait()
+				if len(events) != 4 || !events[3].Duplicate || len(updates) != 0 || c.TWIMEState().Applied != 4 {
+					t.Fatal("duplicate response applied twice", c.TWIMEState())
+				}
+				if tc.name == "total" {
+					if !g.PublishPartialFill(w, 1) {
+						t.Fatal("successor fill")
+					}
+					if after := nextUpdate(t, updates); after.CumQty != 5 || after.LeavesQty != 3 || after.Quantity != 8 ||
+						c.Account().GetSymbolPosition(twSymbol).Quantity != 5 {
+						t.Fatal("double count", after)
+					}
+					modify.ClientOrderID, modify.ClOrdLinkID, modify.OrderID, modify.NewQuantity = "43", 43, w.OrderID, 5
+					if !g.RequireOrderPermit(43, 5, time.Now().Add(time.Second)) {
+						t.Fatal("permit")
+					}
+					final, err := tr.ModifyOrder(ctx, modify)
+					if err != nil || final.TWIMECancelID != 43 || final.TWIMECancelQty != 3 || final.CumQty != 5 {
+						t.Fatal("lost earlier fills in replacement chain", final, err)
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestAccountGatewayFinishPartial(t *testing.T) {
+	for _, test := range []string{"original", "successor"} {
+		t.Run(test, func(t *testing.T) {
+			g, conn := twimetest.NewAccountPipe(t, twAccount, twSecurityID)
+			c := pipeClient(t, nil, nil)
+			connectPipe(t, c, g.Gateway, conn)
+			tr := c.Trading()
+			req := pipeOrder("41")
+			req.Quantity, req.ClOrdLinkID = 10, 41
+			o, err := tr.CreateOrder(t.Context(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			updates := tr.WatchOpenOrders(t.Context())
+			initial, ok := g.Working(o.OrderID)
+			if !ok || !g.PublishPartialFill(initial, 4) || g.PublishFill(initial) {
+				t.Fatal("partial fill or stale snapshot")
+			}
+			if got := nextUpdate(t, updates); got.CumQty != 4 || got.LeavesQty != 6 {
+				t.Fatal(got)
+			}
+			var total int64 = 10
+			if test == "successor" {
+				total = 8
+				if !g.RequireOrderPermit(42, 2, time.Now().Add(time.Second)) {
+					t.Fatal("permit")
+				}
+				o, err = tr.ModifyOrder(t.Context(), types.ModifyOrderRequest{ClientOrderID: "42", ClOrdLinkID: 42, OrderID: o.OrderID,
+					NewPrice: decimal.NewFromInt(2), NewQuantity: total, ReplaceMode: types.TWIMEReplaceSetTotal})
+				if err != nil {
+					t.Fatal(err)
+				}
+				nextUpdate(t, updates)
+				nextUpdate(t, updates)
+			}
+			current, ok := g.Working(o.OrderID)
+			if !ok || current.Remaining != total-4 || !g.PublishFill(current) || g.PublishFill(current) {
+				t.Fatal("cannot finish chain exactly once", current)
+			}
+			if got := nextUpdate(t, updates); got.OrderID != o.OrderID || got.Status != types.OrdStatusFilled ||
+				got.CumQty != total || got.LeavesQty != 0 || c.Account().GetSymbolPosition(twSymbol).Quantity != total {
+				t.Fatal(got)
+			}
+			req.ClientOrderID, req.ClOrdLinkID = "43", 43
+			other, err := tr.CreateOrder(t.Context(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fresh, ok := g.Working(other.OrderID)
+			if !ok || g.PublishFill(fresh) || g.PublishPartialFill(fresh, 1) {
+				t.Fatal("new cycle treated as a continuation")
+			}
+		})
+	}
+}
 
 func TestAccountGatewayLostAckAndScopedCancel(t *testing.T) {
 	g := twimetest.NewAccountGateway(t, twAccount, twSecurityID)

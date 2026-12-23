@@ -21,11 +21,13 @@ package twimetest
 
 import (
 	"encoding/binary"
+	"maps"
 	"net"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/tonymontanov/go-moex/internal/sbe"
 	"github.com/tonymontanov/go-moex/internal/twime"
 )
 
@@ -75,11 +77,34 @@ type Gateway struct {
 	tradingN   int
 	script     Script
 	observeNew func(AcceptedOrder) bool
-	remaining  map[int64]uint32
+	orders     map[int64]gatewayOrder
 
 	inbound     chan twime.Frame
 	established chan struct{}
 	closed      chan struct{}
+}
+
+type gatewayOrder struct {
+	total     int64
+	remaining uint32
+	link      int32
+}
+
+// Zero leaves on a successful calculation select 7017 instead of 7018.
+func replacementLeaves(mode twime.ReplaceMode, requested, remaining uint32, filled int64) (uint32, bool) {
+	if requested == twime.NullUint32 || filled < 0 {
+		return 0, false
+	}
+	switch mode {
+	case twime.ReplaceModeDontChangeOrderQty:
+		return remaining, remaining > 0
+	case twime.ReplaceModeChangeOrderQty:
+		return requested, requested > 0
+	case twime.ReplaceModeFixStyleReplace:
+		return uint32(max(0, int64(requested)-filled)), requested > 0 && remaining > 0
+	default:
+		return 0, false
+	}
 }
 
 // AcceptedOrder содержит значения полученного по TCP сообщения после приёма имитатором.
@@ -125,16 +150,31 @@ func newGateway(t testing.TB) (*Gateway, error) {
 // stream. Inbound still observes frames before any script or filtering.
 func NewPipe(t testing.TB) (*Gateway, net.Conn) {
 	t.Helper()
-	client, server := net.Pipe()
 	g := initGateway(t, nil)
+	return g, g.startPipe()
+}
+
+// RecoveryPipe serves a snapshot of the recorded frames over a fresh
+// in-memory connection. Trading state and scripts stay on the original gateway.
+func (g *Gateway) RecoveryPipe(t testing.TB) (*Gateway, net.Conn) {
+	t.Helper()
+	next := initGateway(t, nil)
+	g.mu.Lock()
+	next.log, next.nextSeq = maps.Clone(g.log), g.nextSeq
+	g.mu.Unlock()
+	return next, next.startPipe()
+}
+
+func (g *Gateway) startPipe() net.Conn {
+	client, server := net.Pipe()
 	g.conn = server
 	go func() {
 		defer close(g.done)
 		g.serve(server)
 		g.closed <- struct{}{}
 	}()
-	t.Cleanup(func() { _ = g.Close() })
-	return g, client
+	g.t.Cleanup(func() { _ = g.Close() })
+	return client
 }
 
 func initGateway(t testing.TB, ln net.Listener) *Gateway {
@@ -236,32 +276,22 @@ func (g *Gateway) Write(b []byte) {
 	}
 }
 
-// Push сохраняет прикладное сообщение для повтора и возвращает его номер.
-// Сессионное сообщение отправляется без записи в историю и имеет номер 0.
+// Push records and delivers a frame. Session messages have no sequence.
 func (g *Gateway) Push(m twime.Marshaler) uint64 {
-	frame := m.Append(nil)
-	if twime.IsSessionTemplate(m.Template()) {
-		g.Write(frame)
-		return 0
-	}
-	g.wire.Lock()
-	defer g.wire.Unlock()
-	g.mu.Lock()
-	seq := g.nextSeq
-	g.log[seq] = frame
-	g.nextSeq++
-	c := g.conn
-	g.mu.Unlock()
-	if c != nil {
-		_, _ = c.Write(frame)
-	}
-	return seq
+	return g.publish(m, true)
 }
 
 // Record имитирует недоставленный ответ. Сессионный отказ невозможно
 // получить при восстановлении, поэтому для него возвращаем 0.
 func (g *Gateway) Record(m twime.Marshaler) uint64 {
+	return g.publish(m, false)
+}
+
+func (g *Gateway) publish(m twime.Marshaler, deliver bool) uint64 {
 	if twime.IsSessionTemplate(m.Template()) {
+		if deliver {
+			g.Write(m.Append(nil))
+		}
 		return 0
 	}
 	frame := m.Append(nil)
@@ -271,7 +301,20 @@ func (g *Gateway) Record(m twime.Marshaler) uint64 {
 	seq := g.nextSeq
 	g.log[seq] = frame
 	g.nextSeq++
+	// Use the reported remainder so a repeated fill cannot count twice.
+	if m.Template() == twime.TemplateExecutionSingleReport && len(g.orders) != 0 && len(frame) >= sbe.HeaderSize {
+		if r, err := twime.DecodeExecutionSingleReport(frame[sbe.HeaderSize:]); err == nil {
+			if o, ok := g.orders[r.OrderID]; ok && r.OrderQty < o.remaining {
+				o.remaining = r.OrderQty
+				g.orders[r.OrderID] = o
+			}
+		}
+	}
+	c := g.conn
 	g.mu.Unlock()
+	if deliver && c != nil {
+		_, _ = c.Write(frame)
+	}
 	return seq
 }
 
@@ -490,10 +533,10 @@ func (g *Gateway) defaultResponse(f twime.Frame, clOrdID uint64) {
 			ComplianceID:     twime.ComplianceID(b[36]),
 		}
 		g.mu.Lock()
-		if g.remaining == nil {
-			g.remaining = make(map[int64]uint32)
+		if g.orders == nil {
+			g.orders = make(map[int64]gatewayOrder)
 		}
-		g.remaining[ack.OrderID] = ack.OrderQty
+		g.orders[ack.OrderID] = gatewayOrder{total: int64(ack.OrderQty), remaining: ack.OrderQty, link: ack.ClOrdLinkID}
 		observe := g.observeNew
 		g.mu.Unlock()
 		if observe != nil && !observe(AcceptedOrder{Account: string(b[40:47]), ClientID: ack.ClOrdID, OrderID: ack.OrderID, LinkID: ack.ClOrdLinkID, SecurityID: ack.SecurityID, Side: uint8(ack.Side), PriceMantissa: ack.Price, Quantity: ack.OrderQty}) {
@@ -508,21 +551,33 @@ func (g *Gateway) defaultResponse(f twime.Frame, clOrdID uint64) {
 	case twime.TemplateOrderReplaceRequest:
 		b := f.Body
 		prev := int64(binary.LittleEndian.Uint64(b[8:16]))
-		qty := binary.LittleEndian.Uint32(b[24:28])
+		requested := binary.LittleEndian.Uint32(b[24:28])
+		link := int32(binary.LittleEndian.Uint32(b[28:32]))
 		g.mu.Lock()
-		if twime.ReplaceMode(b[37]) == twime.ReplaceModeDontChangeOrderQty {
-			qty = g.remaining[prev]
+		old := g.orders[prev]
+		filled := old.total - int64(old.remaining)
+		qty, ok := replacementLeaves(twime.ReplaceMode(b[37]), requested, old.remaining, filled)
+		if !ok {
+			g.mu.Unlock()
+			g.Push(twime.BusinessMessageReject{ClOrdID: clOrdID, Timestamp: now, OrdRejReason: 1})
+			return
 		}
-		if g.remaining == nil {
-			g.remaining = make(map[int64]uint32)
+		delete(g.orders, prev)
+		if qty == 0 {
+			g.mu.Unlock()
+			g.Push(twime.OrderCancelResponse{ClOrdID: clOrdID, Timestamp: now, OrderID: prev, Flags: twime.FlagCancel,
+				OrderQty: old.remaining, TradingSessionID: AccountSession, ClOrdLinkID: old.link})
+			return
 		}
-		delete(g.remaining, prev)
-		g.remaining[prev+1] = qty
+		if g.orders == nil {
+			g.orders = make(map[int64]gatewayOrder)
+		}
+		g.orders[prev+1] = gatewayOrder{total: filled + int64(qty), remaining: qty, link: link}
 		g.mu.Unlock()
 		g.Push(twime.OrderReplaceResponse{ClOrdID: clOrdID, Timestamp: now, OrderID: prev + 1, PrevOrderID: prev,
 			Flags: twime.FlagReplace, Price: int64(binary.LittleEndian.Uint64(b[16:24])),
 			OrderQty: qty, TradingSessionID: 6543,
-			ClOrdLinkID:  int32(binary.LittleEndian.Uint32(b[28:32])),
+			ClOrdLinkID:  link,
 			ComplianceID: twime.ComplianceID(b[36])})
 	case twime.TemplateOrderMassCancelRequest:
 		g.Push(twime.OrderMassCancelResponse{ClOrdID: clOrdID, Timestamp: now, TotalAffectedOrders: 0})

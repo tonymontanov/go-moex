@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"sync"
 	"testing"
 	"time"
@@ -50,6 +51,17 @@ func NewAccountGateway(t testing.TB, account string, instrument int32) *AccountG
 	}
 	t.Cleanup(func() { _ = a.Close() })
 	return a
+}
+
+// NewAccountPipe runs the account model on one in-memory TWIME connection.
+func NewAccountPipe(t testing.TB, account string, instrument int32) (*AccountGateway, net.Conn) {
+	t.Helper()
+	if len(account) != twime.AccountLen || instrument <= 0 {
+		t.Fatal("invalid simulator account or instrument")
+	}
+	g := initGateway(t, nil)
+	a := initAccount(g, account, instrument, AccountLife, false)
+	return a, g.startPipe()
 }
 
 // AccountSimulator — управление локальным счётом из процесса стенда.
@@ -106,13 +118,18 @@ func listenAccount(t testing.TB, account string, instrument int32, life int64, f
 	if err != nil {
 		return nil, err
 	}
+	a := initAccount(g, account, instrument, life, fillOne)
+	go g.acceptLoop()
+	return a, nil
+}
+
+func initAccount(g *Gateway, account string, instrument int32, life int64, fillOne bool) *AccountGateway {
 	a := &AccountGateway{Gateway: g, account: account, instrument: instrument, life: life, active: make(map[int64]plaza.Row), used: make(map[uint64]bool), permits: make(map[uint64]orderPermit)}
 	a.fillOne = fillOne
 	a.position = plaza.Row{ID: 1, Rev: 1, Instrument: instrument}
 	g.periodic = true
 	a.SetScript(a.handle)
-	go g.acceptLoop()
-	return a, nil
+	return a
 }
 
 // LoseNextCreateAck сохраняет следующую принятую постановку в журнале,
@@ -149,7 +166,7 @@ func (a *AccountGateway) handle(g *Gateway, f twime.Frame) bool {
 		g.Push(twime.BusinessMessageReject{ClOrdID: id, Timestamp: twime.TimestampOf(time.Now()), OrdRejReason: 1})
 		return true
 	}
-	if a.used[id] || id == 0 {
+	if a.used[id] || id == 0 || id == twime.NullUint64 {
 		return reject()
 	}
 	a.used[id] = true
@@ -162,7 +179,7 @@ func (a *AccountGateway) handle(g *Gateway, f twime.Frame) bool {
 		price := int64(binary.LittleEndian.Uint64(b[16:24]))
 		qty := binary.LittleEndian.Uint32(b[32:36])
 		side := twime.Side(b[38])
-		if price <= 0 || qty == 0 || side != twime.SideBuy && side != twime.SideSell {
+		if price <= 0 || qty == 0 || qty == twime.NullUint32 || side != twime.SideBuy && side != twime.SideSell {
 			return reject()
 		}
 		if a.rejectCreate {
@@ -198,9 +215,8 @@ func (a *AccountGateway) handle(g *Gateway, f twime.Frame) bool {
 			g.Drop()
 		}
 	case twime.TemplateOrderReplaceRequest:
-		// Только изменение цены. Остаток сохраняет шлюз по режиму 0.
 		if len(b) < twime.BlockLengthOrderReplaceRequest || string(b[39:46]) != a.account ||
-			int32(binary.LittleEndian.Uint32(b[32:36])) != a.instrument || twime.ReplaceMode(b[37]) != twime.ReplaceModeDontChangeOrderQty {
+			int32(binary.LittleEndian.Uint32(b[32:36])) != a.instrument {
 			return reject()
 		}
 		prev := int64(binary.LittleEndian.Uint64(b[8:16]))
@@ -211,22 +227,33 @@ func (a *AccountGateway) handle(g *Gateway, f twime.Frame) bool {
 		if _, used := a.links[link]; used || !active || !valid || old.ExtID != w.Link || old.Remaining != w.Remaining || price <= 0 || link <= 0 || uint64(link) != id {
 			return reject()
 		}
+		filled := w.Quantity - w.Remaining
+		qty, ok := replacementLeaves(twime.ReplaceMode(b[37]), binary.LittleEndian.Uint32(b[24:28]), uint32(w.Remaining), filled)
+		if !ok {
+			return reject()
+		}
 		p, allowed := a.permits[id]
 		delete(a.permits, id)
 		if !allowed || p.revision != int64(len(a.rows)) || (p.marketCurrent != nil && !p.marketCurrent()) || !time.Now().Before(p.expires) {
 			g.Push(twime.BusinessMessageReject{ClOrdID: id, Timestamp: twime.TimestampOf(time.Now()), OrdRejReason: AdmissionReject})
 			return true
 		}
-		next := old
-		old.Action, old.Remaining = 0, 0
-		a.appendRow(old)
-		delete(a.active, prev)
-		delete(a.working, prev)
-		next.Order, next.ExtID, next.Price, next.Action = int64(len(a.rows)+1), link, decimal.New(price, -5).String(), 1
-		a.appendRow(next)
-		a.active[next.Order] = next
-		a.acceptWorking(twime.NewOrderSingleResponse{ClOrdID: id, OrderID: next.Order, Price: price, SecurityID: a.instrument, OrderQty: uint32(next.Remaining), TradingSessionID: AccountSession, ClOrdLinkID: link, Side: twime.Side(next.Side)})
-		ack := twime.OrderReplaceResponse{ClOrdID: id, Timestamp: twime.TimestampOf(time.Now()), OrderID: next.Order, PrevOrderID: prev, Flags: twime.FlagReplace, Price: price, OrderQty: uint32(next.Remaining), TradingSessionID: AccountSession, ClOrdLinkID: link, ComplianceID: twime.ComplianceID(b[36])}
+		canceled := a.cancelOrder(id, old)
+		var ack twime.Marshaler = canceled
+		if qty > 0 {
+			next := old
+			next.Order, next.ExtID, next.Price = int64(len(a.rows)+1), link, decimal.New(price, -5).String()
+			next.Action, next.Remaining = 1, int64(qty)
+			a.appendRow(next)
+			a.active[next.Order] = next
+			a.acceptWorking(twime.NewOrderSingleResponse{ClOrdID: id, OrderID: next.Order, Price: price, SecurityID: a.instrument,
+				OrderQty: qty, TradingSessionID: AccountSession, ClOrdLinkID: link, Side: twime.Side(next.Side)})
+			successor := a.working[next.Order]
+			successor.Quantity += filled
+			a.working[next.Order] = successor
+			ack = twime.OrderReplaceResponse{ClOrdID: id, Timestamp: canceled.Timestamp, OrderID: next.Order, PrevOrderID: prev,
+				Flags: twime.FlagReplace, Price: price, OrderQty: qty, TradingSessionID: AccountSession, ClOrdLinkID: link, ComplianceID: twime.ComplianceID(b[36])}
+		}
 		if a.loseReplace {
 			a.loseReplace = false
 			g.Record(ack)
@@ -250,16 +277,21 @@ func (a *AccountGateway) handle(g *Gateway, f twime.Frame) bool {
 				return reject()
 			}
 		}
-		delete(a.working, orderID)
-		qty := uint32(r.Remaining)
-		r.Action, r.Remaining = 0, 0
-		a.appendRow(r)
-		delete(a.active, orderID)
-		g.Push(twime.OrderCancelResponse{ClOrdID: id, Timestamp: twime.TimestampOf(time.Now()), OrderID: orderID, Flags: twime.FlagCancel, OrderQty: qty, ClOrdLinkID: r.ExtID, TradingSessionID: AccountSession})
+		g.Push(a.cancelOrder(id, r))
 	default:
 		return reject()
 	}
 	return true
+}
+
+func (a *AccountGateway) cancelOrder(id uint64, r plaza.Row) twime.OrderCancelResponse {
+	delete(a.working, r.Order)
+	delete(a.active, r.Order)
+	qty := uint32(r.Remaining)
+	r.Action, r.Remaining = 0, 0
+	a.appendRow(r)
+	return twime.OrderCancelResponse{ClOrdID: id, Timestamp: twime.TimestampOf(time.Now()), OrderID: r.Order,
+		Flags: twime.FlagCancel, OrderQty: qty, ClOrdLinkID: r.ExtID, TradingSessionID: AccountSession}
 }
 
 // FillRemaining моделирует исполнение между запросами клиента. Снимок
@@ -284,6 +316,11 @@ func (a *AccountGateway) PublishFill(expected WorkingOrder) bool {
 	return a.fill(expected, expected.Remaining, false, true)
 }
 
+// PublishPartialFill executes part of a working order and publishes the 7019.
+func (a *AccountGateway) PublishPartialFill(expected WorkingOrder, qty int64) bool {
+	return qty > 0 && qty < expected.Remaining && a.fill(expected, qty, false, true)
+}
+
 func (a *AccountGateway) fill(expected WorkingOrder, qty int64, repeatFirst, publish bool) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -292,9 +329,10 @@ func (a *AccountGateway) fill(expected WorkingOrder, qty int64, repeatFirst, pub
 	if !ok || !active || qty <= 0 || qty > current.Remaining || current != expected || row.Remaining != current.Remaining || row.ExtID != current.Link || a.fillOne {
 		return false
 	}
-	// Потоковая модель повторяет циклы только отдельными парами по одному
-	// контракту. В автономном сценарии сохраняется ограничение одним циклом.
-	if n := len(a.deals); n > 0 {
+	// A successor inherits the chain's fills even when its OrderID changes.
+	// Only a new cycle must pass the single-contract round-trip checks.
+	continuation := publish && current.Quantity > current.Remaining
+	if n := len(a.deals); n > 0 && !continuation {
 		last := a.deals[n-1]
 		if repeatFirst || !publish && n != 1 || len(a.active) != 1 || last.Quantity != 1 || current.Quantity != 1 || qty != 1 {
 			return false

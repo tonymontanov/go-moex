@@ -193,23 +193,30 @@ func (c *Client) RestoreTWIMEExecutions(h TWIMEHistory, symbol string, session i
 		return invalid
 	}
 	cancels := make(map[uint64]cancelAck)
+	closed := make(map[int64]uint64)
 	for _, r := range p.raw.Cancels() {
 		if r.TradingSessionID != session || r.Unsolicited() {
 			continue
 		}
-		if previous, found := cancels[r.ClOrdID]; found && previous != r {
+		if r.ClOrdID == 0 || !validOrderID(r.OrderID) || r.OrderQty == twime.NullUint32 {
 			return invalid
 		}
-		cancels[r.ClOrdID] = r
+		if previous, found := cancels[r.ClOrdID]; found && previous.OrderCancelResponse != r {
+			return invalid
+		}
+		if id, found := closed[r.OrderID]; found && id != r.ClOrdID {
+			return invalid
+		}
+		closed[r.OrderID] = r.ClOrdID
+		cancels[r.ClOrdID] = cancelAck{OrderCancelResponse: r, restored: true}
 	}
 	replacements := make(map[uint64]replacementAck)
 	owners := make(map[int64]uint64)
-	successors := make(map[int64]uint64)
 	for _, r := range p.raw.Replacements() {
-		if r.TradingSessionID != session || r.ClOrdID == twime.NullUint64 {
+		if r.TradingSessionID != session {
 			continue
 		}
-		if r.OrderID <= 0 || r.PrevOrderID <= 0 || r.OrderID == r.PrevOrderID || r.OrderQty == twime.NullUint32 {
+		if _, canceled := cancels[r.ClOrdID]; canceled || !validReplacement(r) {
 			return invalid
 		}
 		if old, ok := replacements[r.ClOrdID]; ok && old != r {
@@ -218,11 +225,11 @@ func (c *Client) RestoreTWIMEExecutions(h TWIMEHistory, symbol string, session i
 		if owner, ok := owners[r.OrderID]; ok && owner != r.ClOrdID {
 			return invalid
 		}
-		if child, ok := successors[r.PrevOrderID]; ok && child != r.ClOrdID {
+		if child, ok := closed[r.PrevOrderID]; ok && child != r.ClOrdID {
 			return invalid
 		}
 		owners[r.OrderID] = r.ClOrdID
-		successors[r.PrevOrderID] = r.ClOrdID
+		closed[r.PrevOrderID] = r.ClOrdID
 		replacements[r.ClOrdID] = r
 	}
 	fills := make(map[twimeFillKey]twimeFillValue)
@@ -230,7 +237,7 @@ func (c *Client) RestoreTWIMEExecutions(h TWIMEHistory, symbol string, session i
 	if cp != nil {
 		positions.Seed(symbol, cp.Quantity, cp.AvgEntryPrice)
 		for _, r := range cp.Fills {
-			if !validHistoryFill(r) || r.TradingSessionID != session || r.SecurityID != security {
+			if _, canceled := cancels[r.ClOrdID]; canceled || !validHistoryFill(r) || r.TradingSessionID != session || r.SecurityID != security {
 				return invalid
 			}
 			fill := singleFill(r)
@@ -244,7 +251,7 @@ func (c *Client) RestoreTWIMEExecutions(h TWIMEHistory, symbol string, session i
 		if r.TradingSessionID != session || r.SecurityID != security {
 			continue
 		}
-		if !validHistoryFill(r) {
+		if _, canceled := cancels[r.ClOrdID]; canceled || !validHistoryFill(r) {
 			return invalid
 		}
 		fill := singleFill(r)
@@ -274,7 +281,7 @@ func (c *Client) RestoreTWIMEExecutions(h TWIMEHistory, symbol string, session i
 	if c.twimeLeg != nil || c.twimeNextSeq != 0 || c.twimeRestored || len(c.twimeFills) != 0 || len(c.openOrders) != 0 || len(c.positions.positions) != 0 || c.fillConflict.Load() {
 		return invalid
 	}
-	c.twimeRestoredCancels = cancels
+	c.twimeCancels = cancels
 	c.twimeReplacements = replacements
 	c.twimeFills = fills
 	c.positions.positions = positions.positions
@@ -305,7 +312,21 @@ func (c *Client) TWIMEReplacement(session, link int32, previous int64, price str
 	return r.OrderID, true
 }
 
-type cancelAck = twime.OrderCancelResponse
+type cancelAck struct {
+	twime.OrderCancelResponse
+	restored bool
+}
+
+func addressedCancel(r twime.OrderCancelResponse) bool {
+	const other = twime.FlagMassCancel | twime.FlagCOD | twime.FlagDueToCrossCancel | twime.FlagUKS | twime.FlagNCC | twime.FlagClearing
+	return r.ClOrdID != 0 && !r.Unsolicited() && validOrderID(r.OrderID) && r.OrderQty != twime.NullUint32 &&
+		r.Flags.Has(twime.FlagCancel) && r.Flags&other == 0
+}
+
+func validReplacement(r twime.OrderReplaceResponse) bool {
+	return r.ClOrdID != 0 && r.ClOrdID != twime.NullUint64 && validOrderID(r.OrderID) && validOrderID(r.PrevOrderID) &&
+		r.OrderID != r.PrevOrderID && r.OrderQty != twime.NullUint32
+}
 
 // RecoveredTWIMECancel подтверждает только адресный ответ на отмену одного
 // контракта из проверенной истории. В 7017 нет инструмента и стороны.
@@ -313,14 +334,16 @@ type cancelAck = twime.OrderCancelResponse
 func (c *Client) RecoveredTWIMECancel(session, link int32, order int64) bool {
 	c.openOrdersMu.RLock()
 	defer c.openOrdersMu.RUnlock()
-	r, ok := c.twimeRestoredCancels[1<<32|uint64(link)]
-	return ok && c.twimeRestored && !c.fillConflict.Load() && session > 0 && link > 0 && order > 0 &&
+	r, ok := c.twimeCancels[1<<32|uint64(link)]
+	return ok && r.restored && !c.fillConflict.Load() && session > 0 && link > 0 && order > 0 &&
 		r.TradingSessionID == session && r.ClOrdLinkID == link && r.OrderID == order &&
-		r.OrderQty == 1 && r.Flags.Has(twime.FlagCancel) && !r.Flags.Has(twime.FlagCOD) && !r.Flags.Has(twime.FlagDueToCrossCancel)
+		r.OrderQty == 1 && addressedCancel(r.OrderCancelResponse)
 }
 
 // TWIMEOrderEvent is a numbered reply for reconciliation. Cancels and
 // replacements require instrument and side from the original order.
+// Remaining carries the wire OrderQty. For a cancel it is the removed
+// quantity. Only the original request identifies the replacement mode.
 type TWIMEOrderEvent struct {
 	Seq, ClientID           uint64
 	Link, Session, Security int32
@@ -386,11 +409,14 @@ func rawOrderEvents(raw twime.History, cp *TWIMECheckpoint) ([]TWIMEOrderEvent, 
 			e.Kind, e.ClientID, e.Link, e.Order, e.Session, e.Security, e.Remaining, side = "fill", r.ClOrdID, r.ClOrdLinkID, r.OrderID, r.TradingSessionID, r.SecurityID, r.OrderQty, r.Side
 			e.Price, e.Quantity, e.Trade = decimalFromSIMBAMantissa(r.LastPx).String(), r.LastQty, r.TrdMatchID
 		case twime.OrderCancelResponse:
-			if r.Unsolicited() || !r.Flags.Has(twime.FlagCancel) || r.Flags.Has(twime.FlagCOD) || r.Flags.Has(twime.FlagDueToCrossCancel) {
+			if !addressedCancel(r) {
 				return nil, false
 			}
 			e.Kind, e.ClientID, e.Link, e.Order, e.Session, e.Remaining = "cancel", r.ClOrdID, r.ClOrdLinkID, r.OrderID, r.TradingSessionID, r.OrderQty
 		case twime.OrderReplaceResponse:
+			if !validReplacement(r) {
+				return nil, false
+			}
 			e.Kind, e.ClientID, e.Link, e.Order, e.Session, e.Remaining, e.Previous = "replace", r.ClOrdID, r.ClOrdLinkID, r.OrderID, r.TradingSessionID, r.OrderQty, r.PrevOrderID
 			e.Price = decimalFromSIMBAMantissa(r.Price).String()
 		default:

@@ -34,6 +34,53 @@ derived from reported executions and remaining contracts. For an external
 replacement without a known Side, the first validated execution of the
 replacement establishes its side.
 
+## TWIME replacement quantities
+
+`ModifyOrderRequest.ReplaceMode` is optional. Its empty value keeps the
+existing automatic choice of mode 0 for zero `NewQuantity` and mode 1
+for a positive value. Explicit modes apply only to TWIME.
+
+| ReplaceMode (forts/types) | Wire mode | NewQuantity | Remainder before any new match |
+| --- | --- | --- | --- |
+| `TWIMEReplaceKeepLeaves` | 0 | Zero | Current working remainder |
+| `TWIMEReplaceSetLeaves` | 1 | Positive | NewQuantity |
+| `TWIMEReplaceSetTotal` | 3 | Positive | NewQuantity minus cumulative fills, floored at zero |
+
+Mode 2, unknown modes and incompatible quantities fail before reservation.
+Mode 3 also requires a tracked order with a complete execution chain.
+A late acknowledgement cannot increase the remainder reported by an
+execution on that order. A gap between reported fills and the observed
+remainder blocks mode 3 until the missing execution is accounted for.
+The SDK checks completeness again at write authorization, including
+after a configured send guard returns. A failed check at this boundary
+returns ErrTWIMESendRevoked without transmitting the request.
+
+For an order of ten with four filled, mode 1 with eight leaves eight
+working. Mode 3 with eight leaves four. After one further fill the latter
+order has Quantity 8, CumQty 5 and LeavesQty 3. Only distinct executions
+change the position. A replacement reply can already reflect an immediate
+fill whose execution price will arrive later.
+
+The local model treats OrderQty in a 7018 as the successor's remainder.
+When the target is already reached, it returns an addressed 7017 for the
+old order. ModifyOrder then returns that order with Canceled status,
+its original ClientOrderID, the replacement request's TWIMECancelID and
+the removed TWIMECancelQty. This profile requires the old ClOrdLinkID,
+the exact remaining quantity and the cancel flag without another cancel
+cause. Confirm these wire conventions with the venue before deployment.
+A null ClOrdID can close the working order without confirming a request.
+An exact replay of that cancellation advances the sequence without
+another order update. In managed mode the owner must still acknowledge
+the reply marked Duplicate.
+Never infer success from the order disappearing.
+
+On reconnect the same client can match a missed 7017 or 7018 to its
+original intent. The uncertain ID remains fenced. After a restart match
+history events against the persisted request ID, session and old order.
+For a cancel event Remaining is the quantity removed. The reply alone
+cannot identify the requested mode. The single-contract reconciliation
+helpers retain their narrower scope.
+
 ## Exact prices and confirmed ticks
 
 CreateOrder and ModifyOrder accept nonzero, exact Price16.5 values.
@@ -68,9 +115,15 @@ SetSecurityID supplies no tick data.
 
 ## Rollback
 
-Stop new submissions, preserve the request log and reconcile orders,
-fills and uncertain IDs. Remove calls to SetFuturesDirectory and the
-replacement ExpectedSecurityID field from the consumer, restore the
-previous SDK revision and its tests, then rebuild. Keep independent
+Stop new submissions, preserve the request log and reconcile original
+orders, successors, fills and uncertain IDs.
+
+- To roll back replacement modes, disable total-target requests before
+  removing ReplaceMode from callers. Sending the same positive quantity
+  without that field would select mode 1.
+- To roll back directory binding, remove calls to SetFuturesDirectory
+  and the replacement ExpectedSecurityID field from the consumer.
+
+Restore the previous SDK revision and its tests, then rebuild. Keep independent
 ID, price, quantity and target checks in place before resuming. Never
 resubmit uncertain commands as part of rollback.
