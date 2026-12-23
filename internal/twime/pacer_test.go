@@ -1,6 +1,7 @@
 package twime
 
 import (
+	"math"
 	"testing"
 	"time"
 )
@@ -134,7 +135,7 @@ func TestPacerRefundAcrossWrap(t *testing.T) {
 	p := NewPacer(4, clk.now)
 	charge := func(n int) uint64 {
 		t.Helper()
-		r, err := p.reserve(n, false)
+		r, err := p.reserve(tradingBatch{regular: n}, false)
 		if err != nil || r.wait != 0 {
 			t.Fatal(r, err)
 		}
@@ -163,5 +164,171 @@ func TestPacerRefundAcrossWrap(t *testing.T) {
 	clk.advance(100 * time.Millisecond)
 	if p.InFlight() != 0 {
 		t.Fatal("expired reservations still charged")
+	}
+}
+
+func testBudget(t *testing.T, rate, reserve int) (*LoginBudget, *fakeClock) {
+	t.Helper()
+	b, err := NewLoginBudget("TEST", rate, reserve)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clk := newFakeClock()
+	b.pacer.now = clk.now
+	return b, clk
+}
+
+func TestPacerCancelBoundaries(t *testing.T) {
+	for _, reserve := range []int{-1, 4} {
+		if _, err := NewLoginBudget("TEST", 3, reserve); err == nil {
+			t.Fatalf("accepted reserve %d", reserve)
+		}
+	}
+	for reserve := 0; reserve <= 3; reserve++ {
+		b, _ := testBudget(t, 3, reserve)
+		if w, err := b.Check(3-reserve, reserve); err != nil || w != 0 {
+			t.Fatal(reserve, w, err)
+		}
+		if _, err := b.Check(4-reserve, 0); err != ErrBatchTooLarge {
+			t.Fatal("regular limit", reserve, err)
+		}
+		if _, err := b.Check(3-reserve, reserve+1); err != ErrBatchTooLarge {
+			t.Fatal("total limit", reserve, err)
+		}
+		if w, err := b.Check(0, 3); err != nil || w != 0 || b.pacer.InFlight() != 0 {
+			t.Fatal("cancel capacity or probe charged", reserve, w, err)
+		}
+	}
+	b, _ := testBudget(t, 0, 1)
+	if b.pacer.Limit() != DefaultTradingRate {
+		t.Fatal(b.pacer.Limit())
+	}
+	for _, bad := range []tradingBatch{{-1, 0}, {0, -1}, {1, math.MaxInt}} {
+		if _, err := b.Check(bad.regular, bad.cancels); err == nil {
+			t.Fatal("accepted invalid counts", bad)
+		}
+	}
+}
+
+func TestPacerCancelWindow(t *testing.T) {
+	b, clk := testBudget(t, 4, 2)
+	p := b.pacer
+	charge := func(regular, cancels int) reservation {
+		t.Helper()
+		r, err := p.reserve(tradingBatch{regular, cancels}, false)
+		if err != nil || r.wait != 0 {
+			t.Fatal(r, err)
+		}
+		return r
+	}
+	check := func(regular, cancels int, want time.Duration) {
+		t.Helper()
+		if w, err := b.Check(regular, cancels); err != nil || w != want {
+			t.Fatalf("check(%d,%d) = %v, %v, want %v", regular, cancels, w, err, want)
+		}
+	}
+	charge(0, 1)
+	clk.advance(100 * time.Millisecond)
+	mixed := charge(1, 1)
+	clk.advance(100 * time.Millisecond)
+	charge(1, 0)
+	check(0, 1, 800*time.Millisecond)
+	check(1, 0, 900*time.Millisecond)
+	check(2, 1, time.Second)
+	p.refund(mixed.ticket)
+	check(1, 1, 0)
+	check(2, 0, time.Second)
+	charge(1, 1)
+	p.Penalize(950 * time.Millisecond)
+	check(0, 1, 950*time.Millisecond)
+	check(1, 0, time.Second)
+	check(0, 0, 0)
+	clk.advance(time.Second - time.Nanosecond)
+	check(1, 0, time.Nanosecond)
+	check(0, 1, 0)
+	clk.advance(time.Nanosecond)
+	check(2, 2, 0)
+	if p.Waits() != 0 || p.InFlight() != 0 {
+		t.Fatal("probe changed accounting", p.Waits(), p.InFlight())
+	}
+}
+
+func TestPacerConcurrentCancelReserve(t *testing.T) {
+	b, _ := testBudget(t, 12, 4)
+	const attempts = 64
+	results := make(chan reservation, attempts)
+	for i := range attempts {
+		go func() {
+			batch := tradingBatch{regular: 1}
+			if i%3 == 0 {
+				batch = tradingBatch{cancels: 1}
+			}
+			if _, err := b.Check(batch.regular, batch.cancels); err != nil {
+				t.Error(err)
+			}
+			r, err := b.pacer.reserve(batch, false)
+			if err != nil {
+				t.Error(err)
+			}
+			results <- r
+		}()
+	}
+	var used tradingBatch
+	for range attempts {
+		r := <-results
+		if r.wait == 0 {
+			used.regular += r.batch.regular
+			used.cancels += r.batch.cancels
+		} else if r.wait != time.Second || r.ticket != 0 {
+			t.Error("unexpected refusal", r)
+		}
+	}
+	if used.total() != 12 || used.regular > 8 || b.pacer.InFlight() != 12 {
+		t.Fatal(used, b.pacer.InFlight())
+	}
+}
+
+func TestPacerCancelProbeZeroAlloc(t *testing.T) {
+	b, _ := testBudget(t, 2, 1)
+	if w := mustReserve(t, b.pacer, 1); w != 0 {
+		t.Fatal(w)
+	}
+	allocs := testing.AllocsPerRun(200, func() {
+		if w, err := b.Check(1, 0); w != time.Second || err != nil {
+			t.Fatal(w, err)
+		}
+		if w, err := b.Check(0, 1); w != 0 || err != nil {
+			t.Fatal(w, err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatal(allocs)
+	}
+}
+
+func TestPacerConfirmPreservesOrder(t *testing.T) {
+	b, clk := testBudget(t, 3, 1)
+	p := b.pacer
+	a, err := p.reserve(tradingBatch{regular: 1}, false)
+	if err != nil || a.ticket == 0 {
+		t.Fatal(a, err)
+	}
+	clk.advance(100 * time.Millisecond)
+	later, err := p.reserve(tradingBatch{regular: 1, cancels: 1}, false)
+	if err != nil || later.ticket == 0 {
+		t.Fatal(later, err)
+	}
+	clk.advance(100 * time.Millisecond)
+	if err := p.confirm(a); err != nil {
+		t.Fatal(err)
+	}
+	// The first ticket is now the last to expire, after both later slots.
+	clk.advance(900 * time.Millisecond)
+	if w, err := b.Check(2, 0); w != 100*time.Millisecond || err != nil || p.InFlight() != 1 {
+		t.Fatal(w, err, p.InFlight())
+	}
+	p.refund(later.ticket)
+	if w, err := b.Check(1, 1); w != 0 || err != nil || p.InFlight() != 1 {
+		t.Fatal(w, err, p.InFlight())
 	}
 }

@@ -25,7 +25,11 @@ DEPENDENCIES:
 */
 package moex
 
-import "time"
+import (
+	"time"
+
+	"github.com/tonymontanov/go-moex/internal/twime"
+)
 
 // Production FIX Gate endpoints for the Derivatives market (Spectra),
 // per https://www.moex.com/a8530. Two independent data centers with
@@ -183,7 +187,8 @@ type TWIMEConfig struct {
 	// TradingRate — trading messages per second the login is allowed:
 	// 30 x performance units of the login. Default 30. The SDK paces
 	// sends under this budget; exceeding it costs FloodReject penalties
-	// and, at 2x, a Terminate(TooFastClient).
+	// and, at 2x, a Terminate(TooFastClient). See NewTradingBudget for
+	// a shared limit with reserved cancellation capacity.
 	TradingRate int
 	// MaxRecoverMessages — largest gap of missed server messages the SDK
 	// recovers through the transactional gateway on reconnect (10 per
@@ -194,6 +199,25 @@ type TWIMEConfig struct {
 
 // Enabled reports whether TWIME is the configured order-entry transport.
 func (c TWIMEConfig) Enabled() bool { return c.Addr != "" }
+
+// TWIMETradingBudget is owned by the gateway for the lifetime of one login.
+type TWIMETradingBudget = twime.LoginBudget
+
+// ErrTWIMEBudgetMismatch identifies a bound budget incompatible with the
+// configured login or trading rate. Correct the binding before reconnecting.
+var ErrTWIMEBudgetMismatch = twime.ErrBudgetMismatch
+
+// TWIMEBudgetError reports a temporary refusal before transmission.
+// Wait is the delay until another admission attempt can succeed.
+type TWIMEBudgetError = twime.BudgetError
+
+// NewTradingBudget reserves cancelReserve of TradingRate slots for cancels.
+// The range is inclusive from zero to the entire rate. Create once and
+// pass budget.Bind(ctx) to every Connect or ConnectTWIMEConn for this login.
+// Bound sessions refuse exhausted sends immediately instead of sleeping.
+func (c TWIMEConfig) NewTradingBudget(cancelReserve int) (*TWIMETradingBudget, error) {
+	return twime.NewLoginBudget(c.Credentials, c.TradingRate, cancelReserve)
+}
 
 // SIMBAConfig — SIMBA SPECTRA (Derivatives market, market data) transport.
 // All fields are client-specific and issued by MOEX/broker after colocation
@@ -279,7 +303,7 @@ func DefaultConfig() Config {
 			KeepaliveInterval:  10 * time.Second,
 			DialTimeout:        5 * time.Second,
 			EstablishTimeout:   5 * time.Second,
-			TradingRate:        30,
+			TradingRate:        twime.DefaultTradingRate,
 			MaxRecoverMessages: 1000,
 		},
 		Orderbook: OrderbookConfig{

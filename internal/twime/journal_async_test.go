@@ -107,7 +107,8 @@ func TestJournalAdmissionFailure(t *testing.T) {
 		}
 		c := new(recordConn)
 		s := sendSession(c, j)
-		s.pacer = NewPacer(100, nil)
+		b, _ := testBudget(t, 3, 1)
+		s.pacer = b.pacer
 		cancel := OrderCancelRequest{ClOrdID: 1}
 		if err := s.TrySend(cancel); err != nil {
 			t.Fatal(err)
@@ -121,6 +122,9 @@ func TestJournalAdmissionFailure(t *testing.T) {
 		}
 		if err := s.TrySend(OrderReplaceRequest{}); err != ErrJournalBlocked {
 			t.Fatal(err)
+		}
+		if w, err := b.Check(1, 1); err != nil || w != 0 || s.pacer.InFlight() != 1 {
+			t.Fatal("journal refusal retained capacity", w, err)
 		}
 		if err := s.TrySend(cancel); err != nil {
 			t.Fatal(err)
@@ -206,7 +210,8 @@ func TestSendGuardAfterWriteLock(t *testing.T) {
 func TestSendGuardBatch(t *testing.T) {
 	c := new(recordConn)
 	s := sendSession(c, nil)
-	s.pacer = NewPacer(100, nil)
+	b, _ := testBudget(t, 2, 1)
+	s.pacer = b.pacer
 	var permits atomic.Int32
 	permits.Store(1)
 	var ids []uint64
@@ -227,6 +232,9 @@ func TestSendGuardBatch(t *testing.T) {
 	}
 	if len(ids) != 4 || ids[0] != 10 || ids[1] != 11 || ids[2] != 10 || ids[3] != 11 {
 		t.Fatal(ids)
+	}
+	if s.pacer.InFlight() != 2 {
+		t.Fatal("mixed batch was not charged in full")
 	}
 }
 
@@ -349,4 +357,185 @@ func TestSendGuardRefundWakesCancel(t *testing.T) {
 			t.Fatal("cancel failed to use the refunded slot", err)
 		}
 	})
+}
+
+func TestCancelReserveMixedBatch(t *testing.T) {
+	b, _ := testBudget(t, 4, 2)
+	c := new(recordConn)
+	s := sendSession(c, nil)
+	s.pacer = b.pacer
+	cancel := OrderCancelRequest{ClOrdID: 1}
+	order := NewOrderSingle{ClOrdID: 2}
+	replace := OrderReplaceRequest{ClOrdID: 3}
+	if err := s.TrySend(order, replace, order); err != ErrBatchTooLarge {
+		t.Fatal("regular batch can never fit", err)
+	}
+	if err := s.TrySend(order); err != nil {
+		t.Fatal(err)
+	}
+	// All three frames fit the total, but only one regular slot is free.
+	var be *BudgetError
+	if n, err := s.SendTracked(t.Context(), cancel, replace, order); n != 0 || !errors.As(err, &be) || be.Wait != time.Second {
+		t.Fatal("mixed batch", n, err)
+	}
+	if s.pacer.InFlight() != 1 || !bytes.Equal(c.wire.Bytes(), order.Append(nil)) {
+		t.Fatal("partial charge or write")
+	}
+	if err := s.TrySend(replace); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.TrySend(order); !errors.As(err, &be) || be.Wait != time.Second {
+		t.Fatal("placement consumed reserve", err)
+	}
+	s.cfg.SendGuard = func(context.Context, uint16, uint64) bool { return false }
+	if err := s.TrySend(cancel); err != ErrSendRevoked || s.pacer.InFlight() != 2 {
+		t.Fatal("revoked cancellation", err)
+	}
+	s.cfg.SendGuard = func(context.Context, uint16, uint64) bool { return true }
+	mass := OrderMassCancelRequest{ClOrdID: 4}
+	if err := s.TrySend(cancel, mass); err != nil || s.pacer.InFlight() != 4 {
+		t.Fatal(err)
+	}
+	if err := s.TrySend(cancel); !errors.As(err, &be) || be.Wait != time.Second {
+		t.Fatal("exceeded total", err)
+	}
+	if !bytes.Equal(c.wire.Bytes(), mass.Append(cancel.Append(replace.Append(order.Append(nil))))) {
+		t.Fatal("unexpected frames")
+	}
+}
+
+type mislabeledCancel struct{ NewOrderSingle }
+
+func (mislabeledCancel) Template() uint16 { return TemplateOrderCancelRequest }
+
+func TestCancelReserveTemplates(t *testing.T) {
+	b, _ := testBudget(t, 4, 4)
+	c := new(recordConn)
+	s := sendSession(c, nil)
+	s.pacer = b.pacer
+	for _, msg := range []Marshaler{NewOrderSingle{}, NewOrderIceberg{}, NewOrderIcebergX{}, OrderReplaceRequest{}, OrderIcebergReplaceRequest{}} {
+		if err := s.TrySend(msg); err != ErrBatchTooLarge {
+			t.Fatal(msg.Template(), err)
+		}
+	}
+	if err := s.TrySend(mislabeledCancel{}); err != ErrSendRevoked || c.wire.Len() != 0 {
+		t.Fatal("encoded order used reserve", err)
+	}
+	if err := s.TrySend(Sequence{}, OrderCancelRequest{}, OrderMassCancelRequest{},
+		OrderIcebergCancelRequest{}, OrderMassCancelByBFLimitRequest{}); err != nil || s.pacer.InFlight() != 4 {
+		t.Fatal("cancel-only window", err, s.pacer.InFlight())
+	}
+}
+
+type failedBudgetConn struct {
+	recordConn
+	written int
+}
+
+func (c *failedBudgetConn) Write(b []byte) (int, error) {
+	n, _ := c.wire.Write(b[:c.written])
+	return n, io.ErrClosedPipe
+}
+
+func TestCancelReserveWriteError(t *testing.T) {
+	cancel := OrderCancelRequest{ClOrdID: 1}
+	order := NewOrderSingle{ClOrdID: 2}
+	wire := order.Append(cancel.Append(nil))
+	for _, written := range []int{0, 1, len(wire)} {
+		b, _ := testBudget(t, 2, 1)
+		c := &failedBudgetConn{written: written}
+		s := sendSession(c, nil)
+		s.pacer = b.pacer
+		n, err := s.SendTracked(t.Context(), cancel, order)
+		if n != written || err != io.ErrClosedPipe || !bytes.Equal(c.wire.Bytes(), wire[:written]) {
+			t.Fatal(written, n, err)
+		}
+		if w, err := b.Check(0, 1); err != nil || w != time.Second || s.pacer.InFlight() != 2 {
+			t.Fatal("attempted write refunded", written, w, err)
+		}
+	}
+	// The preceding sender failed under writeMu, but has not closed Done yet.
+	b, _ := testBudget(t, 2, 1)
+	s := sendSession(new(recordConn), nil)
+	s.pacer, s.writeErr = b.pacer, io.ErrClosedPipe
+	if n, err := s.SendTracked(t.Context(), cancel); n != 0 || err != io.ErrClosedPipe || s.pacer.InFlight() != 0 {
+		t.Fatal("previous error retained an unattempted charge", n, err, s.pacer.InFlight())
+	}
+}
+
+func TestCancelReserveWriteFence(t *testing.T) {
+	for _, tc := range []struct {
+		reused  bool
+		penalty time.Duration
+		want    time.Duration
+	}{
+		{false, 300 * time.Millisecond, 300 * time.Millisecond},
+		{true, 0, time.Second},
+		{true, 300 * time.Millisecond, time.Second},
+		{true, 2 * time.Second, 2 * time.Second},
+	} {
+		b, clk := testBudget(t, 1, 1)
+		c := new(recordConn)
+		s := sendSession(c, nil)
+		s.pacer = b.pacer
+		s.cfg.SendGuard = func(context.Context, uint16, uint64) bool {
+			if tc.reused {
+				// A different sender reused our expired slot before the grant.
+				clk.advance(time.Second)
+				if r, err := s.pacer.reserve(tradingBatch{cancels: 1}, false); err != nil || r.wait != 0 {
+					t.Fatal(r, err)
+				}
+			}
+			s.pacer.Penalize(tc.penalty)
+			return true
+		}
+		var be *BudgetError
+		if err := s.TrySend(OrderCancelRequest{}); !errors.As(err, &be) || be.Wait != tc.want || c.wire.Len() != 0 {
+			t.Fatalf("reused=%v penalty=%v, want wait %v, got %v", tc.reused, tc.penalty, tc.want, err)
+		}
+		if w, err := b.Check(0, 1); err != nil || w != be.Wait {
+			t.Fatal("Check disagrees with refusal", w, err, be)
+		}
+		if got := s.pacer.InFlight(); (!tc.reused && got != 0) || (tc.reused && got != 1) {
+			t.Fatal("wrong ticket refunded", tc, got)
+		}
+	}
+}
+
+func TestCancelReserveContextAtWrite(t *testing.T) {
+	b, clk := testBudget(t, 2, 1)
+	c := new(recordConn)
+	s := sendSession(c, nil)
+	s.pacer = b.pacer
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	// Simulate context cancellation during the final budget check.
+	s.cfg.SendGuard = func(context.Context, uint16, uint64) bool {
+		s.pacer.now = func() time.Time {
+			stop()
+			return clk.now()
+		}
+		return true
+	}
+	n, err := s.SendTracked(ctx, OrderCancelRequest{})
+	if n != 0 || err != context.Canceled || c.wire.Len() != 0 || s.pacer.InFlight() != 0 {
+		t.Fatal(n, err, c.wire.Len(), s.pacer.InFlight())
+	}
+}
+
+func TestCancelReserveSendZeroAlloc(t *testing.T) {
+	b, clk := testBudget(t, 2, 1)
+	s := sendSession(discardConn{}, nil)
+	s.pacer = b.pacer
+	s.cfg.SendGuard = func(context.Context, uint16, uint64) bool { return true }
+	msgs := []Marshaler{NewOrderSingle{ClOrdID: 1}, OrderCancelRequest{ClOrdID: 2}}
+	allocs := testing.AllocsPerRun(200, func() {
+		clk.advance(time.Second)
+		if err := s.TrySend(msgs...); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatal(allocs)
+	}
 }

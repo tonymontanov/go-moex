@@ -24,6 +24,7 @@ discount the count: Reserve(n) charges n slots.
 package twime
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"time"
@@ -33,16 +34,76 @@ import (
 // performance unit).
 const DefaultTradingRate = 30
 
-// ErrBatchTooLarge — a single batch asked for more slots than the whole
-// per-second budget; it can never be admitted.
+// ErrBatchTooLarge means the batch cannot fit even in an empty window.
 var ErrBatchTooLarge = errors.New("twime: batch exceeds the per-second trading budget")
 
+// LoginBudget shares capacity and FloodReject penalties across connections.
+// The gateway owns one instance per login, independent of session lifetime.
+type LoginBudget struct {
+	login string
+	pacer *Pacer
+}
+
+type loginBudgetKey struct{}
+
+// NewLoginBudget creates a gateway-managed trading budget.
+func NewLoginBudget(login string, limit, cancelReserve int) (*LoginBudget, error) {
+	if login == "" || len(login) > CredentialsLen {
+		return nil, errors.New("twime: invalid budget login")
+	}
+	if limit <= 0 {
+		limit = DefaultTradingRate
+	}
+	if cancelReserve < 0 || cancelReserve > limit {
+		return nil, errors.New("twime: cancel reserve outside trading budget")
+	}
+	p := NewPacer(limit, nil)
+	p.managed = true
+	p.regularLimit -= cancelReserve
+	return &LoginBudget{login: login, pacer: p}, nil
+}
+
+// Bind attaches this budget to one connection attempt. Use the same budget
+// on every reconnect. Dial rejects a different login or rate before dialing.
+func (b *LoginBudget) Bind(ctx context.Context) context.Context {
+	return context.WithValue(ctx, loginBudgetKey{}, b)
+}
+
+// Check reports the delay for a batch without reserving slots, waiting for
+// capacity or consuming a permit. Regular includes new orders and replaces.
+// Zero delay and nil error indicate availability at this instant only.
+// An error means the counts are invalid or the batch can never fit.
+func (b *LoginBudget) Check(regular, cancels int) (time.Duration, error) {
+	if b == nil || b.pacer == nil {
+		return 0, errors.New("twime: uninitialized trading budget")
+	}
+	p := b.pacer
+	batch := tradingBatch{regular: regular, cancels: cancels}
+	if err := p.validate(batch); err != nil {
+		return 0, err
+	}
+	if batch.total() == 0 {
+		return 0, nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.waitLocked(batch, p.now()), nil
+}
+
+type tradingBatch struct {
+	regular, cancels int
+}
+
+func (b tradingBatch) total() int { return b.regular + b.cancels }
+
 type pacerStamp struct {
+	cancel bool
 	at     time.Time
 	ticket uint64
 }
 
 type reservation struct {
+	batch    tradingBatch
 	ticket   uint64
 	wait     time.Duration
 	refunded <-chan struct{}
@@ -51,7 +112,10 @@ type reservation struct {
 // Pacer — sliding-window limiter. Safe for concurrent use.
 type Pacer struct {
 	mu           sync.Mutex
+	managed      bool // gateway-owned, never sleep for capacity
 	limit        int
+	regularLimit int // maximum non-cancels in the same window
+	regular      int // live non-cancel stamps
 	window       time.Duration
 	stamps       []pacerStamp // ring buffer, len == limit
 	nextTicket   uint64
@@ -72,7 +136,7 @@ func NewPacer(limit int, now func() time.Time) *Pacer {
 	if now == nil {
 		now = time.Now
 	}
-	return &Pacer{limit: limit, window: time.Second, stamps: make([]pacerStamp, limit), now: now}
+	return &Pacer{limit: limit, regularLimit: limit, window: time.Second, stamps: make([]pacerStamp, limit), now: now}
 }
 
 // Limit — configured budget per second.
@@ -82,81 +146,159 @@ func (p *Pacer) Limit() int { return p.limit }
 func (p *Pacer) evict(t time.Time) {
 	cutoff := t.Add(-p.window)
 	for p.n > 0 && !p.stamps[p.head].at.After(cutoff) {
+		if !p.stamps[p.head].cancel {
+			p.regular--
+		}
 		p.head = (p.head + 1) % p.limit
 		p.n--
 	}
 }
 
-// Reserve charges n slots at the current time and returns 0, or charges
+// Reserve charges n regular slots at the current time and returns 0, or charges
 // nothing and returns how long the caller must wait before retrying. The
 // caller loops: for w := p.Reserve(n); w > 0; w = p.Reserve(n) { sleep(w) }.
 func (p *Pacer) Reserve(n int) (time.Duration, error) {
-	r, err := p.reserve(n, false)
+	if n <= 0 {
+		return 0, nil
+	}
+	r, err := p.reserve(tradingBatch{regular: n}, false)
 	return r.wait, err
+}
+
+func (p *Pacer) validate(b tradingBatch) error {
+	if b.regular < 0 || b.cancels < 0 {
+		return errors.New("twime: negative trading message count")
+	}
+	// Check before adding the counts so an overflowing sum cannot fit.
+	if b.regular > p.regularLimit || b.cancels > p.limit-b.regular {
+		return ErrBatchTooLarge
+	}
+	return nil
+}
+
+// Both constraints must hold in the same sliding window. A cancel uses
+// total capacity only. The oldest slot may itself be a cancel, so freeing
+// enough total slots need not free enough regular slots.
+func (p *Pacer) waitLocked(b tradingBatch, now time.Time) time.Duration {
+	p.evict(now)
+	// Find the shortest prefix whose expiry satisfies both quotas.
+	expire := p.n + b.total() - p.limit
+	if k := p.regular + b.regular - p.regularLimit; k > 0 && p.regularLimit < p.limit {
+		for i := 0; i < p.n; i++ {
+			if p.stamps[(p.head+i)%p.limit].cancel {
+				continue
+			}
+			k--
+			if k == 0 {
+				expire = max(expire, i+1)
+				break
+			}
+		}
+	}
+	until := p.penaltyUntil
+	if expire > 0 {
+		at := p.stamps[(p.head+expire-1)%p.limit].at.Add(p.window)
+		if at.After(until) {
+			until = at
+		}
+	}
+	if until.After(now) {
+		return until.Sub(now)
+	}
+	return 0
 }
 
 // Each batch has its own ticket, even when two senders read the same
 // clock value. Only a blocked Send needs a refund notification.
-func (p *Pacer) reserve(n int, notify bool) (reservation, error) {
-	if n <= 0 {
-		return reservation{}, nil
+func (p *Pacer) reserve(b tradingBatch, notify bool) (reservation, error) {
+	if err := p.validate(b); err != nil {
+		return reservation{}, err
 	}
-	if n > p.limit {
-		return reservation{}, ErrBatchTooLarge
+	if b.total() == 0 {
+		return reservation{}, nil
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	t := p.now()
-	if t.Before(p.penaltyUntil) {
+	now := p.now()
+	if wait := p.waitLocked(b, now); wait > 0 {
 		p.waits++
-		return reservation{wait: p.penaltyUntil.Sub(t)}, nil
-	}
-	p.evict(t)
-	if p.n+n > p.limit {
-		// The k-th oldest live stamp must expire first, k = n_live + n - limit.
-		k := p.n + n - p.limit
-		idx := (p.head + k - 1) % p.limit
-		p.waits++
-		w := p.stamps[idx].at.Add(p.window).Sub(t)
-		if w <= 0 {
-			w = time.Microsecond
-		}
 		if notify && p.refunded == nil {
 			p.refunded = make(chan struct{})
 		}
-		return reservation{wait: w, refunded: p.refunded}, nil
+		return reservation{wait: wait, refunded: p.refunded}, nil
 	}
 	p.nextTicket++
-	for i := 0; i < n; i++ {
-		p.stamps[(p.head+p.n)%p.limit] = pacerStamp{at: t, ticket: p.nextTicket}
-		p.n++
-	}
-	return reservation{ticket: p.nextTicket}, nil
+	r := reservation{batch: b, ticket: p.nextTicket}
+	p.addLocked(r, now)
+	return r, nil
 }
 
-// refund runs only on a local refusal. Later reservations may already
-// occupy the tail, or this ticket may have expired while waiting for the
-// write lock. Preserve the order and expiry of all other live stamps.
+func (p *Pacer) addLocked(r reservation, now time.Time) {
+	for i := 0; i < r.batch.total(); i++ {
+		p.stamps[(p.head+p.n)%p.limit] = pacerStamp{at: now, ticket: r.ticket, cancel: i >= r.batch.regular}
+		p.n++
+	}
+	p.regular += r.batch.regular
+}
+
+// confirm anchors the window to the write decision. A queued ticket may
+// have expired or a FloodReject may have arrived since reservation.
+func (p *Pacer) confirm(r reservation) error {
+	if r.ticket == 0 {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := p.now()
+	// The common case is a contiguous batch at the tail. All of its
+	// stamps expire together, so either the whole ticket is live or none.
+	if !now.Before(p.penaltyUntil) && p.n > 0 && p.stamps[(p.head+p.n-1)%p.limit].ticket == r.ticket {
+		for i := 0; i < r.batch.total(); i++ {
+			p.stamps[(p.head+p.n-1-i)%p.limit].at = now
+		}
+		return nil
+	}
+	// Exclude our own charge before checking both penalty and capacity.
+	// An expired ticket's slots may already belong to another sender.
+	p.removeLocked(r.ticket)
+	if wait := p.waitLocked(r.batch, now); wait > 0 {
+		p.waits++
+		return &BudgetError{Wait: wait}
+	}
+	p.addLocked(r, now)
+	return nil
+}
+
+// refund runs only on a local refusal. Never release a later reservation
+// that reused an expired ticket's slots.
 func (p *Pacer) refund(ticket uint64) {
 	if ticket == 0 {
 		return
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	before := p.n
+	p.removeLocked(ticket)
+	if before != p.n && p.refunded != nil {
+		close(p.refunded)
+		p.refunded = nil
+	}
+}
+
+func (p *Pacer) removeLocked(ticket uint64) {
 	kept := 0
 	for i := 0; i < p.n; i++ {
 		stamp := p.stamps[(p.head+i)%p.limit]
 		if stamp.ticket == ticket {
+			if !stamp.cancel {
+				p.regular--
+			}
 			continue
 		}
 		if kept != i {
 			p.stamps[(p.head+kept)%p.limit] = stamp
 		}
 		kept++
-	}
-	if kept != p.n && p.refunded != nil {
-		close(p.refunded)
-		p.refunded = nil
 	}
 	p.n = kept
 }
@@ -202,3 +344,13 @@ func (p *Pacer) Waits() uint64 {
 // IsTradingTemplate — message counted against the trading budget: every
 // client-to-server application message (6000..6999).
 func IsTradingTemplate(id uint16) bool { return id >= 6000 && id < 7000 }
+
+// The journal and the pacer recognize the same explicit cancellation set.
+// Unknown trading templates always consume regular capacity.
+func isCancelTemplate(id uint16) bool {
+	switch id {
+	case TemplateOrderCancelRequest, TemplateOrderIcebergCancelRequest, TemplateOrderMassCancelRequest, TemplateOrderMassCancelByBFLimitRequest:
+		return true
+	}
+	return false
+}
