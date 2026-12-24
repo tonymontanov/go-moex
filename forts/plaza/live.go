@@ -56,6 +56,8 @@ type field struct {
 }
 type listener struct {
 	optional     bool
+	active       bool
+	stopping     bool
 	stampAccount bool
 	probe        streamProbe
 	withClearing bool
@@ -144,6 +146,14 @@ func ReadClearing(ctx context.Context, account, dir, ini string, port int, emit 
 	return readStreams(ctx, account, dir, ini, port, emit, []Stream{Clearing, Participant}, "", true)
 }
 
+// ReadManaged runs the account, PART, CLR, futures directory and rates on one
+// CGate connection. Cancel ctx to close all listeners. Any return ends this
+// generation, including a listener failure without a close notification.
+// Start a new read from full snapshots to recover.
+func ReadManaged(ctx context.Context, account, dir, ini string, port int, handlers ManagedHandlers) error {
+	return readManaged(ctx, account, handlers, activeReader(ctx, account, dir, ini, port, managedStreams, "", true))
+}
+
 // Для преобразования десятичных полей требуется открытое окружение
 // CGate даже при автономной проверке записей без подключения к роутеру.
 func openNativeEnv(ini string) (func(), error) {
@@ -177,6 +187,13 @@ func readStreams(ctx context.Context, account, dir, ini string, port int, emit f
 	return pollStreams(ctx, account, dir, ini, port, emit, subscriptions, login, withFunds, nil, requests...)
 }
 
+// Run poll only after processing all callbacks and checking native states.
+func activeReader(ctx context.Context, account, dir, ini string, port int, subscriptions []Stream, login string, withFunds bool) func(func(Event) error, func() error) error {
+	return func(emit func(Event) error, poll func() error) error {
+		return pollStreams(ctx, account, dir, ini, port, emit, subscriptions, login, withFunds, poll)
+	}
+}
+
 func pollStreams(ctx context.Context, account, dir, ini string, port int, emit func(Event) error, subscriptions []Stream, login string, withFunds bool, poll func() error, requests ...<-chan AccountCheck) error {
 	public := len(subscriptions) == 1 && (subscriptions[0] == FeeRate || subscriptions[0] == directory)
 	if (!public && len(account) != 7) || (public && account != "") || emit == nil || port < 1 || port > 65535 || dir == "" || ini == "" || strings.ContainsAny(dir+ini, ";|\x00") {
@@ -207,8 +224,11 @@ func pollStreams(ctx context.Context, account, dir, ini string, port int, emit f
 	defer C.cg_conn_close(conn)
 	listeners := make([]*listener, 0, len(subscriptions))
 	stampAccount := withFunds && slices.Contains(subscriptions, Positions)
+	withClearing := slices.Contains(subscriptions, Clearing)
+	managed := stampAccount && withClearing
 	for _, name := range subscriptions {
-		l := &listener{withClearing: slices.Contains(subscriptions, Clearing) || (name == Trades && slices.Contains(subscriptions, positionIndex)), withFunds: withFunds && name == Participant, name: name, account: account, login: login, emit: emit}
+		l := &listener{withFunds: withFunds && name == Participant, name: name, account: account, login: login, emit: emit}
+		l.withClearing = withClearing && clearingStream(name) || name == Trades && slices.Contains(subscriptions, positionIndex)
 		l.stampAccount = stampAccount
 		h := cgo.NewHandle(l)
 		defer h.Delete()
@@ -270,7 +290,11 @@ func pollStreams(ctx context.Context, account, dir, ini string, port int, emit f
 					return err
 				}
 				l.probe.opened()
-				defer C.cg_lsn_close(l.native)
+				defer func() {
+					// A local close after cancellation is not a remote loss.
+					l.stopping = managed
+					C.cg_lsn_close(l.native)
+				}()
 			}
 			opened = true
 		}
@@ -317,9 +341,10 @@ func pollStreams(ctx context.Context, account, dir, ini string, port int, emit f
 			}
 			active = active && state == C.CG_STATE_ACTIVE
 			l.probe.processed(uint32(state), state == C.CG_STATE_ACTIVE, rc == C.CG_ERR_TIMEOUT)
-			if state == C.CG_STATE_ERROR || state == C.CG_STATE_CLOSED {
+			if state == C.CG_STATE_ERROR || state == C.CG_STATE_CLOSED || managed && l.active && state != C.CG_STATE_ACTIVE {
 				return failed("listener_lost", l.name, uint32(state), fmt.Errorf("%s: listener lost (state %d)", l.name, state))
 			}
+			l.active = state == C.CG_STATE_ACTIVE
 		}
 		if rc != C.CG_ERR_TIMEOUT {
 			if err := checked("conn_process", rc); err != nil {
@@ -331,6 +356,9 @@ func pollStreams(ctx context.Context, account, dir, ini string, port int, emit f
 				return err
 			}
 			if state != C.CG_STATE_ACTIVE {
+				if managed {
+					return failed("connection_lost", "", uint32(state), fmt.Errorf("CGate connection lost (state %d)", state))
+				}
 				return fmt.Errorf("risk connection not active (state %d)", state)
 			}
 			if err := poll(); err != nil {
@@ -362,6 +390,9 @@ func pollStreams(ctx context.Context, account, dir, ini string, port int, emit f
 //export plazaEvent
 func plazaEvent(h C.uintptr_t, native *C.cg_listener_t, m *C.struct_cg_msg_t) C.CG_RESULT {
 	l := cgo.Handle(h).Value().(*listener)
+	if l.stopping {
+		return C.CG_ERR_OK
+	}
 	if l.err == nil {
 		l.err = l.receive(native, m)
 	}

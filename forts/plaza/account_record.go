@@ -41,6 +41,18 @@ type accountFrame struct {
 var errAccountRecord = errors.New("invalid or incomplete private account record")
 var moneyText = regexp.MustCompile(`^-?[0-9]{1,40}([.][0-9]{1,18})?$`)
 
+// Keep PART transaction boundaries even when the only changes are clearing
+// markers. The v2 account projection does not include PART.sys_events.
+func accountEvent(e Event) bool {
+	switch e.Stream {
+	case Book, Trades, Positions:
+		return true
+	case Participant:
+		return e.Table != "sys_events"
+	}
+	return false
+}
+
 // Не изменяем общий JSON Row. Расширения доступны только в явном формате v2.
 func (f accountFrame) apply(r *Replica, out *AccountRecord) error {
 	if f.At <= 0 || f.Digest != "" || (f.Kind == "row") != (f.Row != nil) {

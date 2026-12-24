@@ -50,7 +50,7 @@ func DescribeFailure(err error) Failure {
 	case errors.As(err, &f):
 		d := f.detail
 		switch d.Stream {
-		case Book, Trades, Positions, Participant, Clearing, Profile, FeeRate:
+		case Book, Trades, Positions, Participant, Clearing, Profile, Directory, FeeRate:
 		default:
 			d.Stream = ""
 		}

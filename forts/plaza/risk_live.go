@@ -115,7 +115,6 @@ func ObserveRiskMonitor(ctx context.Context, account, login, dir, ini string, po
 	if login == "" || duration <= 0 {
 		return RiskParameters{}, errors.New("invalid risk observation")
 	}
-	return observeRisk(ctx, true, true, duration, time.Now, func(emit func(Event) error, poll func() error) error {
-		return pollStreams(ctx, account, dir, ini, port, emit, []Stream{riskInfo, riskReference, riskMonitor}, login, false, poll)
-	})
+	read := activeReader(ctx, account, dir, ini, port, []Stream{riskInfo, riskReference, riskMonitor}, login, false)
+	return observeRisk(ctx, true, true, duration, time.Now, read)
 }
