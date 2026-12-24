@@ -3,12 +3,16 @@ package plaza
 import (
 	"context"
 	"errors"
+	"maps"
 	"math"
 	"time"
 )
 
-// directory — отдельная проекция REFDATA без таблицы user.
-const directory Stream = "futures_directory"
+// Directory identifies the futures-only REFDATA projection in managed cursors.
+// It excludes the private user table of Profile.
+const Directory Stream = "futures_directory"
+
+const directory = Directory
 
 // FuturesTerms preserves CGate decimals and local time without assigning
 // a settlement currency or a time zone.
@@ -94,93 +98,159 @@ func (d *FuturesDirectory) Lookup(session, instrument int32) (FuturesReference, 
 	return ref, nil
 }
 
-func directorySnapshot(ctx context.Context, read func(func(Event) error) error) (FuturesDirectory, error) {
-	if e := ctx.Err(); e != nil {
-		return FuturesDirectory{}, e
-	}
+type directoryKey struct {
+	table string
+	rev   int64
+}
+
+type directoryVersion struct {
+	id      int64
+	removed bool
+	data    directoryRow
+}
+
+type directoryReplica struct {
+	*Replica
+	seen   map[directoryKey]directoryVersion
+	online time.Time
+	cached FuturesDirectory
+}
+
+func newDirectoryReplica() *directoryReplica {
 	r := &Replica{states: make(map[Stream]*streamState)}
 	r.reset(directory, 0)
+	return &directoryReplica{Replica: r, seen: make(map[directoryKey]directoryVersion)}
+}
+
+func (r *directoryReplica) apply(e Event) error {
+	if e.Stream != directory || e.Kind == "close" {
+		return errors.New("directory stream lost")
+	}
+	s := r.states[directory]
+	cleared := e.Kind == "clear" && !s.tx
+	switch e.Kind {
+	case "life":
+		clear(r.seen)
+		r.online = time.Time{}
+		r.cached = FuturesDirectory{}
+	case "commit":
+		for _, change := range s.pending {
+			if change.Kind == "clear" {
+				if change.Value == math.MaxInt64 {
+					return errors.New("directory reset before ONLINE")
+				}
+				cleared = true
+				continue
+			}
+			row := change.Row
+			v := directoryVersion{id: row.ID, removed: row.Removed}
+			if !row.Removed {
+				if row.directory == nil {
+					return errors.New("incomplete directory row")
+				}
+				v.data = *row.directory
+			}
+			k := directoryKey{change.Table, row.Rev}
+			previous, ok := r.seen[k]
+			if ok && previous != v {
+				return errors.New("conflicting directory revision")
+			}
+			if !ok && s.unverifiable(change.Table, row.Rev) {
+				return errors.New("unverifiable directory revision")
+			}
+			r.seen[k] = v
+		}
+		if len(s.pending) != 0 {
+			r.cached = FuturesDirectory{}
+		}
+	case "clear":
+		if e.Value == math.MaxInt64 && !(s.online && s.tx) {
+			return errors.New("directory cleared before ONLINE")
+		}
+		if !s.tx {
+			r.cached = FuturesDirectory{}
+		}
+	}
+	if err := r.applyEvent(e, func(table string, rev int64) {
+		delete(r.seen, directoryKey{table, rev})
+	}); err != nil {
+		return err
+	}
+	if (cleared || e.Kind == "online") && s.online {
+		maps.DeleteFunc(r.seen, func(k directoryKey, v directoryVersion) bool {
+			return !s.tables[k.table].retained(v.id, k.rev)
+		})
+	}
+	if e.Kind == "online" {
+		r.online = time.Now().UTC()
+		r.cached = FuturesDirectory{}
+	}
+	return nil
+}
+
+// Reuse the validated directory across polls until a committed change.
+func (r *directoryReplica) result() (FuturesDirectory, error) {
+	s := r.states[directory]
+	if !s.online || s.tx || s.life <= 0 {
+		return FuturesDirectory{}, errors.New("directory incomplete")
+	}
+	if r.cached.Life != 0 {
+		return r.cached, nil
+	}
+	out := FuturesDirectory{Life: s.life, Online: r.online}
+	bases := make(map[string]bool)
+	for _, row := range s.rows("fut_vcb") {
+		b := row.directory.base
+		if b.Code == "" || bases[b.Code] {
+			return FuturesDirectory{}, errors.New("ambiguous futures base")
+		}
+		bases[b.Code] = true
+		b.Revision = row.Rev
+		out.Bases = append(out.Bases, b)
+	}
+	ids := make(map[[2]int32]bool)
+	for _, row := range s.rows("fut_sess_contents") {
+		v := row.directory.terms
+		id := [2]int32{v.Session, v.Instrument}
+		if v.Session <= 0 || v.Instrument <= 0 || ids[id] || v.Symbol == "" || v.Short == "" || v.Base == "" {
+			return FuturesDirectory{}, errors.New("ambiguous futures contract")
+		}
+		ids[id] = true
+		v.Revision = row.Rev
+		out.Contracts = append(out.Contracts, v)
+	}
+	if len(out.Contracts) == 0 || len(out.Bases) == 0 {
+		return FuturesDirectory{}, errors.New("empty futures directory")
+	}
+	r.cached = out
+	return out, nil
+}
+
+func directorySnapshot(ctx context.Context, read func(func(Event) error) error) (FuturesDirectory, error) {
+	if err := ctx.Err(); err != nil {
+		return FuturesDirectory{}, err
+	}
+	r := newDirectoryReplica()
 	done := errors.New("directory complete")
 	var out FuturesDirectory
-	type key struct {
-		table string
-		rev   int64
-	}
-	type version struct {
-		id      int64
-		removed bool
-		data    directoryRow
-	}
-	seen := make(map[key]version)
 	err := read(func(e Event) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if e.Stream != directory || e.Kind == "close" {
-			return errors.New("directory stream lost")
-		}
-		if e.Kind == "life" {
-			clear(seen)
-		}
-		s := r.states[directory]
-		if e.Kind == "commit" {
-			for _, change := range s.pending {
-				if change.Kind == "clear" && change.Value == math.MaxInt64 {
-					return errors.New("directory reset before ONLINE")
-				}
-				if change.Kind != "row" {
-					continue
-				}
-				row := change.Row
-				v := version{id: row.ID, removed: row.Removed}
-				if !row.Removed {
-					if row.directory == nil {
-						return errors.New("incomplete directory row")
-					}
-					v.data = *row.directory
-				}
-				k := key{change.Table, row.Rev}
-				if previous, ok := seen[k]; ok && previous != v {
-					return errors.New("conflicting directory revision")
-				}
-				seen[k] = v
-			}
-		}
-		if e.Kind == "clear" && e.Value == math.MaxInt64 {
-			return errors.New("directory cleared before ONLINE")
-		}
-		if err := r.Apply(e); err != nil {
+		if err := r.apply(e); err != nil {
 			return err
 		}
-		if e.Kind != "online" {
-			return nil
-		}
-		out.Life, out.Online = s.life, time.Now().UTC()
-		bases := make(map[string]bool)
-		for _, row := range s.rows("fut_vcb") {
-			b := row.directory.base
-			if b.Code == "" || bases[b.Code] {
-				return errors.New("ambiguous futures base")
+		if e.Kind == "online" {
+			// Validate inside the callback so the native reader preserves
+			// its failure stage for a malformed first snapshot.
+			var err error
+			out, err = r.result()
+			if err != nil {
+				return err
 			}
-			bases[b.Code] = true
-			b.Revision = row.Rev
-			out.Bases = append(out.Bases, b)
+			return done
 		}
-		ids := make(map[[2]int32]bool)
-		for _, row := range s.rows("fut_sess_contents") {
-			v := row.directory.terms
-			id := [2]int32{v.Session, v.Instrument}
-			if v.Session <= 0 || v.Instrument <= 0 || ids[id] || v.Symbol == "" || v.Short == "" || v.Base == "" {
-				return errors.New("ambiguous futures contract")
-			}
-			ids[id] = true
-			v.Revision = row.Rev
-			out.Contracts = append(out.Contracts, v)
-		}
-		if len(out.Contracts) == 0 || len(out.Bases) == 0 {
-			return errors.New("empty futures directory")
-		}
-		return done
+		return nil
 	})
 	if errors.Is(err, done) {
 		return out, nil

@@ -94,9 +94,22 @@ func (r *Row) PositionOpening() (trade, calendar int64, ok bool) {
 
 type table struct {
 	fullReset bool
+	removed   bool // The current table revision is a tombstone.
 	rows      map[int64]Row
 	rev       int64
 	floor     int64
+}
+
+// Keep all live rows, plus the cursor even when its row was deleted.
+func (t *table) retained(id, rev int64) bool {
+	return rev >= t.floor && (rev == t.rev || t.rows[id].Rev == rev)
+}
+
+// An evicted version cannot be verified as an exact replay. Fail closed
+// within the retained range. Rows below the clear floor are already obsolete.
+func (s *streamState) unverifiable(name string, rev int64) bool {
+	t := s.tables[name]
+	return s.online && t != nil && rev >= t.floor && rev <= t.rev
 }
 
 type streamState struct {
@@ -192,6 +205,12 @@ func validTable(s Stream, name string) bool {
 // Apply принимает события последовательно. После ошибки вызывающий прекращает чтение
 // и открывает подписки с полным снимком. Пока транзакция открыта, срез недоступен.
 func (r *Replica) Apply(e Event) error {
+	return r.applyEvent(e, nil)
+}
+
+// Reference streams validate the entire transaction before retiring versions
+// that no longer belong to the committed table.
+func (r *Replica) applyEvent(e Event, retire func(string, int64)) error {
 	if r.replicaErr != nil {
 		return r.replicaErr
 	}
@@ -235,7 +254,7 @@ func (r *Replica) Apply(e Event) error {
 				}
 			}
 			for _, change := range s.pending {
-				s.apply(change)
+				s.apply(change, retire)
 			}
 		}
 		s.pending = nil
@@ -266,7 +285,7 @@ func (r *Replica) Apply(e Event) error {
 		if s.tx {
 			s.pending = append(s.pending, e)
 		} else {
-			s.apply(e)
+			s.apply(e, nil)
 		}
 	default:
 		return fmt.Errorf("unknown event %q", e.Kind)
@@ -274,7 +293,7 @@ func (r *Replica) Apply(e Event) error {
 	return nil
 }
 
-func (s *streamState) apply(e Event) {
+func (s *streamState) apply(e Event, retire func(string, int64)) {
 	t := s.tables[e.Table]
 	if t == nil {
 		t = &table{rows: make(map[int64]Row)}
@@ -284,6 +303,7 @@ func (s *streamState) apply(e Event) {
 		if e.Value == math.MaxInt64 {
 			clear(t.rows)
 			t.fullReset = true
+			t.removed = false
 			t.rev = 0
 			t.floor = 0
 			return
@@ -294,8 +314,21 @@ func (s *streamState) apply(e Event) {
 	}
 	row := *e.Row
 	if row.Rev <= t.rev || row.Rev < t.floor {
+		// A later revision may already have won within this transaction.
+		if retire != nil && s.online && !t.retained(row.ID, row.Rev) {
+			retire(e.Table, row.Rev)
+		}
 		return
 	}
+	if retire != nil && s.online {
+		if t.removed {
+			retire(e.Table, t.rev)
+		}
+		if old, ok := t.rows[row.ID]; ok {
+			retire(e.Table, old.Rev)
+		}
+	}
+	t.removed = row.Removed
 	t.rev = row.Rev
 	if row.Removed {
 		delete(t.rows, row.ID)
@@ -308,6 +341,14 @@ type Cursor struct {
 	Life      int64
 	Online    bool
 	Revisions map[string]int64
+}
+
+func (s *streamState) cursor() Cursor {
+	c := Cursor{Life: s.life, Online: s.online, Revisions: make(map[string]int64, len(s.tables))}
+	for name, t := range s.tables {
+		c.Revisions[name] = t.rev
+	}
+	return c
 }
 
 type Snapshot struct {
@@ -400,11 +441,7 @@ func (r *Replica) Snapshot() (Snapshot, string) {
 		if s == nil {
 			continue
 		}
-		c := Cursor{Life: s.life, Online: s.online, Revisions: make(map[string]int64)}
-		for name, t := range s.tables {
-			c.Revisions[name] = t.rev
-		}
-		out.Cursors[name] = c
+		out.Cursors[name] = s.cursor()
 	}
 	for _, name := range streams {
 		s := r.states[name]

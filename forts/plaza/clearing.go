@@ -64,6 +64,12 @@ type ClearingObservation struct {
 	failure                           error
 }
 
+// Only PART and CLR need the extended sys_events layout for clearing.
+// In particular, TRADE on the same connection uses just sess_id.
+func clearingStream(name Stream) bool {
+	return name == Participant || name == Clearing
+}
+
 func NewClearingObservation(account, date string, closing, opening int32) (*ClearingObservation, error) {
 	if len(account) != 7 || closing <= 0 || opening < 0 {
 		return nil, fmt.Errorf("invalid account or expected session")

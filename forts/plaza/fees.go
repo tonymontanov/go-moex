@@ -3,6 +3,7 @@ package plaza
 import (
 	"context"
 	"errors"
+	"maps"
 	"time"
 )
 
@@ -24,15 +25,23 @@ type RateCheck struct {
 	Publish             func(FuturesRate, time.Time)
 }
 
+type rateResult struct {
+	first     FuturesRate
+	ambiguous bool
+}
+
+var errMissingRate = errors.New("missing futures_rate for session and instrument")
+
 type rateReplica struct {
 	*Replica
-	seen map[int64]Row
+	seen   map[int64]Row
+	cached map[[2]int32]rateResult
 }
 
 func newRateReplica() *rateReplica {
 	r := &Replica{states: make(map[Stream]*streamState)}
 	r.reset(FeeRate, 0)
-	return &rateReplica{r, make(map[int64]Row)}
+	return &rateReplica{Replica: r, seen: make(map[int64]Row)}
 }
 
 func (r *rateReplica) apply(e Event) error {
@@ -43,46 +52,78 @@ func (r *rateReplica) apply(e Event) error {
 	}
 	if e.Stream == FeeRate && e.Kind == "life" {
 		clear(seen)
+		r.cached = nil
+	}
+	s := r.states[FeeRate]
+	cleared := e.Kind == "clear" && !s.tx
+	// A clear can remove a rate without advancing the table revision.
+	if cleared || e.Kind == "commit" && len(s.pending) != 0 {
+		r.cached = nil
 	}
 	if e.Stream == FeeRate && e.Kind == "commit" {
-		for _, change := range r.states[FeeRate].pending {
-			if change.Kind != "row" {
+		for _, change := range s.pending {
+			if change.Kind == "clear" {
+				cleared = true
 				continue
 			}
 			row := *change.Row
-			if prior, ok := seen[row.Rev]; ok && prior != row {
+			prior, ok := seen[row.Rev]
+			if ok && prior != row {
 				return errors.New("conflicting futures_rate revision")
+			}
+			if !ok && s.unverifiable(change.Table, row.Rev) {
+				return errors.New("unverifiable futures_rate revision")
 			}
 			seen[row.Rev] = row
 		}
 	}
-	if err := r.Apply(e); err != nil {
+	if err := r.applyEvent(e, func(_ string, rev int64) { delete(seen, rev) }); err != nil {
 		return err
+	}
+	if (cleared || e.Kind == "online") && s.online {
+		t := s.tables["futures_rate"]
+		maps.DeleteFunc(seen, func(rev int64, row Row) bool { return !t.retained(row.ID, rev) })
 	}
 	return nil
 }
+
 func (r *rateReplica) result(session, instrument int32) (FuturesRate, error) {
-	var result FuturesRate
 	s := r.states[FeeRate]
 	if !s.online || s.tx || s.life <= 0 {
 		return FuturesRate{}, errors.New("fee snapshot incomplete")
 	}
-	for _, row := range s.rows("futures_rate") {
-		if row.Session != session || row.Instrument != instrument {
-			continue
-		}
-		if result.Revision != 0 {
-			return FuturesRate{}, errors.New("ambiguous futures_rate")
-		}
-		if row.rateExchange == "" || row.rateClearing == "" {
-			return FuturesRate{}, errors.New("incomplete futures_rate")
-		}
-		result = FuturesRate{Session: session, Instrument: instrument, Life: s.life, Revision: row.Rev, Exchange: row.rateExchange, Clearing: row.rateClearing}
+	t := s.tables["futures_rate"]
+	if t == nil {
+		return FuturesRate{}, errMissingRate
 	}
-	if result.Revision == 0 {
-		return FuturesRate{}, errors.New("missing futures_rate for session and instrument")
+	// Missing keys need no cache entries. Keep the earliest revision for
+	// deterministic validation of duplicate keys without sorting the table.
+	if r.cached == nil {
+		r.cached = make(map[[2]int32]rateResult, len(t.rows))
+		for _, row := range t.rows {
+			key := [2]int32{row.Session, row.Instrument}
+			entry, found := r.cached[key]
+			entry.ambiguous = found
+			if !found || row.Rev < entry.first.Revision {
+				entry.first = FuturesRate{
+					Session: row.Session, Instrument: row.Instrument, Life: s.life, Revision: row.Rev,
+					Exchange: row.rateExchange, Clearing: row.rateClearing,
+				}
+			}
+			r.cached[key] = entry
+		}
 	}
-	return result, nil
+	result, ok := r.cached[[2]int32{session, instrument}]
+	if !ok {
+		return FuturesRate{}, errMissingRate
+	}
+	if result.first.Exchange == "" || result.first.Clearing == "" {
+		return FuturesRate{}, errors.New("incomplete futures_rate")
+	}
+	if result.ambiguous {
+		return FuturesRate{}, errors.New("ambiguous futures_rate")
+	}
+	return result.first, nil
 }
 
 func futuresRateSnapshot(ctx context.Context, session, instrument int32, read func(func(Event) error) error) (FuturesRate, error) {
