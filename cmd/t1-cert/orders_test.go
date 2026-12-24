@@ -1,0 +1,485 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"net"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/tonymontanov/go-moex/forts/twimetest"
+	"github.com/tonymontanov/go-moex/internal/twime"
+)
+
+func orderFixture(t *testing.T) (*twimetest.Gateway, twime.Config, orderParams, *bytes.Buffer) {
+	t.Helper()
+	g, conn := twimetest.NewPipe(t)
+	g.SetKeepalive(60000)
+	var log bytes.Buffer
+	cfg := twime.Config{
+		Credentials: "HIDDEN", Journal: twime.NewGuardedJournal(&log), KeepaliveInterval: time.Minute,
+		Dialer: func(ctx context.Context, addr string) (net.Conn, error) {
+			if addr != "spectra-t1.moex.com:9000" {
+				t.Fatal("wrong trading endpoint")
+			}
+			return conn, nil
+		},
+	}
+	now := time.Now().UTC()
+	p, err := parseOrders([]string{
+		"--future-id", "123", "--future-price", "12.34567", "--option-id", "456",
+		"--option-price", "0.5", "--replace-price", "0.49", "--expire-date", now.AddDate(0, 0, 2).Format(time.DateOnly),
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.account = "TEST123"
+	return g, cfg, p, &log
+}
+
+func sixLotResponse(f twime.Frame) twime.OrderCancelResponse {
+	return twime.OrderCancelResponse{
+		ClOrdID: twimetest.ClOrdID(f), OrderID: int64(binary.LittleEndian.Uint64(f.Body[8:])), OrderQty: 6,
+		Flags: twime.FlagCancel, TradingSessionID: twimetest.AccountSession,
+	}
+}
+
+func cancelSix(g *twimetest.Gateway, f twime.Frame) bool {
+	if f.Template() != twime.TemplateOrderCancelRequest {
+		return false
+	}
+	g.Push(sixLotResponse(f))
+	return true
+}
+
+type orderModel struct {
+	accepted     []twimetest.AcceptedOrder
+	fillOption   bool
+	changeCancel func(*twime.OrderCancelResponse)
+}
+
+func (m *orderModel) setup(g *twimetest.Gateway) {
+	g.OnAccepted(func(order twimetest.AcceptedOrder) bool {
+		m.accepted = append(m.accepted, order)
+		if m.fillOption && order.Quantity == 1 {
+			// A fill with the same ClOrdID can precede the acknowledgement.
+			g.Push(twime.ExecutionSingleReport{
+				ClOrdID: order.ClientID, OrderID: order.OrderID, SecurityID: order.SecurityID,
+				LastQty: 1, LastPx: order.PriceMantissa, TrdMatchID: 8, Side: twime.SideBuy,
+				TradingSessionID: twimetest.AccountSession,
+			})
+		}
+		return true
+	})
+	g.SetScript(func(g *twimetest.Gateway, f twime.Frame) bool {
+		if f.Template() != twime.TemplateOrderMassCancelRequest {
+			return cancelSix(g, f)
+		}
+		id := twimetest.ClOrdID(f)
+		var total int32
+		remove := func(orderID int64, qty uint32) {
+			r := twime.OrderCancelResponse{ClOrdID: twime.NullUint64, OrderID: orderID, OrderQty: qty,
+				TradingSessionID: twimetest.AccountSession, Flags: twime.FlagMassCancel}
+			if m.changeCancel != nil {
+				m.changeCancel(&r)
+			}
+			g.Push(r)
+			total++
+		}
+		if twime.SecurityType(f.Body[16]) == twime.SecurityTypeFuture {
+			remove(m.accepted[0].OrderID, 5)
+		} else {
+			if !m.fillOption {
+				remove(m.accepted[2].OrderID, 1)
+			}
+			// The gateway assigns the new ID as previous+1 for a replacement.
+			remove(m.accepted[3].OrderID+1, 10)
+		}
+		g.Push(twime.OrderMassCancelResponse{ClOrdID: id, TotalAffectedOrders: total})
+		return true
+	})
+}
+
+func TestOrdersFlow(t *testing.T) {
+	g, cfg, p, log := orderFixture(t)
+	model := orderModel{fillOption: true}
+	model.setup(g)
+	out, err := exerciseOrders(t.Context(), cfg, p)
+	accepted := model.accepted
+	if err != nil || out.Mode != "orders" || out.Connections != 1 || out.First != 1 || out.Count != 11 || len(accepted) != 4 {
+		t.Fatalf("orders: %+v %v", out, err)
+	}
+	g.Expect(twime.TemplateEstablish, time.Second)
+	beat, err := g.Expect(twime.TemplateSequence, time.Second).Sequence()
+	if err != nil || beat.NextSeqNo != twime.NullUint64 {
+		t.Fatal("missing null Sequence")
+	}
+	// Compare every field of the actual request with an independently
+	// constructed message and locate its exact redacted line in the file.
+	seen := make(map[uint64]bool)
+	check := func(m twime.Marshaler) {
+		t.Helper()
+		f := g.Expect(m.Template(), time.Second)
+		id := twimetest.ClOrdID(f)
+		if id == 0 || id == twime.NullUint64 || seen[id] {
+			t.Fatal("invalid or reused ClOrdID")
+		}
+		seen[id] = true
+		line, err := twime.CertificationLine(f, m)
+		if err != nil || !strings.Contains(log.String(), line+"\n") {
+			t.Errorf("wire or journal mismatch for %s: %v", twime.TemplateName(f.Template()), err)
+		}
+	}
+	newOrder := func(i int, security int32, price int64, qty uint32, tif twime.TimeInForce, expiry uint64) {
+		t.Helper()
+		check(twime.NewOrderSingle{
+			ClOrdID: accepted[i].ClientID, SecurityID: security, Price: price, OrderQty: qty, Side: twime.SideBuy,
+			TimeInForce: tif, ExpireDate: expiry, Account: p.account, ComplianceID: twime.ComplianceNotAvailable,
+		})
+	}
+	newOrder(0, 123, 1234567, 5, twime.TimeInForceDay, twime.NullTimestamp)
+	newOrder(1, 123, 1234567, 6, twime.TimeInForceGTD, p.expireDate)
+	check(twime.OrderCancelRequest{ClOrdID: accepted[1].ClientID + 1, OrderID: accepted[1].OrderID, SecurityID: 123, Account: p.account})
+	newOrder(2, 456, 50000, 1, twime.TimeInForceDay, twime.NullTimestamp)
+	newOrder(3, 456, 50000, 10, twime.TimeInForceDay, twime.NullTimestamp)
+	check(twime.OrderReplaceRequest{
+		ClOrdID: accepted[3].ClientID + 1, OrderID: accepted[3].OrderID, SecurityID: 456, Price: 49000, OrderQty: 10,
+		Mode: 0, Account: p.account, ComplianceID: twime.ComplianceNotAvailable,
+	})
+	for i, kind := range []twime.SecurityType{twime.SecurityTypeFuture, twime.SecurityTypeOption} {
+		check(twime.OrderMassCancelRequest{
+			ClOrdID: accepted[3].ClientID + 2 + uint64(i), SecurityType: kind, Side: 89,
+			ClOrdLinkID: 0, SecurityID: twime.NullInt32, Account: p.account,
+		})
+	}
+	g.Expect(twime.TemplateTerminate, time.Second)
+	if len(g.Inbound()) != 0 || out.Journal.Sent != 11 || out.Journal.Received != 14 || out.Journal.Transmitted != out.Journal.Sent {
+		t.Fatalf("unexpected traffic: %+v", out.Journal)
+	}
+	text := log.String()
+	if strings.Contains(text, cfg.Credentials) || strings.Contains(text, p.account) || strings.Count(text, "\n") != 25 {
+		t.Fatal("unsafe or incomplete transcript")
+	}
+	for field, want := range map[string]int{
+		"Establish (": 1, "EstablishmentAck (": 1, "Sequence (": 2, "Terminate (": 2,
+		"NewOrderSingleResponse (": 4, "OrderCancelResponse (": 3, "OrderReplaceResponse (": 1,
+		"ExecutionSingleReport (":   1,
+		"OrderMassCancelResponse (": 2, "Account='<redacted>'": 8, "Credentials='<redacted>'": 1,
+		"SecurityGroup='<redacted>'": 2,
+	} {
+		if got := strings.Count(text, field); got != want {
+			t.Errorf("%s count = %d, want %d", field, got, want)
+		}
+	}
+}
+
+func TestOrdersAbort(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		reply func(uint64) twime.Marshaler
+		want  string
+	}{
+		{"business", func(id uint64) twime.Marshaler { return twime.BusinessMessageReject{ClOrdID: id, OrdRejReason: 42} }, "OrdRejReason=42"},
+		{"session", func(id uint64) twime.Marshaler { return twime.SessionReject{ClOrdID: id, RefTagID: 11} }, "RefTagID=11"},
+		{"flood", func(id uint64) twime.Marshaler { return twime.FloodReject{ClOrdID: id, PenaltyRemain: 400} }, "PenaltyRemain=400"},
+		{"wrong quantity", nil, "six-lot"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g, cfg, p, log := orderFixture(t)
+			if tc.reply != nil {
+				g.SetScript(func(g *twimetest.Gateway, f twime.Frame) bool {
+					if f.Template() != twime.TemplateOrderCancelRequest {
+						return false
+					}
+					g.Push(tc.reply(twimetest.ClOrdID(f)))
+					return true
+				})
+			}
+			r, err := exerciseOrders(t.Context(), cfg, p)
+			if err == nil || !strings.Contains(err.Error(), "2-3") || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("wrong failure: %v", err)
+			}
+			if tc.reply != nil && (r.Journal.Rejections != 1 || !strings.Contains(log.String(), tc.want)) {
+				t.Fatal("missing reject")
+			}
+			if r.Journal.Transmitted != 6 || r.Journal.ServerEnds != 1 || r.Journal.ClientEnds != 1 || strings.Count(log.String(), "NewOrderSingle (") != 2 {
+				t.Fatal("continued after failure or missed Terminate", r)
+			}
+		})
+	}
+}
+
+func TestOrdersWaitForMassCancelSummary(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g, cfg, p, log := orderFixture(t)
+		g.SetScript(func(g *twimetest.Gateway, f twime.Frame) bool {
+			if f.Template() == twime.TemplateOrderMassCancelRequest {
+				id := twimetest.ClOrdID(f)
+				g.Push(twime.OrderCancelResponse{ClOrdID: id, OrderID: 7, OrderQty: 5})
+				g.Push(twime.OrderMassCancelResponse{ClOrdID: id - 1, TotalAffectedOrders: 1})
+				return true
+			}
+			return cancelSix(g, f)
+		})
+		r, err := exerciseOrders(t.Context(), cfg, p)
+		if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "2-7 SecurityType=1") ||
+			strings.Count(log.String(), "OrderMassCancelRequest (") != 1 || r.Journal.ServerEnds != 1 {
+			t.Fatal("advanced without matching summary or failed to terminate", r, err)
+		}
+	})
+}
+
+func TestOrdersBlockedWrite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g, cfg, p, _ := orderFixture(t)
+		release := make(chan struct{})
+		defer close(release)
+		g.SetScript(func(_ *twimetest.Gateway, f twime.Frame) bool {
+			if f.Template() == twime.TemplateSequence {
+				<-release // Do not read the first trading request.
+				return true
+			}
+			return false
+		})
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(t.Context(), 2*orderTimeout)
+		defer cancel()
+		r, err := exerciseOrders(ctx, cfg, p)
+		if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "2-1") ||
+			time.Since(start) != orderTimeout || r.Journal.Transmitted != 2 || r.Journal.TransportErrors != 1 {
+			t.Fatal("stalled write did not stop at step deadline", r, err)
+		}
+	})
+}
+
+func TestOrdersJournalFailure(t *testing.T) {
+	g, cfg, p, _ := orderFixture(t)
+	new(orderModel).setup(g)
+	cfg.Journal = twime.NewGuardedJournal(&pausedJournal{fail: true})
+	r, err := exerciseOrders(t.Context(), cfg, p)
+	if err == nil || r.Journal.Dropped == 0 || !strings.Contains(err.Error(), "journal") {
+		t.Fatal("missing journal error at termination", r, err)
+	}
+}
+
+func TestOrdersUnconfirmedMassCancel(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*twime.OrderCancelResponse)
+	}{
+		{"zero summaries", nil},
+		{"missing mass flag", func(r *twime.OrderCancelResponse) { r.Flags = 0 }},
+		{"wrong session", func(r *twime.OrderCancelResponse) { r.TradingSessionID++ }},
+		{"old option ID", func(r *twime.OrderCancelResponse) {
+			if r.OrderQty == 10 {
+				r.OrderID--
+			}
+		}},
+		{"wrong remainder", func(r *twime.OrderCancelResponse) { r.OrderQty++ }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g, cfg, p, log := orderFixture(t)
+			if tc.change == nil {
+				g.SetScript(cancelSix) // Gateway returns two zero summaries, no individual cancels.
+			} else {
+				model := orderModel{changeCancel: tc.change}
+				model.setup(g)
+			}
+			r, err := exerciseOrders(t.Context(), cfg, p)
+			if err == nil || !strings.Contains(err.Error(), "2-7") || r.Journal.ServerEnds != 1 ||
+				strings.Count(log.String(), "OrderMassCancelRequest (") != 2 {
+				t.Fatal("expected both mass cancels and failed reconciliation", r, err)
+			}
+		})
+	}
+}
+
+func TestOrdersInvalidAddressedCancel(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		flags   twime.Flags
+		session int32
+	}{
+		{"missing flag", 0, twimetest.AccountSession},
+		{"mass cancel", twime.FlagCancel | twime.FlagMassCancel, twimetest.AccountSession},
+		{"disconnect", twime.FlagCancel | twime.FlagCOD, twimetest.AccountSession},
+		{"wrong session", twime.FlagCancel, twimetest.AccountSession + 1},
+		{"already partially filled", twime.FlagCancel, twimetest.AccountSession},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g, cfg, p, _ := orderFixture(t)
+			g.SetScript(func(g *twimetest.Gateway, f twime.Frame) bool {
+				if f.Template() != twime.TemplateOrderCancelRequest {
+					return false
+				}
+				r := sixLotResponse(f)
+				r.Flags, r.TradingSessionID = tc.flags, tc.session
+				if tc.name == "already partially filled" {
+					g.Push(twime.ExecutionSingleReport{
+						TradingSessionID: r.TradingSessionID, OrderID: r.OrderID, SecurityID: p.futureID,
+						Side: twime.SideBuy, LastPx: p.futurePrice, LastQty: 1, OrderQty: 5, TrdMatchID: 8,
+					})
+				}
+				g.Push(r)
+				return true
+			})
+			r, err := exerciseOrders(t.Context(), cfg, p)
+			if err == nil || !strings.Contains(err.Error(), "2-3") || r.Journal.Transmitted != 6 {
+				t.Fatal("invalid addressed cancellation accepted", r, err)
+			}
+		})
+	}
+}
+
+func TestOrdersRequireGuardedJournal(t *testing.T) {
+	_, cfg, p, log := orderFixture(t)
+	cfg.Journal = twime.NewJournal(log)
+	r, err := exerciseOrders(t.Context(), cfg, p)
+	if err == nil || r.Connections != 0 || log.Len() != 0 {
+		t.Fatal("unguarded session started", r, err)
+	}
+}
+
+func TestOrdersRejectDuringBlockedWrite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g, cfg, p, _ := orderFixture(t)
+		release := make(chan struct{})
+		defer close(release)
+		g.SetScript(func(_ *twimetest.Gateway, f twime.Frame) bool {
+			if f.Template() == twime.TemplateSequence {
+				<-release
+				return true
+			}
+			return false
+		})
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(t.Context(), 2*orderTimeout)
+		defer cancel()
+		done := make(chan struct{})
+		var r result
+		var err error
+		go func() {
+			defer close(done)
+			r, err = exerciseOrders(ctx, cfg, p)
+		}()
+		synctest.Wait() // The gateway is not reading the first order.
+		g.Push(twime.BusinessMessageReject{ClOrdID: 1, OrdRejReason: 42})
+		<-done
+		if err == nil || !strings.Contains(err.Error(), "OrdRejReason=42") ||
+			time.Since(start) != orderTimeout || r.Journal.Rejections != 1 || r.Journal.TransportErrors != 1 {
+			t.Fatal("reject disarmed the write deadline", time.Since(start), r, err)
+		}
+	})
+}
+
+type stalledOrderWriter struct {
+	release chan struct{}
+}
+
+func (w stalledOrderWriter) Write(b []byte) (int, error) {
+	if bytes.HasPrefix(b, []byte("NewOrderSingle (")) {
+		<-w.release
+	}
+	return len(b), nil
+}
+
+func TestOrdersStalledJournal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g, cfg, p, _ := orderFixture(t)
+		new(orderModel).setup(g)
+		release := make(chan struct{})
+		cfg.Journal = twime.NewGuardedJournal(stalledOrderWriter{release})
+		done := make(chan struct{})
+		var r result
+		var err error
+		go func() {
+			defer close(done)
+			r, err = exerciseOrders(t.Context(), cfg, p)
+		}()
+		synctest.Wait()
+		stats, _ := cfg.Journal.Snapshot()
+		if stats.Transmitted != 11 || stats.Sent >= stats.Transmitted {
+			t.Error("journal blocked the order flow", stats)
+		}
+		select {
+		case <-done:
+			t.Error("returned before final journal flush")
+		default:
+		}
+		close(release)
+		<-done
+		if err != nil || r.Journal.Sent != 11 || r.Journal.ServerEnds != 1 {
+			t.Fatal("failed to drain journal", r, err)
+		}
+	})
+}
+
+func TestOrdersMassCancelEvidence(t *testing.T) {
+	req := twime.OrderMassCancelRequest{ClOrdID: 11}
+	p := placedOrder{orderKey: orderKey{5, 6}, client: 7, security: 8, qty: 5}
+	part := twime.ExecutionSingleReport{
+		TradingSessionID: p.session, OrderID: p.order, ClOrdID: p.client, SecurityID: p.security,
+		Side: twime.SideBuy, TrdMatchID: 1, LastQty: 2, LastPx: 100000, OrderQty: 3,
+	}
+	last := part
+	last.TrdMatchID, last.LastQty, last.OrderQty = 2, 3, 0
+	cancel := twime.OrderCancelResponse{
+		ClOrdID: req.ClOrdID, TradingSessionID: p.session, OrderID: p.order,
+		Flags: twime.FlagMassCancel, OrderQty: 3,
+	}
+	conflict := last
+	conflict.TrdMatchID = part.TrdMatchID
+	for _, tc := range []struct {
+		name    string
+		fills   []twime.ExecutionSingleReport
+		cancels []twime.OrderCancelResponse
+		total   int32
+		valid   bool
+	}{
+		{"filled with zero summary", []twime.ExecutionSingleReport{part, last}, nil, 0, true},
+		{"partial with remainder", []twime.ExecutionSingleReport{part, part}, []twime.OrderCancelResponse{cancel}, 1, true},
+		{"unconfirmed remainder", []twime.ExecutionSingleReport{part}, nil, 0, false},
+		{"summary only", []twime.ExecutionSingleReport{part}, nil, 1, false},
+		{"wrong count", []twime.ExecutionSingleReport{part}, []twime.OrderCancelResponse{cancel}, 0, false},
+		{"duplicate cancel", []twime.ExecutionSingleReport{part}, []twime.OrderCancelResponse{cancel, cancel}, 2, false},
+		{"missing first fill", []twime.ExecutionSingleReport{last}, nil, 0, false},
+		{"conflicting fill", []twime.ExecutionSingleReport{part, conflict}, nil, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := orderReply{fills: tc.fills, cancels: tc.cancels}
+			a.MassCancel = twime.OrderMassCancelResponse{ClOrdID: req.ClOrdID, TotalAffectedOrders: tc.total}
+			if err := a.verifyMassCancel(req, []placedOrder{p}); (err == nil) != tc.valid {
+				t.Fatalf("valid=%t, err=%v", tc.valid, err)
+			}
+		})
+	}
+}
+
+func TestOrdersReplaceIDCollision(t *testing.T) {
+	g, cfg, p, log := orderFixture(t)
+	var single int64
+	g.OnAccepted(func(order twimetest.AcceptedOrder) bool {
+		if order.Quantity == 1 {
+			single = order.OrderID
+		}
+		return true
+	})
+	g.SetScript(func(g *twimetest.Gateway, f twime.Frame) bool {
+		if f.Template() != twime.TemplateOrderReplaceRequest {
+			return cancelSix(g, f)
+		}
+		g.Push(twime.OrderReplaceResponse{
+			ClOrdID: twimetest.ClOrdID(f), OrderID: single, PrevOrderID: int64(binary.LittleEndian.Uint64(f.Body[8:])),
+			TradingSessionID: twimetest.AccountSession, Price: p.replacePrice, OrderQty: 10, Flags: twime.FlagReplace,
+		})
+		return true
+	})
+	_, err := exerciseOrders(t.Context(), cfg, p)
+	if err == nil || !strings.Contains(err.Error(), "2-5") || strings.Contains(log.String(), "OrderMassCancelRequest (") {
+		t.Fatal("replacement reused the other option order ID", err)
+	}
+}
