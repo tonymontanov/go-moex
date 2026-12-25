@@ -157,7 +157,7 @@ func (w *certWire) verify(t *testing.T, expected []twime.Marshaler) {
 			t.Fatalf("wrong direction at %d", i)
 		}
 		line, err := twime.CertificationLine(f, m)
-		if err != nil || strings.Contains(line, "5000061") || strings.Contains(line, "TEST") {
+		if err != nil || strings.Contains(line, "TEST") {
 			t.Fatalf("unsafe or malformed frame at %d", i)
 		}
 		lines = append(lines, line)

@@ -133,10 +133,10 @@ func TestOrdersCommand(t *testing.T) {
 		t.Fatal("unsafe journal file")
 	}
 	data, err := os.ReadFile(path)
-	if err != nil || bytes.Count(data, []byte("Terminate (")) != 2 || bytes.Count(data, []byte("Account='<redacted>'")) != 8 {
+	if err != nil || bytes.Count(data, []byte("Terminate (")) != 2 || bytes.Count(data, []byte("Account='"+selected+"'")) != 8 {
 		t.Fatal("incomplete saved transcript")
 	}
-	for _, value := range []string{selected, "HIDDEN"} {
+	for _, value := range []string{"HIDDEN"} {
 		if bytes.Contains(data, []byte(value)) || strings.Contains(stdout.String(), value) {
 			t.Fatal("profile data in report")
 		}

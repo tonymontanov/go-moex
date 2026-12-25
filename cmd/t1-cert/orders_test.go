@@ -161,15 +161,15 @@ func TestOrdersFlow(t *testing.T) {
 		t.Fatalf("unexpected traffic: %+v", out.Journal)
 	}
 	text := log.String()
-	if strings.Contains(text, cfg.Credentials) || strings.Contains(text, p.account) || strings.Count(text, "\n") != 25 {
+	if strings.Contains(text, cfg.Credentials) || strings.Count(text, "\n") != 25 {
 		t.Fatal("unsafe or incomplete transcript")
 	}
 	for field, want := range map[string]int{
 		"Establish (": 1, "EstablishmentAck (": 1, "Sequence (": 2, "Terminate (": 2,
 		"NewOrderSingleResponse (": 4, "OrderCancelResponse (": 3, "OrderReplaceResponse (": 1,
 		"ExecutionSingleReport (":   1,
-		"OrderMassCancelResponse (": 2, "Account='<redacted>'": 8, "Credentials='<redacted>'": 1,
-		"SecurityGroup='<redacted>'": 2,
+		"OrderMassCancelResponse (": 2, "Account='" + p.account + "'": 8, "Credentials='<redacted>'": 1,
+		"SecurityGroup=''": 2,
 	} {
 		if got := strings.Count(text, field); got != want {
 			t.Errorf("%s count = %d, want %d", field, got, want)

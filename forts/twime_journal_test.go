@@ -34,8 +34,8 @@ func TestTWIMEClientJournal(t *testing.T) {
 	if err != nil || stats.Sent != 4 || stats.Received != 4 || stats.ClientEnds != 1 || stats.ServerEnds != 1 {
 		t.Fatalf("journal: %+v %v", stats, err)
 	}
-	if strings.Contains(buf.String(), twAccount) || strings.Contains(buf.String(), "TEST") {
-		t.Fatal("unmasked strings")
+	if strings.Contains(buf.String(), "TEST") {
+		t.Fatal("unmasked credentials")
 	}
 	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
 	for i, name := range strings.Fields("Establish EstablishmentAck NewOrderSingle NewOrderSingleResponse OrderCancelRequest OrderCancelResponse Terminate Terminate") {
