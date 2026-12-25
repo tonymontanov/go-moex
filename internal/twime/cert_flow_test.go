@@ -81,7 +81,7 @@ func TestCertificationOrderFlow(t *testing.T) {
 	logLine := func(f twime.Frame, m twime.Marshaler) {
 		t.Helper()
 		line, err := twime.CertificationLine(f, m)
-		if err != nil || strings.Contains(line, "5000061") {
+		if err != nil || strings.Contains(line, "TEST") {
 			t.Fatal("unsafe or mismatched journal line", err)
 		}
 		if m.Template() != twime.TemplateRetransmitRequest {

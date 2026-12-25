@@ -161,15 +161,15 @@ func TestOrdersFlow(t *testing.T) {
 		t.Fatalf("unexpected traffic: %+v", out.Journal)
 	}
 	text := log.String()
-	if strings.Contains(text, cfg.Credentials) || strings.Contains(text, p.account) || strings.Count(text, "\n") != 25 {
+	if strings.Contains(text, cfg.Credentials) || strings.Count(text, "\n") != 25 {
 		t.Fatal("unsafe or incomplete transcript")
 	}
 	for field, want := range map[string]int{
 		"Establish (": 1, "EstablishmentAck (": 1, "Sequence (": 2, "Terminate (": 2,
 		"NewOrderSingleResponse (": 4, "OrderCancelResponse (": 3, "OrderReplaceResponse (": 1,
 		"ExecutionSingleReport (":   1,
-		"OrderMassCancelResponse (": 2, "Account='<redacted>'": 8, "Credentials='<redacted>'": 1,
-		"SecurityGroup='<redacted>'": 2,
+		"OrderMassCancelResponse (": 2, "Account='" + p.account + "'": 8, "Credentials='<redacted>'": 1,
+		"SecurityGroup=''": 2,
 	} {
 		if got := strings.Count(text, field); got != want {
 			t.Errorf("%s count = %d, want %d", field, got, want)
@@ -431,6 +431,10 @@ func TestOrdersMassCancelEvidence(t *testing.T) {
 		ClOrdID: req.ClOrdID, TradingSessionID: p.session, OrderID: p.order,
 		Flags: twime.FlagMassCancel, OrderQty: 3,
 	}
+	byOrder := cancel
+	byOrder.ClOrdID = p.client
+	foreign := cancel
+	foreign.ClOrdID = 8
 	conflict := last
 	conflict.TrdMatchID = part.TrdMatchID
 	for _, tc := range []struct {
@@ -442,6 +446,8 @@ func TestOrdersMassCancelEvidence(t *testing.T) {
 	}{
 		{"filled with zero summary", []twime.ExecutionSingleReport{part, last}, nil, 0, true},
 		{"partial with remainder", []twime.ExecutionSingleReport{part, part}, []twime.OrderCancelResponse{cancel}, 1, true},
+		{"cancel carries order ClOrdID", []twime.ExecutionSingleReport{part, part}, []twime.OrderCancelResponse{byOrder}, 1, true},
+		{"foreign cancel ClOrdID", []twime.ExecutionSingleReport{part, part}, []twime.OrderCancelResponse{foreign}, 1, false},
 		{"unconfirmed remainder", []twime.ExecutionSingleReport{part}, nil, 0, false},
 		{"summary only", []twime.ExecutionSingleReport{part}, nil, 1, false},
 		{"wrong count", []twime.ExecutionSingleReport{part}, []twime.OrderCancelResponse{cancel}, 0, false},
@@ -481,5 +487,29 @@ func TestOrdersReplaceIDCollision(t *testing.T) {
 	_, err := exerciseOrders(t.Context(), cfg, p)
 	if err == nil || !strings.Contains(err.Error(), "2-5") || strings.Contains(log.String(), "OrderMassCancelRequest (") {
 		t.Fatal("replacement reused the other option order ID", err)
+	}
+}
+
+func TestSameExpireDate(t *testing.T) {
+	msk := time.FixedZone("MSK", 3*3600)
+	requested := twime.TimestampOf(time.Date(2026, 12, 28, 23, 59, 59, 0, msk))
+	normalized := twime.TimestampOf(time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC))
+	previous := twime.TimestampOf(time.Date(2026, 12, 27, 0, 0, 0, 0, time.UTC))
+	cases := []struct {
+		name                string
+		requested, response uint64
+		want                bool
+	}{
+		{"echo", requested, requested, true},
+		{"normalized UTC midnight", requested, normalized, true},
+		{"other day", requested, previous, false},
+		{"day order", twime.NullTimestamp, twime.NullTimestamp, true},
+		{"missing expiry", requested, twime.NullTimestamp, false},
+		{"unexpected expiry", twime.NullTimestamp, normalized, false},
+	}
+	for _, c := range cases {
+		if got := sameExpireDate(c.requested, c.response); got != c.want {
+			t.Errorf("%s: sameExpireDate(%d, %d) = %v, want %v", c.name, c.requested, c.response, got, c.want)
+		}
 	}
 }

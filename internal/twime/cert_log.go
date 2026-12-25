@@ -10,8 +10,9 @@ import (
 	"github.com/tonymontanov/go-moex/internal/sbe"
 )
 
-// CertificationLine готовит обезличенную строку для репетиции. Вызывающий
+// CertificationLine готовит строку журнала для сертификации. Вызывающий
 // передаёт фактический кадр и исходную команду либо декодированный ответ.
+// Маскируется только Credentials; Account и SecurityGroup остаются как есть.
 // Не допускаем подмены значений из сети полями другой команды.
 func CertificationLine(f Frame, message Marshaler) (string, error) {
 	switch message.(type) {
@@ -41,7 +42,11 @@ func CertificationLine(f Frame, message Marshaler) (string, error) {
 		case reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
 			fmt.Fprintf(&line, ", %s=%d", name, field.Int())
 		case reflect.String:
-			fmt.Fprintf(&line, ", %s='<redacted>'", name)
+			if name == "Credentials" {
+				fmt.Fprintf(&line, ", %s='<redacted>'", name)
+			} else {
+				fmt.Fprintf(&line, ", %s='%s'", name, strings.TrimRight(field.String(), "\x00 "))
+			}
 		default:
 			return "", errors.New("twime: unsupported certification field")
 		}
