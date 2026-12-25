@@ -54,27 +54,31 @@ func (a orderReply) verifyMassCancel(req twime.OrderMassCancelRequest, orders []
 	if n := a.MassCancel.TotalAffectedOrders; int(n) != len(a.cancels) {
 		return fmt.Errorf("TotalAffectedOrders=%d, received %d individual cancels", n, len(a.cancels))
 	}
-	pending := make(map[orderKey]uint32)
+	type pendingOrder struct {
+		left   uint32
+		client uint64
+	}
+	pending := make(map[orderKey]pendingOrder)
 	for _, p := range orders {
 		left, err := p.remainder(a.fills)
 		if err != nil {
 			return err
 		}
 		if left != 0 {
-			pending[p.orderKey] = left
+			pending[p.orderKey] = pendingOrder{left: left, client: p.client}
 		}
 	}
 	for _, c := range a.cancels {
 		k := orderKey{c.TradingSessionID, c.OrderID}
-		left, ok := pending[k]
-		if !ok || c.OrderQty != left || !c.Flags.Has(twime.FlagMassCancel) || c.Flags&otherCancelFlags != 0 ||
-			(!c.Unsolicited() && c.ClOrdID != req.ClOrdID) {
+		p, ok := pending[k]
+		if !ok || c.OrderQty != p.left || !c.Flags.Has(twime.FlagMassCancel) || c.Flags&otherCancelFlags != 0 ||
+			(!c.Unsolicited() && c.ClOrdID != req.ClOrdID && c.ClOrdID != p.client) {
 			return fmt.Errorf("unexpected cancel for TradingSessionID=%d OrderID=%d OrderQty=%d", k.session, k.order, c.OrderQty)
 		}
 		delete(pending, k)
 	}
-	for k, left := range pending {
-		return fmt.Errorf("unconfirmed cancellation for TradingSessionID=%d OrderID=%d remaining=%d", k.session, k.order, left)
+	for k, p := range pending {
+		return fmt.Errorf("unconfirmed cancellation for TradingSessionID=%d OrderID=%d remaining=%d", k.session, k.order, p.left)
 	}
 	return nil
 }

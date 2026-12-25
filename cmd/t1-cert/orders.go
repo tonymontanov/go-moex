@@ -170,6 +170,17 @@ func (o *orderFlow) exchange(ctx context.Context, req twime.Marshaler, id uint64
 	}
 }
 
+// Биржа нормализует GTD ExpireDate к началу суток UTC той же даты
+// (например, 28.12 23:59:59 МСК -> 28.12 00:00:00 UTC). День заявки
+// возвращается как NullTimestamp.
+func sameExpireDate(requested, response uint64) bool {
+	if requested == twime.NullTimestamp || response == twime.NullTimestamp {
+		return requested == response
+	}
+	return twime.TimeOf(requested).UTC().Format(time.DateOnly) ==
+		twime.TimeOf(response).UTC().Format(time.DateOnly)
+}
+
 func (o *orderFlow) run(ctx context.Context, p orderParams) error {
 	beat, done := context.WithTimeout(ctx, orderTimeout)
 	err := o.send(beat, twime.Sequence{NextSeqNo: twime.NullUint64})
@@ -193,7 +204,7 @@ func (o *orderFlow) run(ctx context.Context, p orderParams) error {
 		key := orderKey{r.TradingSessionID, r.OrderID}
 		if r.TradingSessionID <= 0 || r.TradingSessionID == twime.NullInt32 ||
 			r.OrderID <= 0 || r.OrderID == twime.NullInt64 || issued[key] || r.SecurityID != security || r.Price != price ||
-			r.OrderQty != qty || r.Side != m.Side || r.ExpireDate != expiry {
+			r.OrderQty != qty || r.Side != m.Side || !sameExpireDate(expiry, r.ExpireDate) {
 			return placedOrder{}, fmt.Errorf("inconsistent NewOrderSingleResponse ClOrdID=%d", id)
 		}
 		issued[key] = true
