@@ -59,6 +59,7 @@ func cancelSix(g *twimetest.Gateway, f twime.Frame) bool {
 type orderModel struct {
 	accepted     []twimetest.AcceptedOrder
 	fillOption   bool
+	massID       string
 	changeCancel func(*twime.OrderCancelResponse)
 }
 
@@ -75,14 +76,24 @@ func (m *orderModel) setup(g *twimetest.Gateway) {
 		}
 		return true
 	})
+	var replacementID uint64
 	g.SetScript(func(g *twimetest.Gateway, f twime.Frame) bool {
+		if f.Template() == twime.TemplateOrderReplaceRequest {
+			replacementID = twimetest.ClOrdID(f)
+		}
 		if f.Template() != twime.TemplateOrderMassCancelRequest {
 			return cancelSix(g, f)
 		}
 		id := twimetest.ClOrdID(f)
 		var total int32
-		remove := func(orderID int64, qty uint32) {
-			r := twime.OrderCancelResponse{ClOrdID: twime.NullUint64, OrderID: orderID, OrderQty: qty,
+		remove := func(orderID int64, clientID uint64, qty uint32) {
+			switch m.massID {
+			case "request":
+				clientID = id
+			case "null":
+				clientID = twime.NullUint64
+			}
+			r := twime.OrderCancelResponse{ClOrdID: clientID, OrderID: orderID, OrderQty: qty,
 				TradingSessionID: twimetest.AccountSession, Flags: twime.FlagMassCancel}
 			if m.changeCancel != nil {
 				m.changeCancel(&r)
@@ -91,17 +102,31 @@ func (m *orderModel) setup(g *twimetest.Gateway) {
 			total++
 		}
 		if twime.SecurityType(f.Body[16]) == twime.SecurityTypeFuture {
-			remove(m.accepted[0].OrderID, 5)
+			remove(m.accepted[0].OrderID, m.accepted[0].ClientID, 5)
 		} else {
 			if !m.fillOption {
-				remove(m.accepted[2].OrderID, 1)
+				remove(m.accepted[2].OrderID, m.accepted[2].ClientID, 1)
 			}
 			// The gateway assigns the new ID as previous+1 for a replacement.
-			remove(m.accepted[3].OrderID+1, 10)
+			remove(m.accepted[3].OrderID+1, replacementID, 10)
 		}
 		g.Push(twime.OrderMassCancelResponse{ClOrdID: id, TotalAffectedOrders: total})
 		return true
 	})
+}
+
+func TestOrdersMassCancelIDs(t *testing.T) {
+	for _, by := range []string{"order", "request", "null"} {
+		t.Run(by, func(t *testing.T) {
+			g, cfg, p, _ := orderFixture(t)
+			model := orderModel{massID: by}
+			model.setup(g)
+			out, err := exerciseOrders(t.Context(), cfg, p)
+			if err != nil || out.Count != 11 || out.Journal.ServerEnds != 1 {
+				t.Fatal("incomplete mass cancellation", out, err)
+			}
+		})
+	}
 }
 
 func TestOrdersFlow(t *testing.T) {
@@ -219,7 +244,7 @@ func TestOrdersWaitForMassCancelSummary(t *testing.T) {
 		g.SetScript(func(g *twimetest.Gateway, f twime.Frame) bool {
 			if f.Template() == twime.TemplateOrderMassCancelRequest {
 				id := twimetest.ClOrdID(f)
-				g.Push(twime.OrderCancelResponse{ClOrdID: id, OrderID: 7, OrderQty: 5})
+				g.Push(twime.OrderCancelResponse{ClOrdID: id, OrderID: 7, OrderQty: 5, TradingSessionID: twimetest.AccountSession, Flags: twime.FlagMassCancel})
 				g.Push(twime.OrderMassCancelResponse{ClOrdID: id - 1, TotalAffectedOrders: 1})
 				return true
 			}
@@ -273,6 +298,7 @@ func TestOrdersUnconfirmedMassCancel(t *testing.T) {
 	}{
 		{"zero summaries", nil},
 		{"missing mass flag", func(r *twime.OrderCancelResponse) { r.Flags = 0 }},
+		{"conflicting cause", func(r *twime.OrderCancelResponse) { r.Flags |= twime.FlagCOD }},
 		{"wrong session", func(r *twime.OrderCancelResponse) { r.TradingSessionID++ }},
 		{"old option ID", func(r *twime.OrderCancelResponse) {
 			if r.OrderQty == 10 {

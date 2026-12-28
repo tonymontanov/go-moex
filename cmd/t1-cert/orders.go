@@ -232,7 +232,7 @@ func (o *orderFlow) run(ctx context.Context, p orderParams) error {
 		return fmt.Errorf("2-3: %w", err)
 	}
 	if c.OrderID != future.order || c.TradingSessionID != future.session || c.OrderQty != future.qty || left != future.qty ||
-		!c.Flags.Has(twime.FlagCancel) || c.Flags&(otherCancelFlags|twime.FlagMassCancel) != 0 {
+		!c.AddressedCancel() {
 		return errors.New("2-3: expected cancellation of the six-lot GTD order")
 	}
 	single, err := place(p.optionID, p.optionPrice, 1, twime.TimeInForceDay, twime.NullTimestamp)

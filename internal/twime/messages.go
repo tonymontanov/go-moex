@@ -817,6 +817,28 @@ type OrderCancelResponse struct {
 // Unsolicited — cancel not caused by a request of this session.
 func (m OrderCancelResponse) Unsolicited() bool { return m.ClOrdID == NullUint64 }
 
+const otherCancelCauses = FlagCOD | FlagDueToCrossCancel | FlagUKS | FlagNCC | FlagClearing
+
+// AddressedCancel reports whether this 7017 can confirm a single client cancel.
+func (m OrderCancelResponse) AddressedCancel() bool {
+	return m.ClOrdID != 0 && !m.Unsolicited() && m.OrderID > 0 && m.OrderID != NullInt64 &&
+		m.OrderQty != NullUint32 && m.Flags.Has(FlagCancel) && m.Flags&(FlagMassCancel|otherCancelCauses) == 0
+}
+
+// MassCancelLeg validates the fields of an individual mass cancellation.
+// A checkpoint owner must still reconcile the order and request identities.
+func (m OrderCancelResponse) MassCancelLeg() bool {
+	return m.Flags.Has(FlagMassCancel) && m.Flags&otherCancelCauses == 0 && m.ClOrdID != 0 &&
+		m.TradingSessionID > 0 && m.TradingSessionID != NullInt32 && m.OrderID > 0 && m.OrderID != NullInt64 &&
+		m.OrderQty > 0 && m.OrderQty != NullUint32
+}
+
+// MatchesMassCancel checks a 7017 against the request and the current order.
+// A null ID carries no request identity. Zero denotes an unknown local ID.
+func (m OrderCancelResponse) MatchesMassCancel(request, order uint64) bool {
+	return m.MassCancelLeg() && (m.Unsolicited() || m.ClOrdID == request || m.ClOrdID == order)
+}
+
 func DecodeOrderCancelResponse(body []byte) (OrderCancelResponse, error) {
 	if err := checkLen(TemplateOrderCancelResponse, body, BlockLengthOrderCancelResponse); err != nil {
 		return OrderCancelResponse{}, err
@@ -889,6 +911,11 @@ type OrderMassCancelResponse struct {
 	ClOrdID             uint64
 	Timestamp           uint64
 	TotalAffectedOrders int32
+}
+
+// ValidSummary checks the identity and signed count carried by a 7007.
+func (m OrderMassCancelResponse) ValidSummary() bool {
+	return m.ClOrdID != 0 && m.ClOrdID != NullUint64 && m.TotalAffectedOrders >= 0
 }
 
 func DecodeOrderMassCancelResponse(body []byte) (OrderMassCancelResponse, error) {

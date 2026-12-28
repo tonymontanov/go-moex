@@ -81,6 +81,36 @@ For a cancel event Remaining is the quantity removed. The reply alone
 cannot identify the requested mode. The single-contract reconciliation
 helpers retain their narrower scope.
 
+## TWIME mass cancellation
+
+A 7017 with FlagMassCancel closes one order. Its ClOrdID can identify
+the current order, including a replacement, or the outstanding mass
+cancel request. A null ClOrdID carries no request identity. When the
+reply omits the request ID, the client can count it only for a unique
+authorized mass cancel in scope. Overlapping requests can make this
+ambiguous and require reconciliation. An unsolicited reply for an unknown
+order never contributes to a request count.
+
+For `CancelFutures`, configure `SetFuturesDirectory` before creating or
+replacing orders. The client retains the confirmed product type for
+each order. A symbol registered with `SetSecurityID` alone supplies no
+product type. For `CancelAllOrders` with an empty symbol, an account
+ending in `%%%` selects every account of the login.
+
+Only the matching 7007 settles the request. Its count must match the
+distinct individual cancellations committed for that request. An exact
+replay does not increment the count or publish another order update.
+A conflicting replay prevents that request from succeeding even if
+the count matches. The addressed fields TWIMECancelID and TWIMECancelQty
+stay zero.
+
+Checkpoint verifiers receive individual events as `mass-cancel-order`
+and summaries as `mass-cancel`. Use the persisted request and order
+state to check the scope and total across the checkpoint boundary.
+An individual reply with an unbound ClOrdID reserves the ID through
+recovery. A later summary must cover at least the distinct orders
+already observed with that ID.
+
 ## Exact prices and confirmed ticks
 
 CreateOrder and ModifyOrder accept nonzero, exact Price16.5 values.

@@ -6,9 +6,6 @@ import (
 	"github.com/tonymontanov/go-moex/internal/twime"
 )
 
-// As in forts.addressedCancel, these causes do not confirm a client cancel.
-const otherCancelFlags = twime.FlagCOD | twime.FlagDueToCrossCancel | twime.FlagUKS | twime.FlagNCC | twime.FlagClearing
-
 type orderKey struct {
 	session int32
 	order   int64
@@ -51,6 +48,9 @@ func (p placedOrder) remainder(fills []twime.ExecutionSingleReport) (uint32, err
 // A 7007 carries only a count. On the dedicated test account each nonzero
 // remainder needs exactly one matching 7017 preceding this summary.
 func (a orderReply) verifyMassCancel(req twime.OrderMassCancelRequest, orders []placedOrder) error {
+	if !a.MassCancel.ValidSummary() || a.MassCancel.ClOrdID != req.ClOrdID {
+		return fmt.Errorf("invalid mass cancel summary ClOrdID=%d", a.MassCancel.ClOrdID)
+	}
 	if n := a.MassCancel.TotalAffectedOrders; int(n) != len(a.cancels) {
 		return fmt.Errorf("TotalAffectedOrders=%d, received %d individual cancels", n, len(a.cancels))
 	}
@@ -71,8 +71,7 @@ func (a orderReply) verifyMassCancel(req twime.OrderMassCancelRequest, orders []
 	for _, c := range a.cancels {
 		k := orderKey{c.TradingSessionID, c.OrderID}
 		p, ok := pending[k]
-		if !ok || c.OrderQty != p.left || !c.Flags.Has(twime.FlagMassCancel) || c.Flags&otherCancelFlags != 0 ||
-			(!c.Unsolicited() && c.ClOrdID != req.ClOrdID && c.ClOrdID != p.client) {
+		if !ok || c.OrderQty != p.left || !c.MatchesMassCancel(req.ClOrdID, p.client) {
 			return fmt.Errorf("unexpected cancel for TradingSessionID=%d OrderID=%d OrderQty=%d", k.session, k.order, c.OrderQty)
 		}
 		delete(pending, k)

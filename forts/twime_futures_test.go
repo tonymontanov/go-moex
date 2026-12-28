@@ -21,10 +21,12 @@ import (
 
 // Репетиция через публичный API. Все номера, объёмы и цены условные.
 func TestTWIMEFuturesScenario(t *testing.T) {
-	g := twimetest.New(t)
+	g, conn := twimetest.NewPipe(t)
 	var log bytes.Buffer
 	j := moex.NewTWIMEJournal(&log)
-	c := newTWIMEClient(t, g, func(cfg *moex.Config) { cfg.TWIME.Journal = j; cfg.TWIME.KeepaliveInterval = time.Minute })
+	c := pipeClient(t, j, nil)
+	bindMassFuture(t, c)
+	connectPipe(t, c, g, conn)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	tr := c.Trading()
@@ -57,7 +59,7 @@ func TestTWIMEFuturesScenario(t *testing.T) {
 		if f.Template() != twime.TemplateOrderCancelRequest {
 			return false
 		}
-		g.Push(twime.OrderCancelResponse{ClOrdID: twimetest.ClOrdID(f), OrderID: int64(binary.LittleEndian.Uint64(f.Body[8:])), OrderQty: 6, TradingSessionID: 6543})
+		g.Push(twime.OrderCancelResponse{ClOrdID: twimetest.ClOrdID(f), OrderID: int64(binary.LittleEndian.Uint64(f.Body[8:])), OrderQty: 6, TradingSessionID: 6543, Flags: twime.FlagCancel})
 		return true
 	})
 	canceled, err := tr.CancelOrder(ctx, types.CancelOrderRequest{OrderID: b.OrderID})
@@ -87,6 +89,7 @@ func TestTWIMEFuturesScenario(t *testing.T) {
 		}
 	}
 
+	replacementID := twimetest.ClOrdID(replaceFrame)
 	g.SetScript(func(g *twimetest.Gateway, f twime.Frame) bool {
 		if f.Template() != twime.TemplateOrderMassCancelRequest {
 			return false
@@ -98,7 +101,7 @@ func TestTWIMEFuturesScenario(t *testing.T) {
 			}
 			delete(active, id)
 			count++
-			g.Push(twime.OrderCancelResponse{ClOrdID: twime.NullUint64, OrderID: id, OrderQty: 5, TradingSessionID: 6543})
+			g.Push(twime.OrderCancelResponse{ClOrdID: replacementID, OrderID: id, OrderQty: 5, TradingSessionID: 6543, Flags: twime.FlagMassCancel})
 		}
 		g.Push(twime.OrderMassCancelResponse{ClOrdID: twimetest.ClOrdID(f), TotalAffectedOrders: count})
 		return true
@@ -113,8 +116,8 @@ func TestTWIMEFuturesScenario(t *testing.T) {
 			t.Fatal("wrong mass cancel scope")
 		}
 	}
-	if len(active) != 1 || active[foreign] != "7654321" || len(tr.GetOpenOrders("")) != 0 {
-		t.Fatal("working orders left")
+	if len(active) != 1 || active[foreign] != "7654321" || len(tr.GetOpenOrders("")) != 0 || c.TWIMEFillConflict() {
+		t.Fatal("working orders left or conflicting response")
 	}
 	if err := c.Close(); err != nil {
 		t.Fatal(err)

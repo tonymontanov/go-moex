@@ -54,7 +54,8 @@ type TWIMECheckpoint struct {
 // this endpoint and login, ownership of the numbered events (including
 // cancels and replacements), and their reconciliation through serverNext-1.
 // Events include every sequence, including "system", "empty-book" and
-// "mass-cancel". Resolve mass cancel scope from the original request.
+// "mass-cancel-order" (7017) and "mass-cancel" (7007). Reconcile individual
+// orders and summary counts against the original request and checkpoint.
 // Missing replies, including 5007-5009, never establish a request outcome.
 // Verification must not publish state. Restore may still fail.
 type TWIMEVerifyHistory func(context.Context, TWIMECheckpoint, uint64, []TWIMEOrderEvent) error
@@ -193,9 +194,13 @@ func (c *Client) RestoreTWIMEExecutions(h TWIMEHistory, symbol string, session i
 		return invalid
 	}
 	cancels := make(map[uint64]cancelAck)
+	massOrders := make(map[int64]orderCancelAck)
 	closed := make(map[int64]uint64)
 	for _, r := range p.raw.Cancels() {
-		if r.TradingSessionID != session || r.Unsolicited() {
+		if r.TradingSessionID != session {
+			continue
+		}
+		if r.Flags.Has(twime.FlagMassCancel) || r.Unsolicited() {
 			continue
 		}
 		if r.ClOrdID == 0 || !validOrderID(r.OrderID) || r.OrderQty == twime.NullUint32 {
@@ -267,10 +272,16 @@ func (c *Client) RestoreTWIMEExecutions(h TWIMEHistory, symbol string, session i
 			return invalid
 		}
 	}
+	summaries, ok := p.massCancelHistory(session, massOrders, closed, cancels)
+	if !ok {
+		return invalid
+	}
 	c.twimeMu.Lock()
 	defer c.twimeMu.Unlock()
 	c.openOrdersMu.Lock()
 	defer c.openOrdersMu.Unlock()
+	c.twimeRequestsMu.Lock()
+	defer c.twimeRequestsMu.Unlock()
 	c.simbaMu.Lock()
 	defer c.simbaMu.Unlock()
 	if c.symbolToSecurityID[symbol] != security || c.securityIDToSymbol[security].symbol != symbol {
@@ -281,6 +292,25 @@ func (c *Client) RestoreTWIMEExecutions(h TWIMEHistory, symbol string, session i
 	if c.twimeLeg != nil || c.twimeNextSeq != 0 || c.twimeRestored || len(c.twimeFills) != 0 || len(c.openOrders) != 0 || len(c.positions.positions) != 0 || c.fillConflict.Load() {
 		return invalid
 	}
+	c.initTWIMERequestsLocked()
+	for id := range summaries {
+		c.twimeRequests[id] = struct{}{}
+	}
+	for _, r := range massOrders {
+		if !r.Unsolicited() {
+			c.twimeRequests[r.ClOrdID] = struct{}{}
+		}
+		if r.request != 0 {
+			if _, settled := summaries[r.request]; !settled {
+				pending := c.twimeIntents[r.request]
+				pending.kind = twimeReqRecoveredMassCancel
+				pending.affected++
+				c.twimeIntents[r.request] = pending
+			}
+		}
+	}
+	c.twimeOrderCancels = massOrders
+	c.twimeMassSummaries = summaries
 	c.twimeCancels = cancels
 	c.twimeReplacements = replacements
 	c.twimeFills = fills
@@ -291,6 +321,109 @@ func (c *Client) RestoreTWIMEExecutions(h TWIMEHistory, symbol string, session i
 		c.twimeLast = TWIMEState{ServerNext: h.ServerNext, Next: h.Next, Received: h.Next - 1, Decoded: h.Next - 1, Applied: h.Next - 1}
 	}
 	return nil
+}
+
+// A recovered 7017 can identify either the order or the whole group.
+// Keep both namespaces separate from addressed cancels. A suffix can
+// begin inside a group, so only its verifier can check the full count.
+func (p *historyProof) massCancelHistory(session int32, orders map[int64]orderCancelAck,
+	closed map[int64]uint64, cancels map[uint64]cancelAck) (map[uint64]twime.OrderMassCancelResponse, bool) {
+	replies, complete := p.raw.Replies()
+	summaries := make(map[uint64]twime.OrderMassCancelResponse)
+	counts := make(map[uint64]int64)
+	for _, row := range replies {
+		switch r := row.Message.(type) {
+		case twime.OrderMassCancelResponse:
+			if prev, seen := summaries[r.ClOrdID]; !r.ValidSummary() || (seen && prev != r) {
+				return nil, false
+			}
+			if _, addressed := cancels[r.ClOrdID]; addressed || counts[r.ClOrdID] > int64(r.TotalAffectedOrders) {
+				return nil, false
+			}
+			summaries[r.ClOrdID] = r
+		case twime.OrderCancelResponse:
+			if r.TradingSessionID != session || !r.Flags.Has(twime.FlagMassCancel) {
+				continue
+			}
+			if prev, seen := orders[r.OrderID]; seen {
+				if prev.OrderCancelResponse != r {
+					return nil, false
+				}
+				continue
+			}
+			_, addressed := cancels[r.ClOrdID]
+			_, alreadyClosed := closed[r.OrderID]
+			_, settled := summaries[r.ClOrdID]
+			if !r.MassCancelLeg() || addressed || alreadyClosed || settled {
+				return nil, false
+			}
+			orders[r.OrderID] = orderCancelAck{OrderCancelResponse: r}
+			counts[r.ClOrdID]++
+		}
+	}
+	if len(orders) == 0 && len(summaries) == 0 {
+		return summaries, true
+	}
+	if !complete {
+		return nil, false
+	}
+	// The same ID can appear on multiple orders only as a group ID.
+	// An ID bound to an order cannot also identify a summary.
+	owners := make(map[uint64]int64)
+	bind := func(id uint64, order int64, sid int32) bool {
+		if sid != session || id == 0 || id == twime.NullUint64 {
+			return true
+		}
+		if _, summary := summaries[id]; summary {
+			return false
+		}
+		if prev, known := owners[id]; known && prev != order {
+			return false
+		}
+		owners[id] = order
+		return true
+	}
+	if p.checkpoint != nil {
+		for _, f := range p.checkpoint.Fills {
+			if !bind(f.ClOrdID, f.OrderID, f.TradingSessionID) {
+				return nil, false
+			}
+		}
+	}
+	for _, row := range replies {
+		var id uint64
+		var order int64
+		var sid int32
+		switch r := row.Message.(type) {
+		case twime.NewOrderSingleResponse:
+			id, order, sid = r.ClOrdID, r.OrderID, r.TradingSessionID
+		case twime.OrderReplaceResponse:
+			id, order, sid = r.ClOrdID, r.OrderID, r.TradingSessionID
+		case twime.ExecutionSingleReport:
+			id, order, sid = r.ClOrdID, r.OrderID, r.TradingSessionID
+		default:
+			continue
+		}
+		if !bind(id, order, sid) {
+			return nil, false
+		}
+	}
+	for order, r := range orders {
+		if r.Unsolicited() {
+			continue
+		}
+		if owner, known := owners[r.ClOrdID]; known {
+			if owner != order {
+				return nil, false
+			}
+			continue
+		}
+		// Without a known order binding this may be the group's ID. Fence
+		// it against reuse but leave room for the eventual summary.
+		r.request = r.ClOrdID
+		orders[order] = r
+	}
+	return summaries, true
 }
 
 func validHistoryFill(r twime.ExecutionSingleReport) bool {
@@ -317,12 +450,6 @@ type cancelAck struct {
 	restored bool
 }
 
-func addressedCancel(r twime.OrderCancelResponse) bool {
-	const other = twime.FlagMassCancel | twime.FlagCOD | twime.FlagDueToCrossCancel | twime.FlagUKS | twime.FlagNCC | twime.FlagClearing
-	return r.ClOrdID != 0 && !r.Unsolicited() && validOrderID(r.OrderID) && r.OrderQty != twime.NullUint32 &&
-		r.Flags.Has(twime.FlagCancel) && r.Flags&other == 0
-}
-
 func validReplacement(r twime.OrderReplaceResponse) bool {
 	return r.ClOrdID != 0 && r.ClOrdID != twime.NullUint64 && validOrderID(r.OrderID) && validOrderID(r.PrevOrderID) &&
 		r.OrderID != r.PrevOrderID && r.OrderQty != twime.NullUint32
@@ -337,7 +464,7 @@ func (c *Client) RecoveredTWIMECancel(session, link int32, order int64) bool {
 	r, ok := c.twimeCancels[1<<32|uint64(link)]
 	return ok && r.restored && !c.fillConflict.Load() && session > 0 && link > 0 && order > 0 &&
 		r.TradingSessionID == session && r.ClOrdLinkID == link && r.OrderID == order &&
-		r.OrderQty == 1 && addressedCancel(r.OrderCancelResponse)
+		r.OrderQty == 1 && r.AddressedCancel()
 }
 
 // TWIMEOrderEvent is a numbered reply for reconciliation. Cancels and
@@ -381,7 +508,7 @@ func rawOrderEvents(raw twime.History, cp *TWIMECheckpoint) ([]TWIMEOrderEvent, 
 		switch r := row.Message.(type) {
 		case twime.OrderMassCancelResponse:
 			// Only the checkpoint verifier can establish the scope of 7007.
-			if cp == nil || r.TotalAffectedOrders < 0 {
+			if cp == nil || !r.ValidSummary() {
 				return nil, false
 			}
 			e.Kind, e.ClientID, e.Timestamp = "mass-cancel", r.ClOrdID, r.Timestamp
@@ -409,10 +536,15 @@ func rawOrderEvents(raw twime.History, cp *TWIMECheckpoint) ([]TWIMEOrderEvent, 
 			e.Kind, e.ClientID, e.Link, e.Order, e.Session, e.Security, e.Remaining, side = "fill", r.ClOrdID, r.ClOrdLinkID, r.OrderID, r.TradingSessionID, r.SecurityID, r.OrderQty, r.Side
 			e.Price, e.Quantity, e.Trade = decimalFromSIMBAMantissa(r.LastPx).String(), r.LastQty, r.TrdMatchID
 		case twime.OrderCancelResponse:
-			if !addressedCancel(r) {
+			switch {
+			case r.AddressedCancel():
+				e.Kind = "cancel"
+			case cp != nil && r.MassCancelLeg():
+				e.Kind = "mass-cancel-order"
+			default:
 				return nil, false
 			}
-			e.Kind, e.ClientID, e.Link, e.Order, e.Session, e.Remaining = "cancel", r.ClOrdID, r.ClOrdLinkID, r.OrderID, r.TradingSessionID, r.OrderQty
+			e.ClientID, e.Link, e.Order, e.Session, e.Remaining = r.ClOrdID, r.ClOrdLinkID, r.OrderID, r.TradingSessionID, r.OrderQty
 		case twime.OrderReplaceResponse:
 			if !validReplacement(r) {
 				return nil, false
