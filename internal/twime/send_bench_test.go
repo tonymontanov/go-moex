@@ -16,7 +16,7 @@ func sendSession(conn net.Conn, j *Journal) *Session {
 	var now time.Time
 	return &Session{
 		cfg: Config{Journal: j}, conn: conn, met: newMetrics(nil),
-		wbuf: make([]byte, 0, 4096), done: make(chan struct{}), recovered: closedCh,
+		wbuf: make([]byte, 0, 4096), closing: make(chan struct{}), done: make(chan struct{}), recovered: closedCh,
 		pacer: NewPacer(1, func() time.Time {
 			now = now.Add(time.Second)
 			return now

@@ -290,6 +290,107 @@ func TestPipeRevocationAndRetry(t *testing.T) {
 	checkNoWaiters(t, l)
 }
 
+// Pause the sender as it enters the budget wait, before it can observe Done.
+type pacedSendContext struct {
+	context.Context
+	pacer *twime.Pacer
+	pause func()
+}
+
+func (ctx pacedSendContext) Done() <-chan struct{} {
+	if ctx.pacer.Waits() != 0 {
+		ctx.pause()
+	}
+	return ctx.Context.Done()
+}
+
+func TestPipeLateTerminatePreservesNetworkError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g, conn := twimetest.NewPipe(t)
+		c := pipeClient(t, nil, nil)
+		c.cfg.TWIME.TradingRate = 1
+		l := connectPipe(t, c, g, conn)
+		if _, err := c.Trading().CreateOrder(t.Context(), pipeOrder("41")); err != nil {
+			t.Fatal(err)
+		}
+		g.Expect(twime.TemplateNewOrderSingle, time.Second)
+		ctx := pacedSendContext{Context: t.Context(), pacer: l.sess.Pacer(), pause: sync.OnceFunc(func() {
+			g.Drop()
+			<-l.sess.Done()
+			if err := l.sess.Terminate(t.Context()); err != l.sess.Err() {
+				t.Fatal("late Terminate", err)
+			}
+		})}
+		_, err := c.Trading().CreateOrder(ctx, pipeOrder("42"))
+		cause := l.sess.Err()
+		if cause == nil || !moex.IsNetwork(err) || !errors.Is(err, cause) || errors.Is(err, ErrTWIMEClosing) {
+			t.Fatalf("paced order: %v, session: %v", err, cause)
+		}
+		checkNoWaiters(t, l)
+	})
+}
+
+func TestPipeCloseRejectsPacedOrder(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g, conn := twimetest.NewPipe(t)
+		c := pipeClient(t, nil, nil)
+		c.cfg.TWIME.TradingRate = 1
+		l := connectPipe(t, c, g, conn)
+		if _, err := c.Trading().CreateOrder(t.Context(), pipeOrder("41")); err != nil {
+			t.Fatal(err)
+		}
+		g.Expect(twime.TemplateNewOrderSingle, time.Second)
+		sent := make(chan error, 1)
+		go func() {
+			_, err := c.Trading().CreateOrder(t.Context(), pipeOrder("42"))
+			sent <- err
+		}()
+		synctest.Wait()
+		if state := c.TWIMEState(); state.Waits != 1 || state.PendingBudget != 1 {
+			t.Fatal("second order did not wait for budget", state)
+		}
+
+		// Withhold only the acknowledgement. Keep reading any late writes.
+		g.SetScript(func(_ *twimetest.Gateway, f twime.Frame) bool {
+			return f.Template() == twime.TemplateTerminate
+		})
+		closed := make(chan error, 1)
+		go func() { closed <- c.Close() }()
+		g.Expect(twime.TemplateTerminate, time.Second)
+		synctest.Wait()
+		select {
+		case err := <-sent:
+			if !errors.Is(err, ErrTWIMEClosing) || !moex.IsInvalidRequest(err) {
+				t.Errorf("paced order during Terminate: %v", err)
+			}
+		default:
+			t.Error("paced order still waiting during Terminate")
+		}
+		if _, err := c.Trading().CancelFutures(t.Context(), twAccount); !errors.Is(err, ErrTWIMEClosing) {
+			t.Errorf("new cancellation during Terminate: %v", err)
+		}
+		// Let the original budget window expire before acknowledging.
+		time.Sleep(time.Second)
+		synctest.Wait()
+		select {
+		case f := <-g.Inbound():
+			t.Errorf("received %s after Terminate", twime.TemplateName(f.Template()))
+		default:
+		}
+		if !c.TWIMEState().Closing || len(c.TWIMEUncertainIDs()) != 0 {
+			t.Error("unexpected retirement or uncertain send")
+		}
+		checkNoWaiters(t, l)
+		g.Push(twime.Terminate{Code: twime.TerminationFinished})
+		if err := <-closed; err != nil {
+			t.Fatal(err)
+		}
+		if err := l.sess.Send(t.Context(), twime.NewOrderSingle{ClOrdID: 43}); !errors.Is(err, twime.ErrClosed) {
+			t.Fatalf("send after handshake: %v", err)
+		}
+	})
+}
+
 func TestPipeRevocationReleasesBudget(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		g, conn := twimetest.NewPipe(t)
