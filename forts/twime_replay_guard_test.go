@@ -20,7 +20,7 @@ import (
 func TestTWIMERepeatedExecution(t *testing.T) {
 	g, conn := twimetest.NewPipe(t)
 	c := pipeClient(t, nil, nil)
-	connectPipe(t, c, g, conn)
+	leg := connectPipe(t, c, g, conn)
 	updates := c.Trading().WatchOpenOrders(t.Context())
 	a := twime.ExecutionSingleReport{ClOrdID: twime.NullUint64, OrderID: 111, TrdMatchID: 77, TradingSessionID: 12, SecurityID: twSecurityID, Side: twime.SideBuy, LastPx: 100000, LastQty: 1, OrderQty: 2}
 	g.Push(a)
@@ -32,12 +32,21 @@ func TestTWIMERepeatedExecution(t *testing.T) {
 	if nextUpdate(t, updates).CumQty != 1 || nextUpdate(t, updates).CumQty != 2 || c.Account().GetSymbolPosition(twSymbol).Quantity != 2 || c.TWIMEFillConflict() {
 		t.Fatal("duplicate fill")
 	}
-	a.LastQty = 4
-	g.Push(a)
 	b.OrderID++
 	g.Push(b)
-	if nextUpdate(t, updates).OrderID != b.OrderID || !c.TWIMEFillConflict() || c.Account().GetSymbolPosition(twSymbol).Quantity != 3 {
-		t.Fatal("conflict or different order")
+	if nextUpdate(t, updates).OrderID != b.OrderID || c.TWIMEFillConflict() || c.Account().GetSymbolPosition(twSymbol).Quantity != 3 {
+		t.Fatal("different order treated as duplicate")
+	}
+	a.LastQty = 4
+	g.Push(a)
+	select {
+	case <-leg.sess.Done():
+	case <-time.After(time.Second):
+		t.Fatal("conflicting execution did not stop delivery")
+	}
+	if state := c.TWIMEState(); !errors.Is(state.Err, ErrTWIMEApply) || state.Applied != 4 || state.Next != 5 ||
+		!c.TWIMEFillConflict() || len(updates) != 0 || c.Account().GetSymbolPosition(twSymbol).Quantity != 3 {
+		t.Fatal("conflicting execution", state)
 	}
 	if _, err := c.Trading().CreateOrder(t.Context(), types.CreateOrderRequest{Symbol: twSymbol, Quantity: 1, Side: types.SideBuy, Price: decimalFromSIMBAMantissa(100000)}); err == nil {
 		t.Fatal("create after conflict")

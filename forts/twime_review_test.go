@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/shopspring/decimal"
+	moex "github.com/tonymontanov/go-moex"
 	"github.com/tonymontanov/go-moex/forts/twimetest"
 	"github.com/tonymontanov/go-moex/forts/types"
 	"github.com/tonymontanov/go-moex/internal/twime"
@@ -50,9 +51,58 @@ func TestTWIMERecoveredLeaves(t *testing.T) {
 	}
 }
 
+type pauseEmptyBookLogger struct {
+	moex.Logger
+	release <-chan struct{}
+}
+
+func (l pauseEmptyBookLogger) Warn(string, ...moex.Field) { <-l.release }
+
+func TestTWIMEAutoCancelBlockedBeforeWrite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g, conn := twimetest.NewPipe(t)
+		release := make(chan struct{})
+		grants := 0
+		c := pipeClient(t, nil, func(_ context.Context, _ uint16, _ uint64) bool {
+			grants++
+			if grants == 1 {
+				// Stop the reader inside onEmptyBook after the cancel has
+				// passed sendReady but before its final write check.
+				g.Push(twime.EmptyBook{TradingSessionID: 12})
+				synctest.Wait()
+			}
+			return true
+		})
+		c.logger = pauseEmptyBookLogger{Logger: c.logger, release: release}
+		leg := connectPipe(t, c, g, conn)
+		req := types.CancelOrderRequest{ClientOrderID: "42", OrderID: 1, Symbol: twSymbol}
+		_, err := c.Trading().CancelOrder(t.Context(), req)
+		state := c.TWIMEState()
+		close(release)
+		synctest.Wait()
+		var sdkErr *moex.Error
+		if !errors.Is(err, twime.ErrRecovering) || moex.IsNetwork(err) || !moex.IsInvalidRequest(err) ||
+			!errors.As(err, &sdkErr) || sdkErr.Code != "SendBlocked" {
+			t.Fatal("local refusal misclassified", err)
+		}
+		if !state.Connected || state.Recovering || state.Decoded != 1 || state.Applied != 0 ||
+			len(g.Inbound()) != 0 || len(c.TWIMEUncertainIDs()) != 0 || state.PendingBudget != 0 {
+			t.Fatal("blocked cancel escaped or changed session state", state)
+		}
+		checkNoWaiters(t, leg)
+		if _, err := c.Trading().CancelOrder(t.Context(), req); err != nil || grants != 2 {
+			t.Fatal("cancel after application", err, grants)
+		}
+		g.Expect(twime.TemplateOrderCancelRequest, time.Second)
+	})
+}
+
 func TestTWIMEConflictAtWrite(t *testing.T) {
-	for _, op := range []string{"create", "replace"} {
-		t.Run(op, func(t *testing.T) {
+	for _, tc := range []struct {
+		op     string
+		reject bool
+	}{{"create", false}, {"replace", false}, {"create", true}, {"replace", true}} {
+		t.Run(tc.op+"/reject="+strconv.FormatBool(tc.reject), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var grants []uint64
 				c := pipeClient(t, nil, func(_ context.Context, _ uint16, id uint64) bool { grants = append(grants, id); return true })
@@ -68,7 +118,7 @@ func TestTWIMEConflictAtWrite(t *testing.T) {
 				done := make(chan error, 1)
 				go func() {
 					var err error
-					if op == "create" {
+					if tc.op == "create" {
 						_, err = tr.CreateOrder(t.Context(), pipeOrder("42"))
 					} else {
 						_, err = tr.ModifyOrder(t.Context(), types.ModifyOrderRequest{ClientOrderID: "42", OrderID: o.OrderID, NewPrice: decimal.NewFromInt(2)})
@@ -79,18 +129,33 @@ func TestTWIMEConflictAtWrite(t *testing.T) {
 				if len(done) != 0 || c.TWIMEState().Waits == 0 {
 					t.Fatal("request did not wait for budget")
 				}
-				bad := bindingAck()
-				bad.OrderID++
-				g.Push(bad)
+				if tc.reject {
+					// An unnumbered conflict leaves the session available for cancels.
+					g.Push(twime.BusinessMessageReject{ClOrdID: 41})
+				} else {
+					bad := bindingAck()
+					bad.OrderID++
+					g.Push(bad)
+				}
 				synctest.Wait()
 				if !c.TWIMEFillConflict() {
 					t.Fatal("missing response conflict")
 				}
 				err = <-done
-				if !errors.Is(err, ErrTWIMESendRevoked) || len(g.Inbound()) != 0 || !slices.Equal(grants, []uint64{41}) || len(c.TWIMEUncertainIDs()) != 0 {
+				if len(g.Inbound()) != 0 || !slices.Equal(grants, []uint64{41}) || len(c.TWIMEUncertainIDs()) != 0 {
 					t.Fatal("queued request escaped conflict", err, grants)
 				}
 				checkNoWaiters(t, l)
+				if !tc.reject {
+					state := c.TWIMEState()
+					if !moex.IsProtocol(err) || !errors.Is(err, ErrTWIMEApply) || state.Connected || state.Applied != 1 || state.Next != 2 {
+						t.Fatal("queued request survived failed application", err, state)
+					}
+					return
+				}
+				if !errors.Is(err, ErrTWIMESendRevoked) {
+					t.Fatal("queued request not revoked", err)
+				}
 				if _, err := tr.CancelOrder(t.Context(), types.CancelOrderRequest{OrderID: o.OrderID, ClientOrderID: "42"}); err != nil {
 					t.Fatal(err)
 				}
