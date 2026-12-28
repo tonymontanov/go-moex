@@ -12,6 +12,7 @@ Order entry uses the same fixed-point checks for new and replacement orders.
 package forts
 
 import (
+	"context"
 	"math/big"
 	"time"
 
@@ -75,9 +76,13 @@ type orderParams struct {
 	symbol, alias         string
 	price, quantity       int64
 	securityID, sessionID int32
+	source                *orderDirectory
+	generation            uint64
+	repairID              int32
+	observed              bool
 }
 
-func (tc *TradingClient) orderParams(symbol string, expected int32, price decimal.Decimal, quantity int64, replace bool) (orderParams, error) {
+func (tc *TradingClient) orderParams(ctx context.Context, symbol string, expected int32, price decimal.Decimal, quantity int64, replace bool) (orderParams, error) {
 	transport := tc.c.orderEntryTransport()
 	m, ok := mantissaFromDecimal(price)
 	if !ok || m == 0 {
@@ -89,8 +94,30 @@ func (tc *TradingClient) orderParams(symbol string, expected int32, price decima
 		return orderParams{}, moex.NewError(transport, moex.ErrorKindInvalidRequest, "", "forts: invalid order quantity", nil)
 	}
 	params := orderParams{symbol: symbol, price: m, quantity: quantity}
+	kind := twimeReqNew
+	if replace {
+		kind = twimeReqReplace
+	}
+	return tc.resolveInstrument(ctx, params, expected, kind)
+}
+
+// Resolve once per command. A configured directory is authoritative even
+// when it cannot supply a usable definition. Never fall back to SIMBA then.
+func (tc *TradingClient) resolveInstrument(ctx context.Context, params orderParams, expected int32, kind twimeReqKind) (orderParams, error) {
+	transport := tc.c.orderEntryTransport()
+	symbol := params.symbol
 	source := tc.futures.Load()
 	if source == nil {
+		if transport == moex.TransportTWIME {
+			id, observed, err := tc.c.cachedSecurityID(ctx, symbol, kind == twimeReqMassCancel)
+			if err != nil {
+				return orderParams{}, err
+			}
+			if expected != 0 && expected != id {
+				return orderParams{}, moex.NewError(transport, moex.ErrorKindInvalidRequest, "", "forts: TWIME SecurityID differs from binding", nil)
+			}
+			params.securityID, params.observed = id, observed
+		}
 		return params, nil
 	}
 	if source.directory == nil || !validTWIMEID(source.session) || source.maxAge <= 0 {
@@ -113,13 +140,15 @@ func (tc *TradingClient) orderParams(symbol string, expected int32, price decima
 		return orderParams{}, moex.NewError(transport, moex.ErrorKindInvalidRequest, "", "forts: unconfirmed futures terms", err)
 	}
 	in := &future.A.Instrument
-	step, ok := mantissaFromDecimal(in.MinPriceIncrement)
-	if !ok || step <= 0 || m%step != 0 {
-		return orderParams{}, moex.NewError(transport, moex.ErrorKindInvalidRequest, "", "forts: invalid price increment or off-tick price", nil)
+	if kind == twimeReqNew || kind == twimeReqReplace {
+		step, ok := mantissaFromDecimal(in.MinPriceIncrement)
+		if !ok || step <= 0 || params.price%step != 0 {
+			return orderParams{}, moex.NewError(transport, moex.ErrorKindInvalidRequest, "", "forts: invalid price increment or off-tick price", nil)
+		}
 	}
 	// Use one position key for both exchange names. Keep the alias for
 	// targeting the order even after the directory becomes unavailable.
-	if transport == moex.TransportTWIME && (expected != 0 || symbol != in.Symbol) {
+	if transport == moex.TransportTWIME {
 		if err := source.checkPositionKey(&future); err != nil {
 			return orderParams{}, moex.NewError(transport, moex.ErrorKindInvalidRequest, "", "forts: unconfirmed position symbol", err)
 		}
@@ -129,10 +158,97 @@ func (tc *TradingClient) orderParams(symbol string, expected int32, price decima
 		params.alias = in.SecurityAltID
 	}
 	params.securityID, params.sessionID = in.SecurityID, source.session
+	params.source, params.generation = source, future.Generation
+	if transport == moex.TransportTWIME && !tc.c.checkFuture(symbol, &params, kind) {
+		return orderParams{}, moex.NewError(transport, moex.ErrorKindInvalidRequest, "", "forts: conflicting TWIME SecurityID", ErrDefinitionMismatch)
+	}
 	return params, nil
 }
 
-// Lookup by ID or alias does not prove that the primary symbol is unique.
+// Resolution is read-only. Only a new or replacement order through a
+// confirmed alias may repair the specific stale primary ID seen here.
+func (c *Client) checkFuture(requested string, p *orderParams, kind twimeReqKind) bool {
+	c.simbaMu.Lock()
+	defer c.simbaMu.Unlock()
+	order := kind == twimeReqNew || kind == twimeReqReplace
+	if kind == twimeReqCancel && p.alias != "" {
+		// A late execution can use the order created by an external cancel
+		// ACK. Keep the existing accounting name on that order as well.
+		c.positions.mu.Lock()
+		_, tracked := c.positions.positions[p.alias]
+		c.positions.mu.Unlock()
+		if tracked || c.securityIDToSymbol[p.securityID].symbol == p.alias {
+			p.symbol, p.alias = p.alias, p.symbol
+		}
+	}
+	if order && p.alias != "" && requested == p.alias {
+		p.repairID = c.symbolToSecurityID[p.symbol]
+	}
+	return c.futureMatchesLocked(p.source, p.symbol, p.alias, p.securityID, p.repairID, order)
+}
+
+func (c *Client) futureMatchesLocked(source *orderDirectory, symbol, alias string, id, repairID int32, order bool) bool {
+	if !validTWIMEID(id) || symbol == "" || c.trading.futures.Load() != source {
+		return false
+	}
+	if old, ok := c.securityIDToSymbol[id]; ok && old.symbol != symbol && old.symbol != alias {
+		return false
+	}
+	if cached, ok := c.symbolToSecurityID[symbol]; ok && cached != id && (repairID == 0 || cached != repairID) {
+		return false
+	}
+	if alias != "" && alias != symbol {
+		if cached, ok := c.symbolToSecurityID[alias]; ok && cached != id {
+			return false
+		}
+		if order {
+			// Even a flat position can carry realized P&L under the old key.
+			c.positions.mu.Lock()
+			_, exists := c.positions.positions[alias]
+			c.positions.mu.Unlock()
+			if exists {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// Only a confirmed submission may publish the canonical names. Do not
+// overwrite a newer cache or directory while waiting for the reply.
+func (c *Client) publishInstrument(p orderParams) {
+	if p.observed {
+		c.simbaMu.Lock()
+		defer c.simbaMu.Unlock()
+		if c.observationMatchesLocked(p.symbol, p.securityID) {
+			if _, ok := c.symbolToSecurityID[p.symbol]; !ok {
+				c.bindSecurityLocked(p.securityID, securityNames{symbol: p.symbol})
+			}
+		}
+		return
+	}
+	if p.source == nil || !p.source.current(p.securityID, p.generation) {
+		return
+	}
+	c.simbaMu.Lock()
+	defer c.simbaMu.Unlock()
+	if c.futureMatchesLocked(p.source, p.symbol, p.alias, p.securityID, p.repairID, true) {
+		c.bindSecurityLocked(p.securityID, securityNames{symbol: p.symbol, alias: p.alias})
+	}
+}
+
+func (c *Client) observationMatchesLocked(symbol string, id int32) bool {
+	cached, known := c.symbolToSecurityID[symbol]
+	names, bound := c.securityIDToSymbol[id]
+	return c.trading.futures.Load() == nil && ((!known && !bound) || (cached == id && names.symbol == symbol))
+}
+
+func (source *orderDirectory) current(id int32, generation uint64) bool {
+	pair, err := source.directory.pair(source.session, id, "", time.Now(), source.maxAge)
+	return err == nil && pair.generation == generation
+}
+
+// Lookup by ID does not prove that either exchange name is unique.
 // The two replay lines are immutable within a complete generation. Cache
 // only successful checks to avoid scanning both lines on every order.
 func (source *orderDirectory) checkPositionKey(f *Future) error {
@@ -152,6 +268,15 @@ func (source *orderDirectory) checkPositionKey(f *Future) error {
 	}
 	if id != in.SecurityID {
 		return ErrDefinitionMismatch
+	}
+	if in.SecurityAltIDSource == '8' && in.SecurityAltID != "" {
+		aliasID, err := d.symbolIDLocked(in.SecurityAltID)
+		if err != nil {
+			return err
+		}
+		if aliasID != id {
+			return ErrDefinitionMismatch
+		}
 	}
 	source.unique.Store(id, f.Generation)
 	return nil

@@ -113,6 +113,33 @@ reservation. Use the send guard for revocation while queued. Clients
 that never configure a directory retain wire-only price validation.
 SetSecurityID supplies no tick data.
 
+## TWIME cancellation by symbol
+
+With a futures directory, `CancelAllOrders` for a nonempty symbol and
+`CancelOrder` for an untracked order require a fresh definition in the
+configured session. The primary symbol and exchange alias must identify
+one instrument. Only a confirmed new order or replacement through the
+alias can refresh a stale primary mapping. If a position already uses
+the alias, reconcile it before switching to the primary symbol. A
+cancellation never rewrites the mapping or falls back to cached data
+when directory validation fails.
+
+The client checks the directory generation and freshness before writing
+an external cancellation. If recovery identifies the order while the
+request is queued, authorization fails. A subsequent cancellation of
+the known order uses its saved instrument and account.
+
+Without a directory, mass cancellation by symbol requires an explicit
+`SetSecurityID` binding from the caller's reference data. A single SIMBA
+feed observation is insufficient. Supply the configured seven-character
+alphanumeric TWIME account or leave the request account empty to use it.
+
+For mass cancellation by symbol, the client checks the binding before
+and after the send guard. It rejects conflicts with working orders and
+outstanding submissions in scope, including requests that timed out after
+transmission. Neither can supply a missing SecurityID. An empty symbol
+still selects all instruments.
+
 ## Rollback
 
 Stop new submissions, preserve the request log and reconcile original

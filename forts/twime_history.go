@@ -273,7 +273,7 @@ func (c *Client) RestoreTWIMEExecutions(h TWIMEHistory, symbol string, session i
 	defer c.openOrdersMu.Unlock()
 	c.simbaMu.Lock()
 	defer c.simbaMu.Unlock()
-	if c.symbolToSecurityID[symbol] != security || c.securityIDToSymbol[security] != symbol {
+	if c.symbolToSecurityID[symbol] != security || c.securityIDToSymbol[security].symbol != symbol {
 		return invalid
 	}
 	c.positions.mu.Lock()

@@ -85,13 +85,15 @@ func (d *FuturesDirectory) symbolIDLocked(symbol string) (int32, error) {
 // lifetime of the Client. Use FuturesDirectory.BySymbol for agreement
 // across both lines and detection of ambiguous names.
 func (mc *MarketDataClient) ResolveSecurityID(ctx context.Context, symbol string) (int32, error) {
-	mc.c.simbaMu.Lock()
-	if id, ok := mc.c.symbolToSecurityID[symbol]; ok {
-		mc.c.simbaMu.Unlock()
+	if id, ok := mc.c.SecurityIDFor(symbol); ok {
 		return id, nil
 	}
-	mc.c.simbaMu.Unlock()
+	return mc.lookupSecurityID(ctx, symbol, mc.c.rememberSecurityID)
+}
 
+// Order validation observes the feed without publishing definitions from
+// an unaccepted request. Market-data callers still cache every observation.
+func (mc *MarketDataClient) lookupSecurityID(ctx context.Context, symbol string, observe func(string, int32)) (int32, error) {
 	var cfg moex.SIMBAConfig = mc.c.cfg.SIMBA
 	if cfg.InstrumentsGroupA == "" {
 		return 0, moex.NewError(moex.TransportSIMBA, moex.ErrorKindInvalidRequest, "", "forts: Config.SIMBA.InstrumentsGroupA is not set — cannot resolve SecurityID without colocation multicast access", nil)
@@ -134,7 +136,9 @@ func (mc *MarketDataClient) ResolveSecurityID(ctx context.Context, symbol string
 				continue
 			}
 			var sym string = sd.SymbolString()
-			mc.c.rememberSecurityID(sym, sd.SecurityID)
+			if observe != nil {
+				observe(sym, sd.SecurityID)
+			}
 			if sym == symbol {
 				found = sd.SecurityID
 				cancel()

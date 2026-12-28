@@ -24,7 +24,7 @@ var futureNow = time.Unix(0, futureGeneration).Add(5*time.Second + definitionDel
 
 // Restore a synthetic four-report cycle from the filtered v8 capture.
 // Packet zero is SequenceReset, followed by a spread and three outrights.
-func futureFrames(t *testing.T, line byte, generation uint64) []SIMBAPacket {
+func futureFrames(t testing.TB, line byte, generation uint64) []SIMBAPacket {
 	t.Helper()
 	raw := loadInfoFixture(t)[:5]
 	var frames []SIMBAPacket
@@ -42,7 +42,7 @@ func futureFrames(t *testing.T, line byte, generation uint64) []SIMBAPacket {
 	return frames
 }
 
-func feedFuture(t *testing.T, d *FuturesDirectory, frames ...SIMBAPacket) {
+func feedFuture(t testing.TB, d *FuturesDirectory, frames ...SIMBAPacket) {
 	t.Helper()
 	for _, frame := range frames {
 		if err := d.HandlePacket(frame); err != nil {

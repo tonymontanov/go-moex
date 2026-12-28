@@ -149,7 +149,7 @@ func TestTWIMEAmbiguousPositionKey(t *testing.T) {
 	d := orderDirectoryFixture(t)
 	tr.SetFuturesDirectory(d, futureSession, time.Minute)
 	price := decimal.NewFromInt(1)
-	if _, err := tr.orderParams("ALUM-9.26", alumID, price, 1, false); err != nil {
+	if _, err := tr.orderParams(t.Context(), "ALUM-9.26", alumID, price, 1, false); err != nil {
 		t.Fatal(err)
 	}
 	// The next complete generation assigns the same primary symbol to
@@ -162,7 +162,7 @@ func TestTWIMEAmbiguousPositionKey(t *testing.T) {
 		feedFuture(t, d, frames...)
 	}
 	for _, id := range []int32{0, alumID} {
-		if _, err := tr.orderParams("ALUM-9.26", id, price, 1, true); !errors.Is(err, ErrAmbiguousSymbol) {
+		if _, err := tr.orderParams(t.Context(), "ALUM-9.26", id, price, 1, true); !errors.Is(err, ErrAmbiguousSymbol) {
 			t.Fatal("ambiguous position key", id, err)
 		}
 	}

@@ -32,21 +32,22 @@ import (
 
 // TradingClient — FORTS order entry.
 type TradingClient struct {
-	c       *Client
-	futures atomic.Pointer[orderDirectory]
+	c            *Client
+	futures      atomic.Pointer[orderDirectory]
+	resolveSIMBA func(context.Context, string) (int32, error)
 }
 
 type orderDirectory struct {
 	directory *FuturesDirectory
 	session   int32
 	maxAge    time.Duration
-	unique    sync.Map // SecurityID -> generation with a unique primary symbol
+	unique    sync.Map // SecurityID -> generation with unique exchange names
 }
 
 // SetFuturesDirectory requires fresh, agreeing definitions for subsequent
-// CreateOrder and ModifyOrder calls on this client. Nil or incomplete data
-// blocks both operations. Known TWIME orders can still be canceled.
-// Without this setting the client checks wire precision and range only.
+// CreateOrder and ModifyOrder calls, TWIME mass cancellation by symbol
+// and TWIME cancellation of untracked orders. Nil or incomplete data
+// blocks those operations. Known TWIME orders can still be canceled by ID.
 func (tc *TradingClient) SetFuturesDirectory(d *FuturesDirectory, session int32, maxAge time.Duration) {
 	tc.futures.Store(&orderDirectory{directory: d, session: session, maxAge: maxAge})
 }
@@ -106,11 +107,16 @@ type massCancelResult struct {
 // delivered via WatchOpenOrders / GetOpenOrders, not this call's return
 // value.
 func (tc *TradingClient) CreateOrder(ctx context.Context, req types.CreateOrderRequest) (*types.OrderInfo, error) {
-	params, err := tc.orderParams(req.Symbol, req.ExpectedSecurityID, req.Price, req.Quantity, false)
+	// SIMBA resolution can outlive the connection that accepted the call.
+	leg := tc.c.twime()
+	if leg != nil && leg.sess == nil {
+		return nil, leg.notConnected()
+	}
+	params, err := tc.orderParams(ctx, req.Symbol, req.ExpectedSecurityID, req.Price, req.Quantity, false)
 	if err != nil {
 		return nil, err
 	}
-	if leg := tc.c.twime(); leg != nil {
+	if leg != nil {
 		return leg.createOrder(ctx, req, params)
 	}
 	if req.ClOrdLinkID != 0 || req.ExpectedSecurityID != 0 {
@@ -191,7 +197,7 @@ func (tc *TradingClient) ModifyOrder(ctx context.Context, req types.ModifyOrderR
 	if req.ClOrdLinkID != 0 || req.ExpectedSecurityID != 0 {
 		return nil, moex.NewError(moex.TransportFIX, moex.ErrorKindInvalidRequest, "", "forts: order link or security ID requires TWIME", nil)
 	}
-	params, err := tc.orderParams(req.Symbol, 0, req.NewPrice, req.NewQuantity, true)
+	params, err := tc.orderParams(ctx, req.Symbol, 0, req.NewPrice, req.NewQuantity, true)
 	if err != nil {
 		return nil, err
 	}
@@ -220,9 +226,10 @@ func (tc *TradingClient) ModifyOrder(ctx context.Context, req types.ModifyOrderR
 	return tc.c.orderCorrelator.Wait(ctx, clOrdID, ch)
 }
 
-// CancelAllOrders sends an Order Mass Cancel Request (§4.1.3) scoped by
-// symbol/side/account as provided (zero values mean "all", matching the
-// FIX Gate default semantics — see fields.go doc on MassCancelRequestType).
+// CancelAllOrders sends an Order Mass Cancel Request scoped by symbol,
+// side and account. An empty symbol selects all instruments. On TWIME,
+// a nonempty symbol requires the configured account and either a fresh
+// futures directory binding or, without a directory, an explicit SetSecurityID.
 func (tc *TradingClient) CancelAllOrders(ctx context.Context, symbol string, side types.Side, account string) error {
 	if leg := tc.c.twime(); leg != nil {
 		return leg.cancelAll(ctx, symbol, side, account)
