@@ -83,7 +83,8 @@ type Client struct {
 	fillConflict      atomic.Bool
 	openOrdersMu      sync.RWMutex
 	openOrders        map[int64]*types.OrderInfo
-	clOrdToOrder      map[string]int64 // ClOrdID -> OrderID, once known.
+	workingTWIME      map[int64]*types.OrderInfo // Subset with leaves, for bounded mass cancel checks.
+	clOrdToOrder      map[string]int64           // ClOrdID -> OrderID, once known.
 
 	orderWatchMu  sync.Mutex
 	orderWatchers []chan *types.OrderInfo
@@ -93,7 +94,7 @@ type Client struct {
 	simbaMu            sync.Mutex
 	engines            map[int32]*orderbook.Engine
 	symbolToSecurityID map[string]int32
-	securityIDToSymbol map[int32]string
+	securityIDToSymbol map[int32]securityNames
 
 	market  *MarketDataClient
 	trading *TradingClient
@@ -141,19 +142,22 @@ func NewClient(root *moex.Client) *Client {
 		cancelCorrelator:     newCorrelator[*types.OrderInfo](),
 		massCancelCorrelator: newCorrelator[massCancelResult](),
 		openOrders:           make(map[int64]*types.OrderInfo),
+		workingTWIME:         make(map[int64]*types.OrderInfo),
 		twimeOrders:          make(map[int64]twimeOrderState),
 		clOrdToOrder:         make(map[string]int64),
 		positions:            newPositionTracker(),
 		engines:              make(map[int32]*orderbook.Engine),
 		symbolToSecurityID:   make(map[string]int32),
-		securityIDToSymbol:   make(map[int32]string),
+		securityIDToSymbol:   make(map[int32]securityNames),
 	}
 	// TWIME ClOrdID must be unique per login for the trading session (and
 	// for the life of a multi-day order). Seeding from the clock keeps ids
 	// unique across process restarts within a day without persistence.
 	c.twimeClOrdID.Store(uint64(time.Now().UnixMicro()))
 	c.market = &MarketDataClient{c: c}
-	c.trading = &TradingClient{c: c}
+	c.trading = &TradingClient{c: c, resolveSIMBA: func(ctx context.Context, symbol string) (int32, error) {
+		return c.market.lookupSecurityID(ctx, symbol, nil)
+	}}
 	c.account = &AccountClient{c: c}
 	return c
 }
@@ -180,13 +184,20 @@ func (c *Client) orderEntryTransport() moex.Transport {
 	return moex.TransportFIX
 }
 
+type securityNames struct {
+	symbol, alias string
+	seeded        bool
+}
+
 // SetSecurityID seeds the Symbol <-> SecurityID mapping. TWIME addresses
 // instruments by the numeric SecurityID only; the SDK learns ids from the
 // SIMBA Instruments feed when Config.SIMBA is set (MarketData().
 // ResolveSecurityID) — without colocation multicast the consumer seeds
-// them here (from its own reference data) before placing orders.
+// them here (from its own reference data) before placing orders. Without
+// a futures directory this explicit binding is required for mass cancellation
+// by symbol. A conflicting feed update revokes it.
 func (c *Client) SetSecurityID(symbol string, securityID int32) {
-	c.rememberSecurityID(symbol, securityID)
+	c.cacheSecurityID(symbol, securityID, true)
 }
 
 // SecurityIDFor — cached SecurityID for symbol, if known.
@@ -198,16 +209,58 @@ func (c *Client) SecurityIDFor(symbol string) (int32, bool) {
 }
 
 func (c *Client) rememberSecurityID(symbol string, securityID int32) {
+	c.cacheSecurityID(symbol, securityID, false)
+}
+
+func (c *Client) cacheSecurityID(symbol string, id int32, seeded bool) {
 	c.simbaMu.Lock()
-	c.symbolToSecurityID[symbol] = securityID
-	c.securityIDToSymbol[securityID] = symbol
-	c.simbaMu.Unlock()
+	defer c.simbaMu.Unlock()
+	if old, ok := c.symbolToSecurityID[symbol]; ok && old == id {
+		// A single-name observation must not discard a confirmed alias.
+		if seeded {
+			names := c.securityIDToSymbol[id]
+			names.seeded = true
+			c.securityIDToSymbol[id] = names
+		}
+		return
+	}
+	c.bindSecurityLocked(id, securityNames{symbol: symbol, seeded: seeded})
+}
+
+// Keep both directions in sync, including when a name or ID is reused.
+func (c *Client) bindSecurityLocked(id int32, names securityNames) {
+	if old, ok := c.securityIDToSymbol[id]; ok {
+		if old == names {
+			return
+		}
+		c.forgetSecurityLocked(id)
+	}
+	if old, ok := c.symbolToSecurityID[names.symbol]; ok {
+		c.forgetSecurityLocked(old)
+	}
+	if names.alias != "" {
+		if old, ok := c.symbolToSecurityID[names.alias]; ok {
+			c.forgetSecurityLocked(old)
+		}
+		c.symbolToSecurityID[names.alias] = id
+	}
+	c.symbolToSecurityID[names.symbol] = id
+	c.securityIDToSymbol[id] = names
+}
+
+func (c *Client) forgetSecurityLocked(id int32) {
+	old := c.securityIDToSymbol[id]
+	delete(c.symbolToSecurityID, old.symbol)
+	if old.alias != "" {
+		delete(c.symbolToSecurityID, old.alias)
+	}
+	delete(c.securityIDToSymbol, id)
 }
 
 func (c *Client) symbolFor(securityID int32) string {
 	c.simbaMu.Lock()
 	defer c.simbaMu.Unlock()
-	return c.securityIDToSymbol[securityID]
+	return c.securityIDToSymbol[securityID].symbol
 }
 
 // Connect dials the order-entry session used by Trading(): TWIME

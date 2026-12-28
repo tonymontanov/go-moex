@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	moex "github.com/tonymontanov/go-moex"
+	"github.com/tonymontanov/go-moex/forts/types"
 	"github.com/tonymontanov/go-moex/internal/twime"
 )
 
@@ -49,15 +50,69 @@ func (c *Client) TWIMEUncertainIDs() []uint64 {
 
 // Only cancellations may proceed after a conflict. Check both before
 // consuming an external permit and after the callback returns.
-func (p twimePending) canWrite(c *Client) bool {
+func (p *twimePending) canWrite(c *Client) bool {
 	switch p.kind {
 	case twimeReqNew, twimeReqReplace:
-		return !p.authorized && !c.TWIMEFillConflict()
-	case twimeReqCancel, twimeReqMassCancel:
-		return !p.authorized
+		return !p.authorized && !c.TWIMEFillConflict() && ((p.source == nil && !p.observed) || p.targetCurrent(c))
+	case twimeReqCancel:
+		return !p.authorized && (!p.externalCancel || p.targetCurrent(c))
+	case twimeReqMassCancel:
+		return !p.authorized && (p.symbol == "" || p.targetCurrent(c))
 	default:
 		return false
 	}
+}
+
+// Recovery and pacing can outlive a binding. Recheck the same immutable
+// generation by ID at authorization without scanning the directory or
+// substituting a new target for the already encoded frame.
+func (p *twimePending) targetCurrent(c *Client) bool {
+	if p.source != nil && !p.source.current(p.securityID, p.generation) {
+		return false
+	}
+	c.simbaMu.Lock()
+	defer c.simbaMu.Unlock()
+	if p.source != nil {
+		order := p.kind == twimeReqNew || p.kind == twimeReqReplace
+		return c.futureMatchesLocked(p.source, p.symbol, p.alias, p.securityID, p.repairID, order)
+	}
+	if p.observed {
+		return c.observationMatchesLocked(p.symbol, p.securityID)
+	}
+	names := c.securityIDToSymbol[p.securityID]
+	return c.trading.futures.Load() == nil && (p.externalCancel || names.seeded) &&
+		names.symbol == p.symbol && c.symbolToSecurityID[p.symbol] == p.securityID
+}
+
+// A refreshed directory and cache can agree with each other but conflict
+// with a working order. Orders can veto a target, never supply a missing ID.
+// The caller holds openOrdersMu and twimeRequestsMu during both checks.
+func (p *twimePending) matchesWorkingOrders(c *Client) bool {
+	for id, o := range c.workingTWIME {
+		if !p.matchesTarget(o.Account, o.Side, o.Symbol, c.twimeOrders[id].alias, o.SecurityID, o.TradingSessionID) {
+			return false
+		}
+	}
+	// A timeout after transmission does not prove that the order failed.
+	for _, q := range c.twimeIntents {
+		if q.authorized && (q.kind == twimeReqNew || q.kind == twimeReqReplace) &&
+			!p.matchesTarget(q.account, q.side, q.symbol, q.alias, q.securityID, q.sessionID) {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *twimePending) matchesTarget(account string, side types.Side, symbol, alias string, id, session int32) bool {
+	if (account != "" && account != p.account) || (p.side != "" && side != "" && side != p.side) {
+		return true
+	}
+	sameName := symbol == p.symbol || alias == p.symbol ||
+		(p.alias != "" && (symbol == p.alias || alias == p.alias))
+	if sameName != (id == p.securityID) {
+		return false
+	}
+	return !sameName || p.sessionID == 0 || session == p.sessionID
 }
 
 // A waiter can be registered while the session is still replaying old
@@ -73,13 +128,22 @@ func (l *twimeLeg) authorize(ctx context.Context, template uint16, id uint64) bo
 // Use the reader's lock order. Never hold either lock across the external
 // guard. Fills during recovery, pacing or the guard can invalidate mode 3.
 func (c *Client) checkTWIMEWrite(template uint16, id uint64, authorize bool) bool {
-	if template == twime.TemplateOrderReplaceRequest {
+	if template == twime.TemplateOrderReplaceRequest || template == twime.TemplateOrderMassCancelRequest || template == twime.TemplateOrderCancelRequest {
 		c.openOrdersMu.RLock()
 		defer c.openOrdersMu.RUnlock()
 	}
 	c.twimeRequestsMu.Lock()
 	defer c.twimeRequestsMu.Unlock()
 	p := c.twimeIntents[id]
+	if p.kind == twimeReqMassCancel && p.symbol != "" &&
+		(template != twime.TemplateOrderMassCancelRequest || !p.matchesWorkingOrders(c)) {
+		return false
+	}
+	// Recovery may have supplied the order since external resolution.
+	// Retry through the known-order path instead of mixing the two targets.
+	if p.externalCancel && (template != twime.TemplateOrderCancelRequest || c.openOrders[p.orderID] != nil) {
+		return false
+	}
 	if !p.canWrite(c) {
 		return false
 	}
@@ -89,6 +153,7 @@ func (c *Client) checkTWIMEWrite(template uint16, id uint64, authorize bool) boo
 	}
 	if authorize {
 		p.authorized = true
+		p.source = nil // Late replies need identity, not the directory snapshot.
 		c.twimeIntents[id] = p
 	}
 	return true
