@@ -130,6 +130,13 @@ independent reconciliation. Never replay attempts from the file.
 
 ## Confirming application
 
+In automatic mode the SDK advances `Applied` only after local processing
+succeeds. A rejected response ends the session at the first unconfirmed
+sequence. For an unknown execution instrument, supply the verified mapping
+with `SetSecurityID` before reconnecting the same client. Recovery retries
+the execution. A successful replay leaves `TWIMEFillConflict()` set for
+external reconciliation, so new orders and replacements remain blocked.
+
 Call `client.SetTWIMEApply(fn)` before the first connection to enable managed
 delivery. The function receives an owned `forts.TWIMEApplication` value for
 each numbered response, including recovery. Inspect `TemplateID` and the
@@ -146,7 +153,7 @@ session and retains the final state and `Err` after disconnect.
 | --- | --- |
 | Received | Last complete numbered frame, including a short SBE root block |
 | Decoded | Last reply successfully decoded with the template decoder |
-| Applied | Contiguous prefix accepted by the owner and processed locally |
+| Applied | Contiguous prefix processed locally and, in managed mode, accepted by the owner |
 | InitialNext | Server position from the login acknowledgement |
 | ServerNext | Highest valid server position observed, retained after disconnect |
 | Next | Next live number during the session, then Applied + 1 after disconnect |
@@ -158,9 +165,12 @@ Session rejects do not advance these fields. A malformed reply, a missing
 execution identity, a wrong acknowledgement or an application error ends
 managed delivery at the first unconfirmed number. Inspect the error with
 `errors.Is(state.Err, forts.ErrTWIMEApply)` for application failures.
-A sender waiting on recovery cannot pass its final write check on failure.
-A successful send guard may have consumed its permit before a gap became
-visible. Never reuse that permit.
+
+Both modes block trading requests while applying a numbered reply.
+A prepared order that reaches the final write check during application
+or recovery can be refused even after the send guard has granted a permit.
+This local refusal returns `moex.ErrorKindInvalidRequest` with code
+`SendBlocked`. No bytes were written. Never reuse that permit.
 
 Seed the instrument mapping and starting positions before managed delivery.
 The client retains unresolved creation and replacement terms across reconnects.

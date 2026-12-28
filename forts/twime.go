@@ -202,7 +202,7 @@ func (c *Client) connectTWIMEWithDialer(ctx context.Context, dial func(context.C
 		Metrics:            c.cfg.Metrics,
 	}
 	if c.twimeApply == nil {
-		cfg.OnApplication = leg.handleApplication
+		cfg.Apply = leg.handleApplication
 	} else {
 		cfg.Apply = leg.applyFrame
 	}
@@ -257,7 +257,11 @@ func (l *twimeLeg) watch() {
 	}
 	l.c.twimeMu.Unlock()
 	l.c.twimeCommitMu.Unlock()
-	fail := moex.NewError(moex.TransportTWIME, moex.ErrorKindNetwork, "", "forts: TWIME session ended before the reply arrived", err)
+	kind := moex.ErrorKindNetwork
+	if errors.Is(err, ErrTWIMEApply) && l.c.twimeApply == nil {
+		kind = moex.ErrorKindProtocol
+	}
+	fail := moex.NewError(moex.TransportTWIME, kind, "", "forts: TWIME session ended before the reply arrived", err)
 	l.orderCorrelator.failAll(fail)
 	l.cancelCorrelator.failAll(fail)
 	l.massCancelCorrelator.failAll(fail)
@@ -422,8 +426,13 @@ func (l *twimeLeg) sendErr(err error) error {
 		return moex.NewError(moex.TransportTWIME, moex.ErrorKindInvalidRequest, "Closing", "forts: TWIME not sent", err)
 	case errors.Is(err, twime.ErrSendRevoked):
 		return moex.NewError(moex.TransportTWIME, moex.ErrorKindInvalidRequest, "SendRevoked", "forts: TWIME not sent", err)
+	case errors.Is(err, twime.ErrRecovering):
+		// The same pre-write barrier covers live application and recovery.
+		return moex.NewError(moex.TransportTWIME, moex.ErrorKindInvalidRequest, "SendBlocked", "forts: TWIME not sent", err)
 	case errors.Is(err, twime.ErrJournalBlocked):
 		return moex.NewError(moex.TransportTWIME, moex.ErrorKindProtocol, "JournalBlocked", "forts: TWIME not sent", err)
+	case errors.Is(err, ErrTWIMEApply) && l.c.twimeApply == nil:
+		return moex.NewError(moex.TransportTWIME, moex.ErrorKindProtocol, "", "forts: TWIME not sent", err)
 	case errors.Is(err, twime.ErrBatchTooLarge), errors.As(err, &be):
 		return moex.NewError(moex.TransportTWIME, moex.ErrorKindRateLimit, "", "forts: TWIME trading budget", err)
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
@@ -806,7 +815,8 @@ var ErrTWIMEApply = errors.New("forts: TWIME response not applied")
 
 // SetTWIMEApply enables explicit application acknowledgements before the
 // first connection. The handler survives reconnects. A nil handler keeps
-// the original automatic mode.
+// automatic mode. In either mode a local application error ends the
+// session and leaves the failed sequence pending for recovery.
 func (c *Client) SetTWIMEApply(apply TWIMEApply) error {
 	c.twimeMu.Lock()
 	defer c.twimeMu.Unlock()
@@ -847,7 +857,9 @@ func (l *twimeLeg) applyFrame(a twime.Application) error {
 	default:
 	}
 	if !event.Duplicate {
-		l.commitApplication(&a, &reply)
+		if err := l.commitApplication(&a, &reply); err != nil {
+			return err
+		}
 	}
 	if l.c.TWIMEFillConflict() {
 		return ErrTWIMEApply
@@ -863,29 +875,32 @@ type twimeReply struct {
 	fill    twimeFill
 }
 
-func (l *twimeLeg) handleApplication(a twime.Application) {
+// A prior conflict still fences trading. Judge each replay by its own
+// result so a corrected instrument binding can unblock recovery.
+func (l *twimeLeg) handleApplication(a twime.Application) error {
 	l.c.twimeCommitMu.Lock()
 	defer l.c.twimeCommitMu.Unlock()
 	if l.sess != nil && l.c.twimeLeg != l {
-		return
+		return twime.ErrClosed
 	}
 	event := TWIMEApplication{Application: a}
 	var reply twimeReply
 	if err := l.validateApplication(&event, &reply); err != nil {
 		l.correlationFailure(clOrdKey(reply.id))
-		return
+		return err
 	}
-	if !event.Duplicate {
-		l.commitApplication(&a, &reply)
+	if event.Duplicate {
+		return nil
 	}
+	return l.commitApplication(&a, &reply)
 }
 
-func (l *twimeLeg) commitApplication(a *twime.Application, reply *twimeReply) {
+func (l *twimeLeg) commitApplication(a *twime.Application, reply *twimeReply) error {
 	switch a.TemplateID {
 	case twime.TemplateNewOrderSingleResponse:
 		l.onNewOrder(a.NewOrder, reply.pending)
 	case twime.TemplateExecutionSingleReport, twime.TemplateExecutionMultilegReport:
-		l.onFill(&reply.fill, reply.pending)
+		return l.onFill(&reply.fill, reply.pending)
 	case twime.TemplateOrderCancelResponse:
 		l.onCancel(a.Cancel, reply)
 	case twime.TemplateOrderReplaceResponse:
@@ -911,6 +926,7 @@ func (l *twimeLeg) commitApplication(a *twime.Application, reply *twimeReply) {
 	default:
 		l.c.logger.Debug("forts: unhandled TWIME frame", moex.Str("template", twime.TemplateName(a.TemplateID)))
 	}
+	return nil
 }
 
 func (l *twimeLeg) validateApplication(a *TWIMEApplication, reply *twimeReply) error {
@@ -1465,10 +1481,11 @@ func applicationFill(a *twime.Application) twimeFill {
 	}
 }
 
-// TWIMEFillConflict требует внешней сверки. Отмена остаётся доступной.
+// TWIMEFillConflict requires external reconciliation even after successful
+// replay. Only cancellations are allowed on a recovered connection.
 func (c *Client) TWIMEFillConflict() bool { return c.fillConflict.Load() }
 
-func (l *twimeLeg) onFill(fill *twimeFill, pending twimePending) {
+func (l *twimeLeg) onFill(fill *twimeFill, pending twimePending) error {
 	key, value := fill.key, fill.value
 	orderID, clOrdID := key.order, value.client
 	px := decimalFromSIMBAMantissa(value.price)
@@ -1483,7 +1500,7 @@ func (l *twimeLeg) onFill(fill *twimeFill, pending twimePending) {
 		l.c.simbaMu.Unlock()
 		l.c.openOrdersMu.Unlock()
 		l.correlationFailure(clOrdKey(clOrdID))
-		return
+		return fmt.Errorf("%w: cannot apply execution to position", ErrTWIMEApply)
 	}
 	if names.alias != "" && l.c.securityIDToSymbol[key.security] != names {
 		l.c.bindSecurityLocked(key.security, names)
@@ -1556,6 +1573,7 @@ func (l *twimeLeg) onFill(fill *twimeFill, pending twimePending) {
 		l.orderCorrelator.Resolve(clOrdKey(clOrdID), orderCopy(&snapshot), nil)
 	}
 	l.c.fanOutOrder(&snapshot)
+	return nil
 }
 
 func (l *twimeLeg) onCancel(r twime.OrderCancelResponse, reply *twimeReply) {

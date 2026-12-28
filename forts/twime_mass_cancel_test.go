@@ -448,9 +448,14 @@ func TestTWIMEMassCancelConflictOwner(t *testing.T) {
 		g.Push(twime.OrderMassCancelResponse{ClOrdID: sell})
 		buyErr, sellErr := <-buyResult, <-sellResult
 		synctest.Wait()
-		if !moex.IsProtocol(buyErr) || sellErr != nil || !c.TWIMEFillConflict() ||
-			!c.twimeIntents[buy].massConflict || c.twimeMassSummaries[sell].ClOrdID != sell {
-			t.Fatal("conflict attributed to wrong request", buyErr, sellErr)
+		// Only the owner gets the correlation error. The other waiter
+		// loses its session before either summary can be applied.
+		state := c.TWIMEState()
+		if !moex.IsProtocol(buyErr) || errors.Is(buyErr, state.Err) || !moex.IsProtocol(sellErr) || !errors.Is(sellErr, state.Err) ||
+			!errors.Is(state.Err, ErrTWIMEApply) || state.Applied != 2 || state.Next != 3 || !c.TWIMEFillConflict() ||
+			!c.twimeIntents[buy].massConflict || c.twimeIntents[sell].massConflict ||
+			c.twimeIntents[sell].kind != twimeReqMassCancel || len(c.twimeMassSummaries) != 0 {
+			t.Fatal("conflict attributed to wrong request", buyErr, sellErr, state)
 		}
 	})
 }

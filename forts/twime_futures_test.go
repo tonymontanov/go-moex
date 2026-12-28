@@ -183,14 +183,34 @@ func TestTWIMEReplaceCorrelation(t *testing.T) {
 func TestTWIMEReplacePreserve(t *testing.T) {
 	g := twimetest.New(t)
 	c := newTWIMEClient(t, g, nil)
+	testTWIMEReplacePreserve(t, c, g)
+}
+
+func TestTWIMEReplacePreservePipe(t *testing.T) {
+	c, g, _ := managedPipe(t, nil)
+	testTWIMEReplacePreserve(t, c, g)
+}
+
+func testTWIMEReplacePreserve(t *testing.T, c *Client, g *twimetest.Gateway) {
 	tr := c.Trading()
+	// A request can return before its order updates have been published.
+	updates := tr.WatchOpenOrders(t.Context())
 	a, err := tr.CreateOrder(t.Context(), types.CreateOrderRequest{ClientOrderID: "111", Symbol: twSymbol, Side: types.SideBuy, Price: decimal.NewFromInt(100), Quantity: 3})
 	if err != nil {
 		t.Fatal(err)
 	}
+	if got := nextUpdate(t, updates); got.OrderID != a.OrderID || got.Status != types.OrdStatusNew {
+		t.Fatal("unexpected creation update", got)
+	}
 	b, err := tr.ModifyOrder(t.Context(), types.ModifyOrderRequest{OrderID: a.OrderID, ClientOrderID: "112", NewPrice: decimal.NewFromInt(99)})
 	if err != nil || b.LeavesQty != 3 || b.CumQty != 0 {
 		t.Fatal("остаток после замены", b, err)
+	}
+	if got := nextUpdate(t, updates); got.OrderID != a.OrderID || got.Status != types.OrdStatusCanceled || got.LeavesQty != 0 {
+		t.Fatal("unexpected replaced order update", got)
+	}
+	if got := nextUpdate(t, updates); got.OrderID != b.OrderID || got.Status != types.OrdStatusNew || got.CumQty != 0 || got.LeavesQty != 3 {
+		t.Fatal("unexpected successor update", got)
 	}
 	c.openOrdersMu.RLock()
 	ack, ok := c.twimeReplacements[112]
@@ -198,7 +218,6 @@ func TestTWIMEReplacePreserve(t *testing.T) {
 	if !ok {
 		t.Fatal("нет связи")
 	}
-	updates := tr.WatchOpenOrders(t.Context())
 	fill := twime.ExecutionSingleReport{ClOrdID: 112, OrderID: b.OrderID, TrdMatchID: 1, TradingSessionID: 6543, SecurityID: twSecurityID, Side: twime.SideBuy, LastPx: 9900000, LastQty: 1, OrderQty: 2}
 	g.Push(fill)
 	g.Push(ack)
@@ -208,13 +227,23 @@ func TestTWIMEReplacePreserve(t *testing.T) {
 	if nextUpdate(t, updates).CumQty != 1 || nextUpdate(t, updates).CumQty != 2 || c.TWIMEFillConflict() {
 		t.Fatal("повтор замены изменил исполнение")
 	}
-	ack.Price++
-	g.Push(ack)
 	fill.TrdMatchID++
 	fill.OrderQty--
 	g.Push(fill)
-	if nextUpdate(t, updates).CumQty != 3 || !c.TWIMEFillConflict() {
-		t.Fatal("расхождение при восстановлении")
+	if nextUpdate(t, updates).CumQty != 3 || c.TWIMEFillConflict() {
+		t.Fatal("lost final execution")
+	}
+	leg := c.twime()
+	ack.Price++
+	failed := g.Push(ack)
+	select {
+	case <-leg.sess.Done():
+	case <-time.After(time.Second):
+		t.Fatal("conflicting replacement did not stop delivery")
+	}
+	if state := c.TWIMEState(); !errors.Is(state.Err, ErrTWIMEApply) || state.Next != failed ||
+		state.Applied != failed-1 || !c.TWIMEFillConflict() || len(updates) != 0 || c.Account().GetSymbolPosition(twSymbol).Quantity != 3 {
+		t.Fatal("conflicting replacement", state)
 	}
 }
 
@@ -456,7 +485,14 @@ func TestTWIMEReplaceCancelBinding(t *testing.T) {
 				}
 				if test == "null" || test == "wrong-id" || test == "zero" {
 					old := c.openOrders[o.OrderID]
-					if !errors.Is(err, context.DeadlineExceeded) || c.twimeIntents[42].kind != twimeReqReplace ||
+					wantErr := context.DeadlineExceeded
+					if test == "zero" {
+						wantErr = ErrTWIMEApply
+						if state := c.TWIMEState(); state.Applied != 2 || state.Next != 3 || !moex.IsProtocol(err) {
+							t.Fatal("invalid cancel acknowledged", state, err)
+						}
+					}
+					if !errors.Is(err, wantErr) || c.twimeIntents[42].kind != twimeReqReplace ||
 						old.TWIMECancelID == 42 || c.TWIMEFillConflict() != (test == "zero") {
 						t.Fatal("unrelated response consumed intent", err)
 					}

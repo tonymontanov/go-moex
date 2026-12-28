@@ -26,6 +26,64 @@ func managedPipe(t *testing.T, apply TWIMEApply) (*Client, *twimetest.Gateway, *
 
 func confirmReply(a TWIMEApplication) (uint64, error) { return a.SeqNo, nil }
 
+func TestTWIMEAutoExecutionReconnect(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, g, _ := managedPipe(t, nil)
+		updates := c.Trading().WatchOpenOrders(t.Context())
+		g.Push(twime.EmptyBook{TradingSessionID: 12})
+		fill := managedExecution(77)
+		fill.SecurityID++
+		fill.ClOrdID = 41
+		g.Push(fill)
+		g.Record(twime.EmptyBook{TradingSessionID: 13})
+		for _, stage := range []string{"live", "replay"} {
+			synctest.Wait()
+			state := c.TWIMEState()
+			if !errors.Is(state.Err, ErrTWIMEApply) || state.Connected || state.Decoded != 2 ||
+				state.Applied != 1 || state.Next != 2 || !c.TWIMEFillConflict() ||
+				len(updates) != 0 || len(c.twimeFills) != 0 || len(c.positions.positions) != 0 {
+				t.Errorf("%s refused execution: Applied=%d Next=%d Decoded=%d Err=%v", stage, state.Applied, state.Next, state.Decoded, state.Err)
+			}
+			g.Drop()
+			synctest.Wait()
+			if stage == "replay" {
+				c.SetSecurityID("OTHER", fill.SecurityID)
+			}
+			next, conn := g.RecoveryPipe(t)
+			connectPipe(t, c, next, conn)
+			g = next
+		}
+		synctest.Wait()
+		state := c.TWIMEState()
+		pos := c.Account().GetSymbolPosition("OTHER")
+		if state.Err != nil || !state.Connected || state.Recovering || state.Applied != 3 || state.Next != 4 ||
+			pos == nil || pos.Quantity != 1 || len(updates) != 1 || (<-updates).OrderID != fill.OrderID {
+			t.Fatalf("recovered execution: Applied=%d position=%v Err=%v", state.Applied, pos, state.Err)
+		}
+		if _, err := c.Trading().CreateOrder(t.Context(), pipeOrder("42")); err == nil || !c.TWIMEFillConflict() {
+			t.Fatal("replay cleared the reconciliation requirement", err)
+		}
+	})
+}
+
+func BenchmarkTWIMEAutoDuplicate(b *testing.B) {
+	c := pipeClient(b, nil, nil)
+	l := &twimeLeg{c: c, sess: &twime.Session{}}
+	c.twimeLeg = l
+	a := twime.Application{SeqNo: 1, TemplateID: twime.TemplateExecutionSingleReport, Execution: managedExecution(77)}
+	if err := l.handleApplication(a); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		a.SeqNo++
+		if err := l.handleApplication(a); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func TestManagedTWIMEReplaceReplay(t *testing.T) {
 	for _, mode := range []string{"refused", "disconnect"} {
 		t.Run(mode, func(t *testing.T) {
