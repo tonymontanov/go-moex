@@ -47,6 +47,7 @@ import (
 	"net"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/shopspring/decimal"
@@ -75,13 +76,20 @@ const (
 	twimeReqCancel
 	twimeReqReplace
 	twimeReqMassCancel
+	twimeReqRecoveredMassCancel // Only individual replies are known, with no local waiter.
 )
+
+type orderCancelAck struct {
+	twime.OrderCancelResponse
+	request uint64 // Bound group ID, independent of the wire ClOrdID.
+}
 
 // The public Quantity can be only a lower bound during replay. Keep its
 // provenance separate from the quantity still awaiting execution prices.
 type twimeOrderState struct {
 	alias         string
 	unpriced      int64
+	securityType  twime.SecurityType
 	quantityKnown bool
 	cumKnown      bool // The chain starts with a locally bound new order.
 }
@@ -94,6 +102,8 @@ func (s twimeOrderState) canSetTotal(o *types.OrderInfo) bool {
 type twimePending struct {
 	kind                twimeReqKind
 	mode                twime.ReplaceMode
+	securityType        twime.SecurityType
+	massConflict        bool
 	authorized          bool
 	externalCancel      bool
 	observed            bool
@@ -107,6 +117,7 @@ type twimePending struct {
 	price               int64 // Exact Decimal5 limit sent on the wire.
 	qty                 int64
 	orderID             int64
+	affected            int64 // Committed individual replies awaiting the mass cancel summary.
 }
 
 func (c *Client) connectTWIME(ctx context.Context) error {
@@ -424,7 +435,7 @@ func (l *twimeLeg) responseTerms(id uint64) (twimePending, bool) {
 	defer c.twimeRequestsMu.Unlock()
 	p, pending := c.twimeIntents[id]
 	_, used := c.twimeRequests[id]
-	if !used || (pending && !p.authorized) {
+	if !used || (pending && !p.authorized && p.kind != twimeReqRecoveredMassCancel) {
 		// An empty intent belongs to an incoming event. Retain it until
 		// commit so a refused owner acknowledgement can be replayed.
 		c.initTWIMERequestsLocked()
@@ -739,7 +750,7 @@ func (tc *TradingClient) CancelFutures(ctx context.Context, account string) (int
 
 func (l *twimeLeg) cancelGroup(ctx context.Context, target orderParams, side types.Side, account string, ts twime.Side, kind twime.SecurityType) (int64, error) {
 	request, err := reserveTWIMERequest(l, l.massCancelCorrelator, "", twimePending{
-		kind: twimeReqMassCancel, symbol: target.symbol, alias: target.alias, side: side, account: account,
+		kind: twimeReqMassCancel, securityType: kind, symbol: target.symbol, alias: target.alias, side: side, account: account,
 		securityID: target.securityID, sessionID: target.sessionID, source: target.source, generation: target.generation,
 	})
 	if err != nil {
@@ -867,12 +878,18 @@ func (l *twimeLeg) commitApplication(a *twime.Application, reply *twimeReply) {
 	case twime.TemplateExecutionSingleReport, twime.TemplateExecutionMultilegReport:
 		l.onFill(&reply.fill, reply.pending)
 	case twime.TemplateOrderCancelResponse:
-		l.onCancel(a.Cancel, reply.pending)
+		l.onCancel(a.Cancel, reply)
 	case twime.TemplateOrderReplaceResponse:
 		l.onReplace(a.Replace, reply.pending)
 	case twime.TemplateOrderMassCancelResponse:
 		r := a.MassCancel
+		l.c.openOrdersMu.Lock()
+		if l.c.twimeMassSummaries == nil {
+			l.c.twimeMassSummaries = make(map[uint64]twime.OrderMassCancelResponse)
+		}
+		l.c.twimeMassSummaries[reply.id] = r
 		l.finishRequest(reply.id)
+		l.c.openOrdersMu.Unlock()
 		if reply.pending.kind == twimeReqMassCancel {
 			l.massCancelCorrelator.Resolve(clOrdKey(r.ClOrdID), massCancelResult{Accepted: true, TotalAffectedOrders: int64(r.TotalAffectedOrders)}, nil)
 		}
@@ -913,6 +930,37 @@ func (l *twimeLeg) validateApplication(a *TWIMEApplication, reply *twimeReply) e
 	defer c.openOrdersMu.RUnlock()
 	// A restored reply has no pending intent. Compare the entire frame
 	// before responseTerms can reserve its ID as a new incoming event.
+	if a.TemplateID == twime.TemplateOrderCancelResponse {
+		if prev, seen := c.twimeOrderCancels[a.Cancel.OrderID]; seen {
+			if prev.OrderCancelResponse != a.Cancel {
+				if prev.request != 0 {
+					reply.id = prev.request
+					c.twimeRequestsMu.Lock()
+					p := c.twimeIntents[prev.request]
+					if p.kind == twimeReqMassCancel || p.kind == twimeReqRecoveredMassCancel {
+						p.massConflict = true
+						c.twimeIntents[prev.request] = p
+					}
+					c.twimeRequestsMu.Unlock()
+				}
+				return fmt.Errorf("%w: conflicting order cancellation", ErrTWIMEApply)
+			}
+			a.Duplicate = true
+			return nil
+		}
+		// A mass cancellation can carry the ID of an already acknowledged
+		// order (including a replacement), or share one ID across orders.
+		if a.Cancel.Flags.Has(twime.FlagMassCancel) {
+			return c.validateMassCancelLocked(a.Cancel, reply)
+		}
+	}
+	if prev, seen := c.twimeMassSummaries[reply.id]; seen {
+		if a.TemplateID != twime.TemplateOrderMassCancelResponse || prev != a.MassCancel {
+			return fmt.Errorf("%w: conflicting mass cancellation response", ErrTWIMEApply)
+		}
+		a.Duplicate = true
+		return nil
+	}
 	if prev, seen := c.twimeCancels[reply.id]; seen {
 		if a.TemplateID != twime.TemplateOrderCancelResponse || prev.OrderCancelResponse != a.Cancel {
 			return fmt.Errorf("%w: conflicting cancel response", ErrTWIMEApply)
@@ -933,21 +981,33 @@ func (l *twimeLeg) validateApplication(a *TWIMEApplication, reply *twimeReply) e
 	case twime.TemplateNewOrderSingleResponse:
 		return c.validateNewOrderLocked(a.NewOrder, p, settled)
 	case twime.TemplateOrderCancelResponse:
-		if a.Cancel.Unsolicited() {
-			if prev, seen := c.twimeUnsolicited[a.Cancel.OrderID]; seen && prev.OrderCancelResponse == a.Cancel {
-				a.Duplicate = true
-				return nil
-			}
-		}
 		return c.validateCancelLocked(a.Cancel, p, settled)
 	case twime.TemplateOrderReplaceResponse:
 		return c.validateReplaceLocked(a.Replace, &reply.pending)
 	case twime.TemplateOrderMassCancelResponse:
-		if a.MassCancel.TotalAffectedOrders < 0 || (p.kind != 0 && p.kind != twimeReqMassCancel) {
+		if !a.MassCancel.ValidSummary() || settled || c.clOrdToOrder[clOrdKey(reply.id)] != 0 ||
+			!p.acceptsMassCount(int64(a.MassCancel.TotalAffectedOrders)) {
 			return fmt.Errorf("%w: invalid mass cancellation response", ErrTWIMEApply)
 		}
 	}
 	return nil
+}
+
+func (p twimePending) acceptsMassCount(total int64) bool {
+	if p.massConflict {
+		return false
+	}
+	switch p.kind {
+	case twimeReqMassCancel:
+		return total == p.affected
+	case twimeReqRecoveredMassCancel:
+		// A checkpoint suffix may start in the middle of the group.
+		return total >= p.affected
+	case 0:
+		return true // Historical summary without local request terms.
+	default:
+		return false
+	}
 }
 
 func (p twimePending) matchesSession(session int32) bool {
@@ -980,22 +1040,97 @@ func (c *Client) validateNewOrderLocked(r twime.NewOrderSingleResponse, p twimeP
 	return nil
 }
 
+// A 7017 closes one order. Only the matching 7007 settles the request.
+// Bind the individual reply before calling the owner and count it on commit.
+func (c *Client) validateMassCancelLocked(r twime.OrderCancelResponse, reply *twimeReply) error {
+	o := c.openOrders[r.OrderID]
+	if o == nil {
+		if r.Unsolicited() && r.MassCancelLeg() {
+			// Retain the unsolicited event for replay, without attributing
+			// an unknown order to any outstanding group.
+			return nil
+		}
+		return fmt.Errorf("%w: unknown mass cancellation target", ErrTWIMEApply)
+	}
+	if o.LeavesQty != int64(r.OrderQty) {
+		return fmt.Errorf("%w: mass cancellation quantity differs from remainder", ErrTWIMEApply)
+	}
+	var order uint64
+	if o.ClientOrderID != "" {
+		var err error
+		order, err = parseTWIMEClOrdID(o.ClientOrderID)
+		if err != nil {
+			return fmt.Errorf("%w: invalid mass cancellation target", ErrTWIMEApply)
+		}
+	}
+	c.twimeRequestsMu.Lock()
+	defer c.twimeRequestsMu.Unlock()
+	// An explicit request ID is unambiguous. For an order or null ID
+	// only a unique outstanding request in scope can own this count.
+	var request uint64
+	kind := c.twimeOrders[r.OrderID].securityType
+	if r.Flags.Has(twime.FlagMultiLeg) {
+		kind = twime.SecurityTypeMultileg
+	}
+	if !r.Unsolicited() && r.ClOrdID != order {
+		p := c.twimeIntents[r.ClOrdID]
+		if p.includesMassTarget(o, r.TradingSessionID, kind) {
+			request = r.ClOrdID
+		}
+	} else {
+		for id, p := range c.twimeIntents {
+			if !p.includesMassTarget(o, r.TradingSessionID, kind) {
+				continue
+			}
+			if request != 0 {
+				return fmt.Errorf("%w: ambiguous mass cancellation", ErrTWIMEApply)
+			}
+			request = id
+		}
+	}
+	if (request == 0 && !r.Unsolicited()) || !r.MatchesMassCancel(request, order) {
+		return fmt.Errorf("%w: invalid mass cancellation", ErrTWIMEApply)
+	}
+	if request != 0 {
+		reply.id = request
+		reply.pending = c.twimeIntents[request]
+	}
+	return c.validateCancelTargetLocked(r)
+}
+
+func (p *twimePending) includesMassTarget(o *types.OrderInfo, session int32, kind twime.SecurityType) bool {
+	if !p.authorized || p.kind != twimeReqMassCancel || o == nil || !p.matchesSession(session) ||
+		(p.securityID != twime.NullInt32 && p.securityID != o.SecurityID) ||
+		(p.side != "" && p.side != o.Side) ||
+		(!strings.HasSuffix(p.account, "%%%") && (o.Account == "" || p.account != o.Account)) {
+		return false
+	}
+	// A bare SecurityID says nothing about the product. Only an unfiltered
+	// request can include an order whose product was never confirmed.
+	const all = twime.SecurityTypeFuture | twime.SecurityTypeOption | twime.SecurityTypeMultileg
+	return p.securityType == all || p.securityType&kind != 0
+}
+
 func (c *Client) validateCancelLocked(r twime.OrderCancelResponse, p twimePending, settled bool) error {
 	if !validOrderID(r.OrderID) || r.OrderQty == twime.NullUint32 || r.ClOrdID == 0 || settled {
 		return fmt.Errorf("%w: invalid cancel identity or quantity", ErrTWIMEApply)
 	}
+	o := c.openOrders[r.OrderID]
 	if p.kind != 0 && (p.orderID != r.OrderID || !p.matchesSession(r.TradingSessionID) ||
-		(p.kind != twimeReqCancel && p.kind != twimeReqReplace)) {
+		(o != nil && p.securityID != o.SecurityID) || (p.kind != twimeReqCancel && p.kind != twimeReqReplace)) {
 		return fmt.Errorf("%w: cancel response does not match request", ErrTWIMEApply)
 	}
-	o := c.openOrders[r.OrderID]
-	state := c.twimeOrders[r.OrderID]
-	if p.kind == twimeReqReplace && (p.mode != twime.ReplaceModeFixStyleReplace || !addressedCancel(r) ||
-		!state.canSetTotal(o) || p.qty > o.CumQty || int64(r.OrderQty) != o.LeavesQty || r.ClOrdLinkID != o.ClOrdLinkID) {
+	if p.kind == twimeReqReplace && (p.mode != twime.ReplaceModeFixStyleReplace || !r.AddressedCancel() ||
+		!c.twimeOrders[r.OrderID].canSetTotal(o) || p.qty > o.CumQty || int64(r.OrderQty) != o.LeavesQty || r.ClOrdLinkID != o.ClOrdLinkID) {
 		return fmt.Errorf("%w: cancel does not confirm total replacement", ErrTWIMEApply)
 	}
+	return c.validateCancelTargetLocked(r)
+}
+
+func (c *Client) validateCancelTargetLocked(r twime.OrderCancelResponse) error {
+	o := c.openOrders[r.OrderID]
+	state := c.twimeOrders[r.OrderID]
 	if o != nil && (o.Status == types.OrdStatusCanceled || o.TradingSessionID != r.TradingSessionID ||
-		(p.kind != 0 && p.securityID != o.SecurityID) ||
 		(state.quantityKnown && int64(r.OrderQty) > o.Quantity-o.CumQty) ||
 		(o.ClOrdLinkID != 0 && r.ClOrdLinkID != 0 && r.ClOrdLinkID != twime.NullInt32 && o.ClOrdLinkID != r.ClOrdLinkID)) {
 		return fmt.Errorf("%w: cancel response does not match target", ErrTWIMEApply)
@@ -1193,6 +1328,12 @@ func (l *twimeLeg) onNewOrder(r twime.NewOrderSingleResponse, p twimePending) {
 	state := l.c.twimeOrders[r.OrderID]
 	if p.kind == twimeReqNew {
 		state.quantityKnown, state.cumKnown, state.alias = true, true, p.alias
+		if state.securityType == 0 {
+			state.securityType = p.securityType
+		}
+	}
+	if r.Flags.Has(twime.FlagMultiLeg) {
+		state.securityType = twime.SecurityTypeMultileg
 	}
 	var reported int64
 	if prev := l.c.openOrders[r.OrderID]; prev != nil && prev.TradingSessionID == r.TradingSessionID && prev.SecurityID == r.SecurityID {
@@ -1315,6 +1456,10 @@ func (l *twimeLeg) onFill(fill *twimeFill, pending twimePending) {
 	if pending.kind == twimeReqNew && !state.quantityKnown {
 		info.Account, info.Price, info.Quantity = pending.account, decimalFromSIMBAMantissa(pending.price), pending.qty
 		state.quantityKnown, state.cumKnown, state.alias = true, true, pending.alias
+		state.securityType = pending.securityType
+	}
+	if value.template == twime.TemplateExecutionMultilegReport {
+		state.securityType = twime.SecurityTypeMultileg
 	}
 	if info.Side == "" {
 		info.Side = sideFromTWIME(value.side)
@@ -1368,15 +1513,19 @@ func (l *twimeLeg) onFill(fill *twimeFill, pending twimePending) {
 	l.c.fanOutOrder(&snapshot)
 }
 
-func (l *twimeLeg) onCancel(r twime.OrderCancelResponse, p twimePending) {
+func (l *twimeLeg) onCancel(r twime.OrderCancelResponse, reply *twimeReply) {
+	p := reply.pending
 	var key string
-	if !r.Unsolicited() {
+	if !r.Unsolicited() && !r.Flags.Has(twime.FlagMassCancel) {
 		key = clOrdKey(r.ClOrdID)
 	}
 	l.c.openOrdersMu.Lock()
 	info, ok := l.c.openOrders[r.OrderID]
 	if !ok {
-		info = &types.OrderInfo{OrderID: r.OrderID, SecurityID: p.securityID, Symbol: p.symbol, Side: p.side, Account: p.account}
+		info = &types.OrderInfo{OrderID: r.OrderID}
+		if p.kind == twimeReqCancel {
+			info.SecurityID, info.Symbol, info.Side, info.Account = p.securityID, p.symbol, p.side, p.account
+		}
 	}
 	info.TradingSessionID = r.TradingSessionID
 	if r.ClOrdLinkID != 0 && r.ClOrdLinkID != twime.NullInt32 {
@@ -1401,15 +1550,27 @@ func (l *twimeLeg) onCancel(r twime.OrderCancelResponse, p twimePending) {
 		info.TWIMECancelID = r.ClOrdID
 		info.TWIMECancelQty = r.OrderQty
 	} else {
-		if l.c.twimeUnsolicited == nil {
-			l.c.twimeUnsolicited = make(map[int64]cancelAck)
+		if l.c.twimeOrderCancels == nil {
+			l.c.twimeOrderCancels = make(map[int64]orderCancelAck)
 		}
-		l.c.twimeUnsolicited[r.OrderID] = cancelAck{OrderCancelResponse: r}
+		ack := orderCancelAck{OrderCancelResponse: r}
+		if p.kind == twimeReqMassCancel {
+			ack.request = reply.id
+		}
+		l.c.twimeOrderCancels[r.OrderID] = ack
 		info.TWIMECancelID = 0
 		info.TWIMECancelQty = 0
 	}
 	l.c.storeTWIMEOrderLocked(info)
-	l.finishRequest(r.ClOrdID)
+	if key != "" {
+		l.finishRequest(r.ClOrdID)
+	} else if p.kind == twimeReqMassCancel {
+		l.c.twimeRequestsMu.Lock()
+		mass := l.c.twimeIntents[reply.id]
+		mass.affected++
+		l.c.twimeIntents[reply.id] = mass
+		l.c.twimeRequestsMu.Unlock()
+	}
 	snapshot := *info
 	l.c.openOrdersMu.Unlock()
 
@@ -1462,7 +1623,14 @@ func (l *twimeLeg) onReplace(r twime.OrderReplaceResponse, p twimePending) {
 		newInfo.ClOrdLinkID = r.ClOrdLinkID
 	}
 	// A new working quantity cannot repair a gap in earlier executions.
-	state := twimeOrderState{alias: p.alias, quantityKnown: qty > 0, cumKnown: l.c.twimeOrders[r.PrevOrderID].canSetTotal(old)}
+	previous := l.c.twimeOrders[r.PrevOrderID]
+	state := twimeOrderState{alias: p.alias, securityType: p.securityType, quantityKnown: qty > 0, cumKnown: previous.canSetTotal(old)}
+	if state.securityType == 0 {
+		state.securityType = previous.securityType
+	}
+	if r.Flags.Has(twime.FlagMultiLeg) || previous.securityType == twime.SecurityTypeMultileg {
+		state.securityType = twime.SecurityTypeMultileg
+	}
 	if old != nil {
 		newInfo.SecurityID = old.SecurityID
 		if newInfo.Symbol == "" {
@@ -1516,8 +1684,9 @@ func (l *twimeLeg) onReject(clOrdID uint64, err error) {
 	bound := l.c.clOrdToOrder[key]
 	_, canceled := l.c.twimeCancels[clOrdID]
 	_, replaced := l.c.twimeReplacements[clOrdID]
+	_, summary := l.c.twimeMassSummaries[clOrdID]
 	l.c.openOrdersMu.RUnlock()
-	if bound != 0 || canceled || replaced {
+	if bound != 0 || canceled || replaced || summary || p.affected > 0 {
 		l.correlationFailure(key)
 		return
 	}

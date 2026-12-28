@@ -153,6 +153,9 @@ func (c *Client) checkTWIMEWrite(template uint16, id uint64, authorize bool) boo
 	}
 	if authorize {
 		p.authorized = true
+		if p.source != nil && (p.kind == twimeReqNew || p.kind == twimeReqReplace) {
+			p.securityType = twime.SecurityTypeFuture
+		}
 		p.source = nil // Late replies need identity, not the directory snapshot.
 		c.twimeIntents[id] = p
 	}
