@@ -9,12 +9,14 @@ import (
 	"net"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/shopspring/decimal"
 
 	moex "github.com/tonymontanov/go-moex"
 	"github.com/tonymontanov/go-moex/forts/twimetest"
+	"github.com/tonymontanov/go-moex/forts/types"
 	"github.com/tonymontanov/go-moex/internal/twime"
 )
 
@@ -48,6 +50,415 @@ func readCheckpointPipe(t *testing.T, cp *TWIMECheckpoint, verify TWIMEVerifyHis
 	defer cancel()
 	return readTWIMEHistory(ctx, checkpointConfig(), g.NextSeq(), cp, verify,
 		func(context.Context, string) (net.Conn, error) { return pipe, nil })
+}
+
+func TestTWIMERestoredPositionKey(t *testing.T) {
+	for _, path := range []string{"order", "unmatched", "late-directory", "connected", "primary"} {
+		t.Run(path, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				buy := managedExecution(10)
+				buy.SecurityID, buy.TradingSessionID, buy.OrderQty = alumID, futureSession, 0
+				cp := TWIMECheckpoint{PreviousServerNext: 2, ConfirmedNext: 2, Session: futureSession,
+					SecurityID: alumID, Account: twAccount, Symbol: "ALUM-9.26",
+					Quantity: 1, AvgEntryPrice: decimal.NewFromInt(1), Fills: []TWIMECheckpointFill{buy}}
+				h, err := readCheckpointPipe(t, &cp, func(context.Context, TWIMECheckpoint, uint64, []TWIMEOrderEvent) error {
+					return nil
+				}, buy)
+				if err != nil {
+					t.Fatal(err)
+				}
+				c := checkpointClient(t)
+				c.SetSecurityID(cp.Symbol, alumID)
+				if path == "order" || path == "unmatched" || path == "primary" {
+					c.Trading().SetFuturesDirectory(orderDirectoryFixture(t), futureSession, time.Minute)
+				}
+				if err := c.SetTWIMEApply(confirmReply); err != nil {
+					t.Fatal(err)
+				}
+				symbol := cp.Symbol
+				if path == "primary" {
+					symbol = "ANU6"
+				}
+				if err := c.RestoreTWIMEExecutions(h, symbol, cp.Session); err != nil {
+					t.Fatal(err)
+				}
+				if path == "late-directory" {
+					c.Trading().SetFuturesDirectory(orderDirectoryFixture(t), futureSession, time.Minute)
+				}
+				g, conn := twimetest.NewPipe(t)
+				g.SetNextSeq(h.Next)
+				connectPipe(t, c, g, conn)
+				if path == "connected" {
+					req := pipeOrder("40")
+					req.Symbol, req.ExpectedSecurityID = cp.Symbol, alumID+1
+					if _, err := c.Trading().CreateOrder(t.Context(), req); !moex.IsInvalidRequest(err) {
+						t.Fatal("accepted incorrect security ID", err)
+					}
+					c.Trading().SetFuturesDirectory(orderDirectoryFixture(t), futureSession, time.Minute)
+				}
+				for _, symbol := range []string{cp.Symbol, "ANU6"} {
+					position := c.Account().GetSymbolPosition(symbol)
+					id, err := c.MarketData().ResolveSecurityID(t.Context(), symbol)
+					if err != nil || id != alumID || c.MarketData().bookSymbol(id, symbol) != "ANU6" ||
+						position.Symbol != "ANU6" || position.Quantity != 1 {
+						t.Fatal("inconsistent restored instrument", symbol, id, position, err)
+					}
+				}
+				sell := buy
+				sell.OrderID, sell.TrdMatchID, sell.Side, sell.LastPx = 410, 11, twime.SideSell, 200000
+				if path != "unmatched" {
+					sell.ClOrdID = 41
+					g.SetScript(func(g *twimetest.Gateway, f twime.Frame) bool {
+						if f.Template() != twime.TemplateNewOrderSingle {
+							return false
+						}
+						g.Push(twime.NewOrderSingleResponse{ClOrdID: twimetest.ClOrdID(f), OrderID: sell.OrderID,
+							SecurityID: alumID, TradingSessionID: futureSession, Side: sell.Side, Price: sell.LastPx, OrderQty: 1})
+						return true
+					})
+					req := pipeOrder("41")
+					req.Symbol, req.Side, req.Price = "ANU6", types.SideSell, decimal.NewFromInt(2)
+					if _, err := c.Trading().CreateOrder(t.Context(), req); err != nil {
+						t.Fatal("cannot close restored position", err)
+					}
+					g.Expect(twime.TemplateNewOrderSingle, time.Second)
+				} else {
+					c.rememberSecurityID("ANU6", alumID)
+				}
+				g.Push(sell)
+				last := g.Push(sell)
+				synctest.Wait()
+				if state := c.TWIMEState(); state.Applied != last || state.Err != nil || c.TWIMEFillConflict() {
+					t.Fatal("duplicate sell not reconciled", state)
+				}
+				p := c.Account().GetSymbolPosition("ANU6")
+				if len(c.positions.positions) != 1 || p.Quantity != 0 || !p.AvgEntryPrice.IsZero() || !p.RealizedPnL.Equal(decimal.NewFromInt(1)) {
+					t.Fatalf("after sell: ALUM-9.26=%d ANU6=%d PnL=%s entries=%d state=%+v",
+						c.Account().GetSymbolPosition(cp.Symbol).Quantity, p.Quantity, p.RealizedPnL, len(c.positions.positions), c.TWIMEState())
+				}
+			})
+		})
+	}
+}
+
+func TestTWIMERestoredPositionDuringApply(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const alias = "ALUM-9.26"
+		buy := managedExecution(10)
+		buy.SecurityID, buy.TradingSessionID, buy.OrderQty = alumID, futureSession, 0
+		h, err := readCheckpointPipe(t, nil, nil, buy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := checkpointClient(t)
+		c.SetSecurityID(alias, alumID)
+		d := orderDirectoryFixture(t)
+		if err := c.SetTWIMEApply(func(a TWIMEApplication) (uint64, error) {
+			c.Trading().SetFuturesDirectory(d, futureSession, time.Minute)
+			return a.SeqNo, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.RestoreTWIMEExecutions(h, alias, futureSession); err != nil {
+			t.Fatal(err)
+		}
+		g, conn := twimetest.NewPipe(t)
+		connectPipe(t, c, g, conn)
+		sell := buy
+		sell.OrderID, sell.TrdMatchID, sell.Side, sell.LastPx = 410, 11, twime.SideSell, 200000
+		last := g.Push(sell)
+		synctest.Wait()
+		p := c.Account().GetSymbolPosition(alias)
+		if c.TWIMEState().Applied != last || len(c.positions.positions) != 1 || p.Quantity != 0 ||
+			p.Symbol != alias || !p.RealizedPnL.Equal(decimal.NewFromInt(1)) {
+			t.Fatal("accounting key moved during apply", p, c.TWIMEState())
+		}
+		c.rememberSecurityID("ANU6", alumID)
+		buy.OrderID, buy.TrdMatchID = 411, 12
+		last = g.Push(buy)
+		synctest.Wait()
+		p = c.Account().GetSymbolPosition("ANU6")
+		if c.TWIMEState().Applied != last || len(c.positions.positions) != 1 || p.Symbol != alias ||
+			p.Quantity != 1 || !p.RealizedPnL.Equal(decimal.NewFromInt(1)) {
+			t.Fatal("feed split bound position", p, c.TWIMEState())
+		}
+	})
+}
+
+func TestTWIMERestoredPositionBoundaries(t *testing.T) {
+	const alias = "ALUM-9.26"
+	buy := managedExecution(10)
+	buy.SecurityID, buy.TradingSessionID, buy.OrderQty, buy.LastQty = alumID, futureSession, 0, 2
+	sell := buy
+	sell.OrderID, sell.TrdMatchID, sell.Side, sell.LastQty, sell.LastPx, sell.Timestamp = 112, 11, twime.SideSell, 1, 200000, 123000000
+	h, err := readCheckpointPipe(t, nil, nil, buy, sell)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"full", "late", "conflict", "wrong-session", "incomplete", "reseed"} {
+		t.Run(mode, func(t *testing.T) {
+			c := checkpointClient(t)
+			c.SetSecurityID(alias, alumID)
+			d := orderDirectoryFixture(t)
+			session := int32(futureSession)
+			switch mode {
+			case "conflict":
+				c.SetSecurityID("ANU6", alumID+1)
+			case "wrong-session":
+				session++
+			case "incomplete":
+				d = &FuturesDirectory{}
+			}
+			late := mode == "late" || mode == "reseed"
+			if !late {
+				c.Trading().SetFuturesDirectory(d, session, time.Minute)
+			}
+			err := c.RestoreTWIMEExecutions(h, alias, futureSession)
+			if mode == "conflict" || mode == "wrong-session" || mode == "incomplete" {
+				if !errors.Is(err, errInvalidHistory) || c.twimeRestored || len(c.positions.positions) != 0 ||
+					len(c.twimeFills) != 0 || c.symbolFor(alumID) != alias {
+					t.Fatal("published conflicting history", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode == "reseed" {
+				c.Account().SeedPosition(alias, 3, decimal.NewFromInt(1))
+				c.Trading().SetFuturesDirectory(d, session, time.Minute)
+				if c.Account().GetSymbolPosition(alias).Quantity != 3 || c.symbolFor(alumID) != alias {
+					t.Fatal("migrated manual position")
+				}
+				return
+			}
+			if late {
+				c.Trading().SetFuturesDirectory(d, session, time.Minute)
+			}
+			p := c.Account().GetSymbolPosition(alias)
+			if len(c.positions.positions) != 1 || p.Symbol != "ANU6" || p.Quantity != 1 || p.UpdatedAtMs != 123 ||
+				!p.AvgEntryPrice.Equal(decimal.NewFromInt(1)) || !p.RealizedPnL.Equal(decimal.NewFromInt(1)) {
+				t.Fatal("lost recovered accounting", p)
+			}
+			if c.MarketData().bookSymbol(alumID, "custom") != "custom" || c.MarketData().bookSymbol(alumID+1, alias) != alias {
+				t.Fatal("rewrote unrelated book label")
+			}
+		})
+	}
+}
+
+func restoredAliasClient(t *testing.T) *Client {
+	t.Helper()
+	buy := managedExecution(10)
+	buy.SecurityID, buy.TradingSessionID, buy.OrderQty = alumID, futureSession, 0
+	h, err := readCheckpointPipe(t, nil, nil, buy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := checkpointClient(t)
+	c.SetSecurityID("ALUM-9.26", alumID)
+	if err := c.RestoreTWIMEExecutions(h, "ALUM-9.26", futureSession); err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func TestPositionKeyDirectoryCompletion(t *testing.T) {
+	for _, first := range []string{"account", "book"} {
+		t.Run(first, func(t *testing.T) {
+			c := restoredAliasClient(t)
+			var d FuturesDirectory
+			c.Trading().SetFuturesDirectory(&d, futureSession, time.Minute)
+			generation := uint64(time.Now().Add(-time.Second).UnixNano())
+			feedFuture(t, &d, futureFrames(t, 'A', generation)...)
+			if c.MarketData().bookSymbol(alumID, "ALUM-9.26") != "ALUM-9.26" ||
+				c.Account().GetSymbolPosition("ALUM-9.26").Quantity != 1 {
+				t.Fatal("one line changed the position key")
+			}
+			feedFuture(t, &d, futureFrames(t, 'B', generation)...)
+			if first == "book" {
+				if got := c.MarketData().bookSymbol(alumID, "ALUM-9.26"); got != "ANU6" {
+					t.Fatal("wrong book label", got)
+				}
+				if _, ok := c.SecurityIDFor("ANU6"); !ok {
+					t.Error("book renamed before position migration")
+				}
+			}
+			for _, name := range []string{"ANU6", "ALUM-9.26"} {
+				if p := c.Account().GetSymbolPosition(name); p.Quantity != 1 || p.Symbol != "ANU6" {
+					t.Fatal("missing position after both lines", name, p)
+				}
+			}
+		})
+	}
+}
+
+func TestPositionKeyBookGeneration(t *testing.T) {
+	c := restoredAliasClient(t)
+	d := orderDirectoryFixture(t)
+	c.Trading().SetFuturesDirectory(d, futureSession, time.Minute)
+	if got := c.MarketData().bookSymbol(alumID, "ALUM-9.26"); got != "ANU6" {
+		t.Fatal("missing confirmed label", got)
+	}
+	generation := uint64(time.Now().Add(-750 * time.Millisecond).UnixNano())
+	for _, line := range []byte{'A', 'B'} {
+		frames := futureFrames(t, line, generation)
+		copy(frames[4].Data[24+4:], "ANU6")
+		feedFuture(t, d, frames...)
+		if got := c.MarketData().bookSymbol(alumID, "ALUM-9.26"); got != "ALUM-9.26" {
+			t.Errorf("reused cached label after line %c: %s", line, got)
+		}
+	}
+}
+
+func TestPositionKeyRejectedRequest(t *testing.T) {
+	for _, mode := range []string{"side", "guard", "directory-during-guard", "zero-byte"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c := restoredAliasClient(t)
+				started, resume := make(chan struct{}), make(chan struct{})
+				if err := c.SetTWIMESendGuard(func(context.Context, uint16, uint64) bool {
+					if mode == "directory-during-guard" {
+						close(started)
+						<-resume
+						return true
+					}
+					return mode == "zero-byte"
+				}); err != nil {
+					t.Fatal(err)
+				}
+				g, conn := twimetest.NewPipe(t)
+				if mode == "zero-byte" {
+					conn = faultConn{Conn: conn, mode: "zero"}
+				}
+				connectPipe(t, c, g, conn)
+				req := pipeOrder("41")
+				req.Symbol, req.ExpectedSecurityID = "ALUM-9.26", alumID
+				if mode == "side" {
+					req.Side = "invalid"
+				}
+				result := make(chan error, 1)
+				go func() {
+					_, err := c.Trading().CreateOrder(t.Context(), req)
+					result <- err
+				}()
+				if mode == "directory-during-guard" {
+					<-started
+					c.Trading().SetFuturesDirectory(orderDirectoryFixture(t), futureSession, time.Minute)
+					close(resume)
+				}
+				err := <-result
+				rejected := errors.Is(err, ErrTWIMESendRevoked)
+				switch mode {
+				case "side":
+					rejected = moex.IsInvalidRequest(err)
+				case "zero-byte":
+					rejected = moex.IsNetwork(err)
+				}
+				if !rejected || len(g.Inbound()) != 0 {
+					t.Fatal("expected local rejection", err)
+				}
+				if mode != "directory-during-guard" {
+					c.Trading().SetFuturesDirectory(orderDirectoryFixture(t), futureSession, time.Minute)
+				}
+				if p := c.Account().GetSymbolPosition("ANU6"); p.Quantity != 1 || p.Symbol != "ANU6" {
+					t.Fatal("rejected request froze position", p)
+				}
+			})
+		})
+	}
+}
+
+func BenchmarkTWIMEPositionFill(b *testing.B) {
+	c := pipeClient(b, nil, nil)
+	l := twimeLeg{c: c}
+	a := TWIMEApplication{}
+	a.TemplateID, a.Execution = twime.TemplateExecutionSingleReport, managedExecution(10)
+	a.Execution.OrderQty = 0
+	order := a.Execution.OrderID
+	for b.Loop() {
+		c.openOrders[order] = &types.OrderInfo{OrderID: order, SecurityID: twSecurityID, TradingSessionID: 12,
+			Symbol: twSymbol, Side: types.SideBuy, Quantity: 1, LeavesQty: 1}
+		var reply twimeReply
+		if err := l.validateApplication(&a, &reply); err != nil {
+			b.Fatal(err)
+		}
+		l.onFill(&reply.fill, reply.pending)
+		delete(c.twimeFills, reply.fill.key)
+	}
+}
+
+func TestPositionKeyLateFill(t *testing.T) {
+	for _, mode := range []string{"confirmed", "timeout", "before-ack"} {
+		t.Run(mode, func(t *testing.T) {
+			testLateFill(t, mode)
+		})
+	}
+}
+
+func testLateFill(t *testing.T, mode string) {
+	synctest.Test(t, func(t *testing.T) {
+		c := pipeClient(t, nil, nil)
+		c.SetSecurityID("ALUM-9.26", alumID)
+		g, conn := twimetest.NewPipe(t)
+		connectPipe(t, c, g, conn)
+		fill := func(id uint64) uint64 {
+			return g.Push(twime.ExecutionSingleReport{ClOrdID: id, OrderID: int64(id) * 10, TrdMatchID: int64(id),
+				SecurityID: alumID, TradingSessionID: futureSession, Side: twime.SideBuy, LastQty: 1, LastPx: 100000})
+		}
+		g.SetScript(func(g *twimetest.Gateway, f twime.Frame) bool {
+			if f.Template() != twime.TemplateNewOrderSingle {
+				return false
+			}
+			id := twimetest.ClOrdID(f)
+			if id == 42 {
+				switch mode {
+				case "timeout":
+					return true
+				case "before-ack":
+					fill(41)
+				}
+			}
+			g.Push(twime.NewOrderSingleResponse{ClOrdID: id, OrderID: int64(id) * 10, Price: 100000,
+				SecurityID: alumID, TradingSessionID: futureSession, Side: twime.SideBuy, OrderQty: 1})
+			return true
+		})
+		for _, id := range []string{"41", "42"} {
+			req := pipeOrder(id)
+			req.Symbol = "ALUM-9.26"
+			if id == "42" {
+				c.Trading().SetFuturesDirectory(orderDirectoryFixture(t), futureSession, time.Minute)
+				req.Symbol = "ANU6"
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			o, err := c.Trading().CreateOrder(ctx, req)
+			cancel()
+			g.Expect(twime.TemplateNewOrderSingle, time.Second)
+			if mode == "timeout" && id == "42" {
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatal("expected timeout after transmission", err)
+				}
+				continue
+			}
+			if err != nil || o.Symbol != req.Symbol {
+				t.Fatal(o, err)
+			}
+		}
+		ids := []uint64{41, 42}
+		if mode == "timeout" {
+			ids = []uint64{42, 41}
+		}
+		for i, id := range ids {
+			last := fill(id)
+			synctest.Wait()
+			for _, symbol := range []string{"ALUM-9.26", "ANU6"} {
+				p := c.Account().GetSymbolPosition(symbol)
+				if c.TWIMEState().Applied != last || len(c.positions.positions) != 1 || p.Symbol != "ANU6" || p.Quantity != int64(i+1) {
+					t.Fatal("late fill not visible", symbol, p, c.TWIMEState())
+				}
+			}
+		}
+	})
 }
 
 func TestTWIMECheckpointRestore(t *testing.T) {

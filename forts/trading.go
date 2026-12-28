@@ -48,8 +48,14 @@ type orderDirectory struct {
 // CreateOrder and ModifyOrder calls, TWIME mass cancellation by symbol
 // and TWIME cancellation of untracked orders. Nil or incomplete data
 // blocks those operations. Known TWIME orders can still be canceled by ID.
+// Install before the first order or fill to normalize an earlier recovery.
 func (tc *TradingClient) SetFuturesDirectory(d *FuturesDirectory, session int32, maxAge time.Duration) {
-	tc.futures.Store(&orderDirectory{directory: d, session: session, maxAge: maxAge})
+	source := &orderDirectory{directory: d, session: session, maxAge: maxAge}
+	c := tc.c
+	c.simbaMu.Lock()
+	defer c.simbaMu.Unlock()
+	tc.futures.Store(source)
+	c.bindRestoredLocked(source)
 }
 
 func (p orderParams) setFIXFields(msg *fix.Message) {

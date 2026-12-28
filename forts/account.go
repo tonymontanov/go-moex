@@ -27,7 +27,9 @@ type AccountClient struct{ c *Client }
 // GetSymbolPosition returns the current tracked position for symbol, or a
 // flat (Quantity=0) PositionInfo if none is tracked yet.
 func (ac *AccountClient) GetSymbolPosition(symbol string) *types.PositionInfo {
-	return ac.c.positions.Get(symbol)
+	ac.c.simbaMu.Lock()
+	defer ac.c.simbaMu.Unlock()
+	return ac.c.positions.Get(ac.c.positionKeyLocked(symbol))
 }
 
 // SeedPosition sets the starting position for symbol, overwriting whatever
@@ -36,7 +38,9 @@ func (ac *AccountClient) GetSymbolPosition(symbol string) *types.PositionInfo {
 // broker (see forts/types/position-info.go doc — this is NOT optional for
 // correctness if the process restarts with open positions).
 func (ac *AccountClient) SeedPosition(symbol string, quantity int64, avgEntryPrice decimal.Decimal) {
-	ac.c.positions.Seed(symbol, quantity, avgEntryPrice)
+	ac.c.simbaMu.Lock()
+	defer ac.c.simbaMu.Unlock()
+	ac.c.positions.Seed(ac.c.positionKeyLocked(symbol), quantity, avgEntryPrice)
 }
 
 // WatchPositions returns a channel receiving a PositionInfo snapshot every
