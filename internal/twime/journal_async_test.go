@@ -167,6 +167,67 @@ func TestJournalDeadlineAfterAdmission(t *testing.T) {
 	})
 }
 
+func TestTerminateAfterFailurePreservesSendError(t *testing.T) {
+	c := new(recordConn)
+	s := sendSession(c, nil)
+	s.fail(io.ErrUnexpectedEOF)
+	if err := s.Terminate(t.Context()); err != io.ErrUnexpectedEOF {
+		t.Fatal("late Terminate", err)
+	}
+	// A sender awakened by Done may only resume after Terminate returns.
+	if err := s.interruptedSendErr(); err != io.ErrUnexpectedEOF {
+		t.Error("interrupted send", err)
+	}
+	select {
+	case <-s.closing:
+		t.Error("published graceful shutdown after failure")
+	default:
+	}
+	if s.terminating.Load() || c.wire.Len() != 0 {
+		t.Error("started Terminate on a failed session")
+	}
+}
+
+func TestTerminateDuringSendGuard(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := new(recordConn)
+		j := NewGuardedJournal(io.Discard)
+		s := sendSession(c, j)
+		s.pacer = NewPacer(2, nil)
+		entered := make(chan struct{})
+		s.cfg.SendGuard = func(_ context.Context, template uint16, _ uint64) bool {
+			if template == TemplateOrderCancelRequest {
+				close(entered)
+				<-s.closing
+			}
+			return true
+		}
+		closed := make(chan error, 1)
+		go func() {
+			<-entered
+			closed <- s.Terminate(t.Context())
+		}()
+		cancel := OrderCancelRequest{ClOrdID: 2}
+		n, err := s.SendTracked(t.Context(), NewOrderSingle{ClOrdID: 1}, cancel)
+		synctest.Wait()
+		if n != 0 || err != ErrClosing || s.pacer.InFlight() != 0 {
+			t.Error("prepared batch", n, err, s.pacer.InFlight())
+		}
+		if err := s.TrySend(cancel); err != ErrClosing {
+			t.Error("late cancellation", err)
+		}
+		s.fail(nil)
+		if err := <-closed; err != nil {
+			t.Fatal(err)
+		}
+		want := Terminate{Code: TerminationFinished}.Append(nil)
+		stats, err := j.Status()
+		if !bytes.Equal(c.wire.Bytes(), want) || err != errJournalAborted || stats.Aborted != 2 || stats.Transmitted != 1 {
+			t.Fatal("wire or journal after Terminate", c.wire.Len(), stats, err)
+		}
+	})
+}
+
 func TestSendGuardAfterWriteLock(t *testing.T) {
 	c := new(recordConn)
 	s := sendSession(c, nil)

@@ -286,6 +286,9 @@ func (l *twimeLeg) close() error {
 }
 
 func (l *twimeLeg) notConnected() error {
+	if l.closing {
+		return l.sendErr(twime.ErrClosing)
+	}
 	return moex.NewError(moex.TransportTWIME, moex.ErrorKindInvalidRequest, "", "forts: TWIME not connected — call Client.Connect(ctx) before using Trading()", nil)
 }
 
@@ -415,6 +418,8 @@ func twimeExpireDate(yyyymmdd string) (uint64, error) {
 func (l *twimeLeg) sendErr(err error) error {
 	var be *twime.BudgetError
 	switch {
+	case errors.Is(err, twime.ErrClosing):
+		return moex.NewError(moex.TransportTWIME, moex.ErrorKindInvalidRequest, "Closing", "forts: TWIME not sent", err)
 	case errors.Is(err, twime.ErrSendRevoked):
 		return moex.NewError(moex.TransportTWIME, moex.ErrorKindInvalidRequest, "SendRevoked", "forts: TWIME not sent", err)
 	case errors.Is(err, twime.ErrJournalBlocked):

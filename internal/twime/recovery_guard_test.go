@@ -227,6 +227,41 @@ func TestRecoveryCannotTerminateAsSuccess(t *testing.T) {
 	}
 }
 
+func TestTerminateWakesRecoveryWaiter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g, cfg := recoveryPipe(t, 1)
+		g.SetNextSeq(2)
+		g.SetScript(func(_ *twimetest.Gateway, f twime.Frame) bool {
+			return f.Template() == twime.TemplateRetransmitRequest || f.Template() == twime.TemplateTerminate
+		})
+		s, _ := dialTest(t, g, cfg)
+		g.Expect(twime.TemplateEstablish, time.Second)
+		g.Expect(twime.TemplateRetransmitRequest, time.Second)
+		sent := make(chan error, 1)
+		go func() { sent <- s.Send(t.Context(), twime.OrderCancelRequest{ClOrdID: 1}) }()
+		synctest.Wait()
+		if !s.Recovering() || len(sent) != 0 {
+			t.Fatal("cancellation did not wait for recovery")
+		}
+		closed := make(chan error, 1)
+		go func() { closed <- s.Terminate(t.Context()) }()
+		g.Expect(twime.TemplateTerminate, time.Second)
+		synctest.Wait()
+		select {
+		case err := <-sent:
+			if err != twime.ErrClosing {
+				t.Error("pending cancellation", err)
+			}
+		default:
+			t.Error("cancellation still waiting for recovery")
+		}
+		g.Push(twime.Terminate{Code: twime.TerminationFinished})
+		if err := <-closed; !errors.Is(err, twime.ErrRecovery) || len(g.Inbound()) != 0 {
+			t.Fatal("incomplete recovery", err, len(g.Inbound()))
+		}
+	})
+}
+
 func TestRecoveryShort7019(t *testing.T) {
 	g, cfg := recoveryPipe(t, 1)
 	g.SetNextSeq(2)

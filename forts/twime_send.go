@@ -17,6 +17,9 @@ import (
 // Each trading frame, including a cancel or a retry, needs its own grant.
 type TWIMESendGuard = twime.SendGuard
 
+// ErrTWIMEClosing means the command was not sent because TWIME is closing.
+var ErrTWIMEClosing = twime.ErrClosing
+
 // ErrTWIMESendRevoked indicates that the local guard refused transmission.
 var ErrTWIMESendRevoked = twime.ErrSendRevoked
 

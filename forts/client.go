@@ -378,7 +378,7 @@ func (c *Client) session() (*fix.Session, error) {
 
 // twime returns the live TWIME leg, or nil when order entry goes over FIX.
 // When TWIME is configured but the session is not (or no longer) up, the
-// returned leg is a stub whose methods fail with "not connected".
+// returned stub distinguishes a closing session from a disconnected one.
 func (c *Client) twime() *twimeLeg {
 	if !c.cfg.TWIME.Enabled() {
 		return nil
@@ -386,7 +386,7 @@ func (c *Client) twime() *twimeLeg {
 	c.twimeMu.Lock()
 	defer c.twimeMu.Unlock()
 	if c.twimeLeg == nil || c.twimeLeg.closing {
-		return &twimeLeg{c: c}
+		return &twimeLeg{c: c, closing: c.twimeLeg != nil}
 	}
 	return c.twimeLeg
 }
