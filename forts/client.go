@@ -97,6 +97,7 @@ type Client struct {
 	engines            map[int32]*orderbook.Engine
 	symbolToSecurityID map[string]int32
 	securityIDToSymbol map[int32]securityNames
+	pendingInstrument  *restoredInstrument // Until a directory confirms both names.
 
 	market  *MarketDataClient
 	trading *TradingClient
@@ -262,7 +263,24 @@ func (c *Client) forgetSecurityLocked(id int32) {
 func (c *Client) symbolFor(securityID int32) string {
 	c.simbaMu.Lock()
 	defer c.simbaMu.Unlock()
+	// A reply without local request terms takes its name from this cache.
+	// A later directory change must not move it during the owner's callback.
+	c.freezePositionKeyLocked(securityID)
 	return c.securityIDToSymbol[securityID].symbol
+}
+
+// Caller holds simbaMu through the position read or write so recovery
+// cannot move the entry between resolving its name and using it.
+func (c *Client) positionKeyLocked(symbol string) string {
+	// Both lines may have completed since SetFuturesDirectory.
+	if c.pendingInstrument != nil {
+		c.bindRestoredLocked(c.trading.futures.Load())
+	}
+	if id, ok := c.symbolToSecurityID[symbol]; ok {
+		names := c.securityIDToSymbol[id]
+		return names.symbol
+	}
+	return symbol
 }
 
 // Connect dials the order-entry session used by Trading(): TWIME

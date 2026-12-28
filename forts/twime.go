@@ -339,6 +339,10 @@ func (c *Client) cachedSecurityID(ctx context.Context, symbol string, mass bool)
 		return 0, false, moex.NewError(moex.TransportTWIME, moex.ErrorKindInvalidRequest, "", "forts: Symbol is required", nil)
 	}
 	c.simbaMu.Lock()
+	if c.trading.futures.Load() != nil {
+		c.simbaMu.Unlock()
+		return 0, false, moex.NewError(moex.TransportTWIME, moex.ErrorKindInvalidRequest, "", "forts: futures directory changed", ErrDefinitionMismatch)
+	}
 	id, ok := c.symbolToSecurityID[symbol]
 	names := c.securityIDToSymbol[id]
 	c.simbaMu.Unlock()
@@ -1207,7 +1211,7 @@ func (l *twimeLeg) validateFill(a *TWIMEApplication, reply *twimeReply) error {
 			return fmt.Errorf("%w: execution conflicts with client ID", ErrTWIMEApply)
 		}
 	}
-	fill.symbol = p.symbol
+	fill.symbol, fill.alias = p.symbol, p.alias
 	if o := c.openOrders[key.order]; o != nil {
 		if o.Side == "" {
 			// A replacement ACK has no side. Use the successor's binding
@@ -1231,17 +1235,21 @@ func (l *twimeLeg) validateFill(a *TWIMEApplication, reply *twimeReply) error {
 		if state.quantityKnown && reported+qty+left > o.Quantity {
 			return fmt.Errorf("%w: execution exceeds order quantity", ErrTWIMEApply)
 		}
-		fill.symbol = o.Symbol
+		fill.symbol, fill.alias = o.Symbol, state.alias
 	}
+	c.simbaMu.Lock()
+	defer c.simbaMu.Unlock()
 	if fill.symbol == "" {
-		fill.symbol = c.symbolFor(key.security)
+		c.freezePositionKeyLocked(key.security)
+		fill.symbol = c.securityIDToSymbol[key.security].symbol
 	}
 	if fill.symbol == "" {
 		return fmt.Errorf("%w: unknown execution instrument", ErrTWIMEApply)
 	}
+	names := c.fillPositionNamesLocked(fill)
 	c.positions.mu.Lock()
 	defer c.positions.mu.Unlock()
-	if !c.positions.canFillLocked(fill.symbol, side, qty) {
+	if !c.positions.canFillLocked(names.symbol, side, qty) {
 		return fmt.Errorf("%w: position overflow", ErrTWIMEApply)
 	}
 	return nil
@@ -1395,10 +1403,35 @@ type twimeFillValue struct {
 }
 
 type twimeFill struct {
-	key       twimeFillKey
-	value     twimeFillValue
-	timestamp uint64
-	symbol    string
+	key           twimeFillKey
+	value         twimeFillValue
+	timestamp     uint64
+	symbol, alias string
+}
+
+// Keep the original order identity for replay. Only a confirmed alias
+// of the same SecurityID can redirect its fills to a different position.
+// Caller holds simbaMu through the position check or commit.
+func (c *Client) fillPositionNamesLocked(fill *twimeFill) securityNames {
+	names := c.securityIDToSymbol[fill.key.security]
+	if names.alias != "" && names.matches(fill.symbol) {
+		return names
+	}
+	// Either order can fill before the directory order's ACK or after
+	// its caller timed out. Do not rely on CreateOrder publishing first.
+	id := fill.key.security
+	if source := c.trading.futures.Load(); source != nil && names.alias == "" && names.symbol != "" &&
+		(names.symbol == fill.symbol || names.symbol == fill.alias) {
+		confirmed, generation, ok := source.positionNames(fill.key.session, id, fill.symbol)
+		if ok && confirmed.alias == names.symbol && source.current(id, generation) &&
+			c.futureMatchesLocked(source, confirmed.symbol, confirmed.alias, id, 0, true) {
+			return confirmed
+		}
+	}
+	if fill.alias != "" && names.symbol == fill.alias {
+		return names
+	}
+	return securityNames{symbol: fill.symbol}
 }
 
 func singleFill(r twime.ExecutionSingleReport) twimeFill {
@@ -1437,13 +1470,20 @@ func (l *twimeLeg) onFill(fill *twimeFill, pending twimePending) {
 	qty := int64(value.qty)
 	symbol := fill.symbol
 	l.c.openOrdersMu.Lock()
-	// The owner may have changed the initial position during its callback.
-	// Recheck under the position lock before recording any local effect.
-	if !l.c.positions.tryApplyFill(symbol, sideFromTWIME(value.side), qty, px, twimeMs(fill.timestamp)) {
+	// Either the binding or the initial position can change during Apply.
+	// Resolve and commit together before recording any other local effect.
+	l.c.simbaMu.Lock()
+	names := l.c.fillPositionNamesLocked(fill)
+	if !l.c.positions.tryApplyFill(names.symbol, sideFromTWIME(value.side), qty, px, twimeMs(fill.timestamp)) {
+		l.c.simbaMu.Unlock()
 		l.c.openOrdersMu.Unlock()
 		l.correlationFailure(clOrdKey(clOrdID))
 		return
 	}
+	if names.alias != "" && l.c.securityIDToSymbol[key.security] != names {
+		l.c.bindSecurityLocked(key.security, names)
+	}
+	l.c.simbaMu.Unlock()
 	if l.c.twimeFills == nil {
 		l.c.twimeFills = make(map[twimeFillKey]twimeFillValue)
 	}

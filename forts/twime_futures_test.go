@@ -708,7 +708,8 @@ func BenchmarkTWIMEAuthorizeTotal(b *testing.B) {
 	c.initTWIMERequestsLocked()
 	c.openOrders[410] = &types.OrderInfo{OrderID: 410, Quantity: 10, CumQty: 4, LeavesQty: 6}
 	c.twimeOrders[410] = twimeOrderState{quantityKnown: true, cumKnown: true}
-	req := twimePending{kind: twimeReqReplace, mode: twime.ReplaceModeFixStyleReplace, orderID: 410, qty: 8}
+	req := twimePending{kind: twimeReqReplace, mode: twime.ReplaceModeFixStyleReplace, orderID: 410, qty: 8,
+		securityID: twSecurityID, symbol: twSymbol}
 	ctx := b.Context()
 	b.ReportAllocs()
 	for b.Loop() {

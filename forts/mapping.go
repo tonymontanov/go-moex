@@ -82,6 +82,35 @@ type orderParams struct {
 	observed              bool
 }
 
+// The primary exchange symbol is the accounting key. Only an exchange
+// alias can identify the same contract under a second name.
+func (f *Future) positionKey() securityNames {
+	in := &f.A.Instrument
+	names := securityNames{symbol: in.Symbol}
+	if in.SecurityAltIDSource == '8' {
+		names.alias = in.SecurityAltID
+	}
+	return names
+}
+
+func (names securityNames) matches(symbol string) bool {
+	return symbol != "" && (symbol == names.symbol || symbol == names.alias)
+}
+
+// Recovery and book subscriptions need the same unambiguous exchange
+// names as order entry, without validating order terms or repairing IDs.
+func (source *orderDirectory) positionNames(session, id int32, symbol string) (securityNames, uint64, bool) {
+	if source.directory == nil || source.session != session || source.maxAge <= 0 {
+		return securityNames{}, 0, false
+	}
+	f, err := source.directory.Lookup(session, id, time.Now(), source.maxAge, nil)
+	names := f.positionKey()
+	if err != nil || !names.matches(symbol) || source.checkPositionKey(&f) != nil {
+		return securityNames{}, 0, false
+	}
+	return names, f.Generation, true
+}
+
 func (tc *TradingClient) orderParams(ctx context.Context, symbol string, expected int32, price decimal.Decimal, quantity int64, replace bool) (orderParams, error) {
 	transport := tc.c.orderEntryTransport()
 	m, ok := mantissaFromDecimal(price)
@@ -129,8 +158,7 @@ func (tc *TradingClient) resolveInstrument(ctx context.Context, params orderPara
 	var err error
 	if expected != 0 {
 		future, err = source.directory.Lookup(source.session, expected, time.Now(), source.maxAge, nil)
-		in := &future.A.Instrument
-		if err == nil && (symbol == "" || (symbol != in.Symbol && (in.SecurityAltIDSource != '8' || symbol != in.SecurityAltID))) {
+		if err == nil && !future.positionKey().matches(symbol) {
 			err = ErrDefinitionMismatch
 		}
 	} else {
@@ -153,10 +181,8 @@ func (tc *TradingClient) resolveInstrument(ctx context.Context, params orderPara
 			return orderParams{}, moex.NewError(transport, moex.ErrorKindInvalidRequest, "", "forts: unconfirmed position symbol", err)
 		}
 	}
-	params.symbol = in.Symbol
-	if in.SecurityAltIDSource == '8' {
-		params.alias = in.SecurityAltID
-	}
+	names := future.positionKey()
+	params.symbol, params.alias = names.symbol, names.alias
 	params.securityID, params.sessionID = in.SecurityID, source.session
 	params.source, params.generation = source, future.Generation
 	if transport == moex.TransportTWIME && !tc.c.checkFuture(symbol, &params, kind) {
@@ -165,12 +191,15 @@ func (tc *TradingClient) resolveInstrument(ctx context.Context, params orderPara
 	return params, nil
 }
 
-// Resolution is read-only. Only a new or replacement order through a
-// confirmed alias may repair the specific stale primary ID seen here.
+// Finish a deferred recovery before an order captures its name. Only a
+// confirmed submission may repair a stale primary ID.
 func (c *Client) checkFuture(requested string, p *orderParams, kind twimeReqKind) bool {
 	c.simbaMu.Lock()
 	defer c.simbaMu.Unlock()
 	order := kind == twimeReqNew || kind == twimeReqReplace
+	if r := c.pendingInstrument; r != nil && r.security == p.securityID {
+		c.bindRestoredLocked(p.source)
+	}
 	if kind == twimeReqCancel && p.alias != "" {
 		// A late execution can use the order created by an external cancel
 		// ACK. Keep the existing accounting name on that order as well.
@@ -262,15 +291,16 @@ func (source *orderDirectory) checkPositionKey(f *Future) error {
 	if !d.complete || d.lines[0].generation != f.Generation {
 		return ErrDirectoryIncomplete
 	}
-	id, err := d.symbolIDLocked(in.Symbol)
+	names := f.positionKey()
+	id, err := d.symbolIDLocked(names.symbol)
 	if err != nil {
 		return err
 	}
 	if id != in.SecurityID {
 		return ErrDefinitionMismatch
 	}
-	if in.SecurityAltIDSource == '8' && in.SecurityAltID != "" {
-		aliasID, err := d.symbolIDLocked(in.SecurityAltID)
+	if names.alias != "" {
+		aliasID, err := d.symbolIDLocked(names.alias)
 		if err != nil {
 			return err
 		}

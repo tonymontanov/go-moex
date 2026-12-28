@@ -50,38 +50,65 @@ func (c *Client) TWIMEUncertainIDs() []uint64 {
 
 // Only cancellations may proceed after a conflict. Check both before
 // consuming an external permit and after the callback returns.
-func (p *twimePending) canWrite(c *Client) bool {
+func (p *twimePending) canWrite(c *Client, authorize bool) bool {
+	if p.authorized {
+		return false
+	}
 	switch p.kind {
 	case twimeReqNew, twimeReqReplace:
-		return !p.authorized && !c.TWIMEFillConflict() && ((p.source == nil && !p.observed) || p.targetCurrent(c))
+		if c.TWIMEFillConflict() {
+			return false
+		}
 	case twimeReqCancel:
-		return !p.authorized && (!p.externalCancel || p.targetCurrent(c))
+		if !p.externalCancel {
+			return true
+		}
 	case twimeReqMassCancel:
-		return !p.authorized && (p.symbol == "" || p.targetCurrent(c))
+		if p.symbol == "" {
+			return true
+		}
 	default:
 		return false
 	}
+	return p.targetCurrent(c, authorize)
 }
 
 // Recovery and pacing can outlive a binding. Recheck the same immutable
 // generation by ID at authorization without scanning the directory or
 // substituting a new target for the already encoded frame.
-func (p *twimePending) targetCurrent(c *Client) bool {
+func (p *twimePending) targetCurrent(c *Client, authorize bool) bool {
 	if p.source != nil && !p.source.current(p.securityID, p.generation) {
 		return false
 	}
 	c.simbaMu.Lock()
 	defer c.simbaMu.Unlock()
-	if p.source != nil {
+	switch {
+	case p.source != nil:
 		order := p.kind == twimeReqNew || p.kind == twimeReqReplace
-		return c.futureMatchesLocked(p.source, p.symbol, p.alias, p.securityID, p.repairID, order)
+		if !c.futureMatchesLocked(p.source, p.symbol, p.alias, p.securityID, p.repairID, order) {
+			return false
+		}
+	case p.observed:
+		if !c.observationMatchesLocked(p.symbol, p.securityID) {
+			return false
+		}
+	default:
+		names := c.securityIDToSymbol[p.securityID]
+		if c.trading.futures.Load() != nil || (p.kind == twimeReqMassCancel && !names.seeded) ||
+			names.symbol != p.symbol || c.symbolToSecurityID[p.symbol] != p.securityID {
+			return false
+		}
 	}
-	if p.observed {
-		return c.observationMatchesLocked(p.symbol, p.securityID)
+	// Reserve the key across Write. A zero-byte failure must release it.
+	if authorize && p.kind != twimeReqMassCancel {
+		if r := c.pendingInstrument; r != nil && r.security == p.securityID {
+			if r.symbol != p.symbol {
+				return false
+			}
+			r.writes++
+		}
 	}
-	names := c.securityIDToSymbol[p.securityID]
-	return c.trading.futures.Load() == nil && (p.externalCancel || names.seeded) &&
-		names.symbol == p.symbol && c.symbolToSecurityID[p.symbol] == p.securityID
+	return true
 }
 
 // A refreshed directory and cache can agree with each other but conflict
@@ -144,11 +171,11 @@ func (c *Client) checkTWIMEWrite(template uint16, id uint64, authorize bool) boo
 	if p.externalCancel && (template != twime.TemplateOrderCancelRequest || c.openOrders[p.orderID] != nil) {
 		return false
 	}
-	if !p.canWrite(c) {
-		return false
-	}
 	if p.kind == twimeReqReplace && p.mode == twime.ReplaceModeFixStyleReplace &&
 		(template != twime.TemplateOrderReplaceRequest || !c.twimeOrders[p.orderID].canSetTotal(c.openOrders[p.orderID])) {
+		return false
+	}
+	if !p.canWrite(c, authorize) {
 		return false
 	}
 	if authorize {
@@ -174,11 +201,12 @@ func reservedTWIMERequest() error {
 }
 
 type twimeRequest[T any] struct {
-	leg  *twimeLeg
-	corr *correlator[T]
-	id   uint64
-	key  string
-	ch   chan result[T]
+	leg       *twimeLeg
+	corr      *correlator[T]
+	id        uint64
+	key       string
+	ch        chan result[T]
+	restoreID int32
 }
 
 // Register only after claiming an ID across all request kinds and legs.
@@ -208,8 +236,12 @@ func reserveTWIMERequest[T any](l *twimeLeg, corr *correlator[T], requested stri
 		c.twimeRequests[id] = struct{}{}
 		c.twimeIntents[id] = p
 		ch := corr.Register(key)
+		var restoreID int32
+		if c.twimeRestored && (p.kind == twimeReqNew || p.kind == twimeReqReplace || p.externalCancel) {
+			restoreID = p.securityID
+		}
 		c.twimeRequestsMu.Unlock()
-		return twimeRequest[T]{leg: l, corr: corr, id: id, key: key, ch: ch}, nil
+		return twimeRequest[T]{leg: l, corr: corr, id: id, key: key, ch: ch, restoreID: restoreID}, nil
 	}
 }
 
@@ -218,6 +250,9 @@ func (r twimeRequest[T]) send(ctx context.Context, msg twime.Marshaler) (T, erro
 	c := r.leg.c
 	var result T
 	n, err := r.leg.sess.SendTracked(ctx, msg)
+	if r.restoreID != 0 && n != 0 {
+		c.finishPositionWrite(r.restoreID, true)
+	}
 	unknown := n != 0
 	if err != nil {
 		r.corr.Resolve(r.key, zero, nil)
@@ -240,6 +275,9 @@ func (r twimeRequest[T]) send(ctx context.Context, msg twime.Marshaler) (T, erro
 			// A historical response claimed this ID before authorization.
 			err = reservedTWIMERequest()
 		} else {
+			if r.restoreID != 0 && c.twimeIntents[id].authorized {
+				c.finishPositionWrite(r.restoreID, false)
+			}
 			delete(c.twimeRequests, id)
 			delete(c.twimeIntents, id)
 		}
@@ -248,4 +286,14 @@ func (r twimeRequest[T]) send(ctx context.Context, msg twime.Marshaler) (T, erro
 	}
 	c.twimeRequestsMu.Unlock()
 	return result, err
+}
+
+func (c *Client) finishPositionWrite(id int32, sent bool) {
+	c.simbaMu.Lock()
+	defer c.simbaMu.Unlock()
+	if r := c.pendingInstrument; r != nil && r.security == id {
+		r.writes--
+		r.frozen = r.frozen || sent
+		c.bindRestoredLocked(c.trading.futures.Load())
+	}
 }

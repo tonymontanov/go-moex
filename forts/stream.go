@@ -154,6 +154,33 @@ func (mc *MarketDataClient) lookupSecurityID(ctx context.Context, symbol string,
 	return found, nil
 }
 
+// Preserve custom labels. Only a confirmed name of this exact instrument
+// can be replaced by its primary symbol.
+func (mc *MarketDataClient) bookSymbol(securityID int32, label string) string {
+	c := mc.c
+	c.simbaMu.Lock()
+	defer c.simbaMu.Unlock()
+	if source := c.trading.futures.Load(); source != nil {
+		if r := c.pendingInstrument; r != nil && r.security == securityID {
+			c.bindRestoredLocked(source)
+			if c.pendingInstrument != nil {
+				return label
+			}
+		}
+		// The cache does not prove uniqueness in the current generation.
+		confirmed, generation, ok := source.positionNames(source.session, securityID, label)
+		if !ok || !source.current(securityID, generation) ||
+			!c.futureMatchesLocked(source, confirmed.symbol, confirmed.alias, securityID, 0, true) {
+			return label
+		}
+		return confirmed.symbol
+	}
+	if names := c.securityIDToSymbol[securityID]; names.alias != "" && names.matches(label) {
+		return names.symbol
+	}
+	return label
+}
+
 // WatchOrderBook maintains the book of securityID (snapshot-synchronised
 // via BookSession) and streams depth-limited updates until ctx is
 // canceled. depth <= 0 streams the full book on every change. The channel
@@ -165,7 +192,7 @@ func (mc *MarketDataClient) WatchOrderBook(ctx context.Context, securityID int32
 		return nil, moex.NewError(moex.TransportSIMBA, moex.ErrorKindInvalidRequest, "", "forts: Config.SIMBA.IncrementalGroupA and SnapshotGroupA are not set — market data requires exchange colocation, see docs/handoff.md", nil)
 	}
 
-	var stream = newBookStream(symbolLabel, depth)
+	var stream = newBookStream(mc.bookSymbol(securityID, symbolLabel), depth)
 	var session = mc.NewBookSession(stream.onBook, stream.onState)
 	session.Subscribe(securityID)
 

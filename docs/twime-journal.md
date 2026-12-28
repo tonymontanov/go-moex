@@ -235,6 +235,14 @@ be restored, even when it happens to contain every reply.
 3. Configure the matching trading client, guarded journal, security mapping,
    send guard and any managed application callback before restore. Call
    `client.RestoreTWIMEExecutions(history, symbol, session)` on the fresh client.
+   When using a futures directory, install it before restore and book
+   subscription. It must confirm the session, security ID and unique exchange
+   names. The checkpoint may use the exchange alias. The restored position,
+   book updates labelled with either exchange name and subsequent fills use
+   the primary symbol. Both names work with `GetSymbolPosition`.
+   Installing the directory later can migrate an untouched restored position
+   until an order or execution has bound its name. Manually seeded positions
+   require separate reconciliation.
    Only a successful checkpoint restore installs the opening position plus
    unique subsequent fills and sets the resume point to `history.Next`.
    Realized P&L covers the replay interval. The legacy full-history operation

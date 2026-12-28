@@ -11,6 +11,7 @@ import (
 	"github.com/shopspring/decimal"
 
 	moex "github.com/tonymontanov/go-moex"
+	"github.com/tonymontanov/go-moex/forts/types"
 	"github.com/tonymontanov/go-moex/internal/twime"
 )
 
@@ -169,9 +170,64 @@ func (h TWIMEHistory) validRecovery() bool {
 	return h.First == h.ConfirmedNext && h.First == p.checkpoint.ConfirmedNext
 }
 
+// A directory may be installed between restore and the first order or fill.
+// Only the original restored entry is eligible for migration.
+type restoredInstrument struct {
+	session, security int32
+	symbol            string
+	position          *types.PositionInfo
+	writes            int // Authorized writes with no byte count yet.
+	frozen            bool
+}
+
+// Never migrate after a request or reply has captured the old name.
+// Retry once if the directory was still collecting during installation.
+func (c *Client) freezePositionKeyLocked(id int32) {
+	if r := c.pendingInstrument; r != nil && r.security == id && !r.frozen {
+		c.bindRestoredLocked(c.trading.futures.Load())
+		r.frozen = true
+	}
+}
+
+// Caller holds simbaMu. Once an order has captured the old name, register
+// the second name without moving the position out from under that order.
+func (c *Client) bindRestoredLocked(source *orderDirectory) {
+	r := c.pendingInstrument
+	if r == nil || source == nil || r.writes != 0 {
+		return
+	}
+	names, generation, ok := source.positionNames(r.session, r.security, r.symbol)
+	if !ok || !source.current(r.security, generation) ||
+		!c.futureMatchesLocked(source, names.symbol, names.alias, r.security, 0, false) {
+		return
+	}
+	c.positions.mu.Lock()
+	defer c.positions.mu.Unlock()
+	positions := c.positions.positions
+	if positions[r.symbol] != r.position || (names.alias != "" && names.alias != r.symbol && positions[names.alias] != nil) {
+		return
+	}
+	if names.symbol != r.symbol {
+		if positions[names.symbol] != nil {
+			return
+		}
+		if r.frozen {
+			names.symbol, names.alias = names.alias, names.symbol
+		} else if r.position != nil {
+			delete(positions, r.symbol)
+			r.position.Symbol = names.symbol
+			positions[names.symbol] = r.position
+		}
+	}
+	c.bindSecurityLocked(r.security, names)
+	c.pendingInstrument = nil
+}
+
 // RestoreTWIMEExecutions installs a verified checkpoint and its reconciled
 // suffix, or the legacy full history with zero opening position. It does
 // not create open orders or notify subscribers. Install TWIMEApply first.
+// A configured futures directory must confirm the instrument and session.
+// Both exchange names then refer to the primary symbol's position.
 func (c *Client) RestoreTWIMEExecutions(h TWIMEHistory, symbol string, session int32) error {
 	invalid := errInvalidHistory
 	cfg := c.cfg.TWIME
@@ -181,12 +237,24 @@ func (c *Client) RestoreTWIMEExecutions(h TWIMEHistory, symbol string, session i
 		sha256.Sum256([]byte(cfg.Credentials)) != p.login || session <= 0 || session == twime.NullInt32 || symbol == "" {
 		return invalid
 	}
+	cp := p.checkpoint
+	source := c.trading.futures.Load()
 	security, ok := c.SecurityIDFor(symbol)
-	if !ok || security <= 0 || security == twime.NullInt32 {
+	if !ok && source != nil && cp != nil {
+		security = cp.SecurityID
+	}
+	if !validTWIMEID(security) || cp != nil && (session != cp.Session || security != cp.SecurityID || cfg.Account != cp.Account) {
 		return invalid
 	}
-	cp := p.checkpoint
-	if cp != nil && (session != cp.Session || symbol != cp.Symbol || security != cp.SecurityID || cfg.Account != cp.Account) {
+	names := securityNames{symbol: symbol}
+	var generation uint64
+	if source != nil {
+		names, generation, ok = source.positionNames(session, security, symbol)
+		if !ok {
+			return invalid
+		}
+	}
+	if cp != nil && !names.matches(cp.Symbol) {
 		return invalid
 	}
 	rows, ok := p.raw.SingleExecutions()
@@ -240,7 +308,7 @@ func (c *Client) RestoreTWIMEExecutions(h TWIMEHistory, symbol string, session i
 	fills := make(map[twimeFillKey]twimeFillValue)
 	positions := newPositionTracker()
 	if cp != nil {
-		positions.Seed(symbol, cp.Quantity, cp.AvgEntryPrice)
+		positions.Seed(names.symbol, cp.Quantity, cp.AvgEntryPrice)
 		for _, r := range cp.Fills {
 			if _, canceled := cancels[r.ClOrdID]; canceled || !validHistoryFill(r) || r.TradingSessionID != session || r.SecurityID != security {
 				return invalid
@@ -268,7 +336,7 @@ func (c *Client) RestoreTWIMEExecutions(h TWIMEHistory, symbol string, session i
 			continue
 		}
 		fills[k] = v
-		if !positions.tryApplyFill(symbol, sideFromTWIME(r.Side), int64(r.LastQty), decimalFromSIMBAMantissa(r.LastPx), twimeMs(r.Timestamp)) {
+		if !positions.tryApplyFill(names.symbol, sideFromTWIME(r.Side), int64(r.LastQty), decimalFromSIMBAMantissa(r.LastPx), twimeMs(r.Timestamp)) {
 			return invalid
 		}
 	}
@@ -284,7 +352,11 @@ func (c *Client) RestoreTWIMEExecutions(h TWIMEHistory, symbol string, session i
 	defer c.twimeRequestsMu.Unlock()
 	c.simbaMu.Lock()
 	defer c.simbaMu.Unlock()
-	if c.symbolToSecurityID[symbol] != security || c.securityIDToSymbol[security].symbol != symbol {
+	if source == nil {
+		if c.trading.futures.Load() != nil || c.symbolToSecurityID[symbol] != security || c.securityIDToSymbol[security].symbol != symbol {
+			return invalid
+		}
+	} else if !source.current(security, generation) || !c.futureMatchesLocked(source, names.symbol, names.alias, security, 0, false) {
 		return invalid
 	}
 	c.positions.mu.Lock()
@@ -314,6 +386,11 @@ func (c *Client) RestoreTWIMEExecutions(h TWIMEHistory, symbol string, session i
 	c.twimeCancels = cancels
 	c.twimeReplacements = replacements
 	c.twimeFills = fills
+	if source != nil {
+		c.bindSecurityLocked(security, names)
+	} else {
+		c.pendingInstrument = &restoredInstrument{session: session, security: security, symbol: symbol, position: positions.positions[symbol]}
+	}
 	c.positions.positions = positions.positions
 	c.twimeRestored = true
 	if cp != nil {
