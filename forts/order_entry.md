@@ -31,8 +31,9 @@ the symbol mapping changes.
 
 During recovery without the original request, Quantity is a lower bound
 derived from reported executions and remaining contracts. For an external
-replacement without a known Side, the first validated execution of the
-replacement establishes its side.
+replacement without a known Side, the first execution or late original
+acknowledgement accepted by the client establishes the side of the entire
+replacement chain. A conflicting side fails validation before TWIMEApply.
 
 ## TWIME replacement quantities
 
@@ -58,7 +59,8 @@ while the previous order still has fills awaiting prices.
 Mode 3 also requires a tracked order with a complete execution chain.
 A late acknowledgement cannot increase the remainder reported by an
 execution on that order. A gap between reported fills and the observed
-remainder blocks mode 3 until the missing execution is accounted for.
+remainder on any order in the chain blocks mode 3 until the missing
+execution is accounted for.
 The SDK rechecks these conditions at write authorization, including
 after a configured send guard returns. A failed check at this boundary
 returns ErrTWIMESendRevoked without transmitting the request.
@@ -67,7 +69,10 @@ For an order of ten with four filled, mode 1 with eight leaves eight
 working. Mode 3 with eight leaves four. After one further fill the latter
 order has Quantity 8, CumQty 5 and LeavesQty 3. Only distinct executions
 change the position. A replacement reply can already reflect an immediate
-fill whose execution price will arrive later.
+fill whose execution price will arrive later. A late execution on a
+replaced order updates its successors without counting that match twice.
+The client rejects an execution that would exceed a known total after
+subtracting the quantity confirmed as canceled.
 
 The local model treats OrderQty in a 7018 as the successor's remainder.
 When the target is already reached, it returns an addressed 7017 for the
