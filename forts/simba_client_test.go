@@ -176,6 +176,126 @@ func TestSIMBAClientRejectsReplayBeforeApply(t *testing.T) {
 	}
 }
 
+func TestSIMBAClientRecoverRejectedUpdate(t *testing.T) {
+	zeroSize := func(raw []byte) { clear(raw[52:60]) }
+	for _, tc := range []struct {
+		name   string
+		change func([]byte)
+		reason string
+		udp    bool
+	}{
+		{"zero_size", zeroSize, "feed_loss", false},
+		{"zero_size_udp_first", zeroSize, "feed_loss", true},
+		{"unknown_change", func(raw []byte) { raw[84] = byte(simba.MDUpdateActionChange) }, "invalid_update", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var c *SIMBAClient
+			replay := func(ctx context.Context, first, last uint32) ([2][][]byte, error) {
+				pair := independentPair(first, last)
+				for _, packets := range pair {
+					tc.change(packets[1])
+				}
+				if tc.udp {
+					deliverClient(t, c, SIMBAOrderLog, pair[0][1])
+				}
+				return pair, nil
+			}
+			c = seededClient(t, SIMBAClientConfig{Offline: true, Replay: replay})
+			deliverClient(t, c, SIMBAOrderLog, clientUpdate(13))
+			err := c.Recover(t.Context())
+			at := time.Unix(0, 200)
+			v, st := c.Snapshot(42, at), c.Stats()
+			if err == nil || v.Valid || v.HasBid || v.HasAsk || v.Reason != tc.reason || st.ReplayFailures != 1 || st.ReplayedPackets != 0 {
+				t.Fatalf("Recover=%v view=%+v stats=%s", err, v, st)
+			}
+			deliverClient(t, c, SIMBAOrdersSnapshot, clientSnapshot(2, 13, 3))
+			if v := c.Snapshot(42, at); !v.Valid || v.RptSeq != 3 || v.Generation != 2 {
+				t.Fatal(v)
+			}
+		})
+	}
+}
+
+// Packets 12–14 share one transaction that ends beyond the UDP boundary at 13.
+func clientFragment(seq uint32) []byte {
+	raw := clientUpdate(seq)
+	binary.LittleEndian.PutUint64(raw[16:], 119)
+	if seq < 14 {
+		binary.LittleEndian.PutUint16(raw[6:], simba.FlagIncrementalPacket)
+		binary.LittleEndian.PutUint64(raw[60:], 1) // No EndOfTransaction yet.
+	}
+	return raw
+}
+
+func TestSIMBAClientRecoverRejectedFragment(t *testing.T) {
+	replay := func(ctx context.Context, first, last uint32) ([2][][]byte, error) {
+		pair := independentPair(first, last)
+		for _, packets := range pair {
+			packets[1], packets[2] = clientFragment(12), clientFragment(13)
+			packets[1][84] = byte(simba.MDUpdateActionChange) // Unknown order at commit.
+		}
+		return pair, nil
+	}
+	badTail := clientFragment(14)
+	binary.LittleEndian.PutUint16(badTail[28:], 51) // Block exceeds the datagram.
+	for _, tc := range []struct {
+		tail    []byte
+		reason  string
+		unknown uint64
+	}{
+		{clientFragment(14), "invalid_update", 1},
+		{badTail, "feed_loss", 0},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			c := seededClient(t, SIMBAClientConfig{Offline: true, Replay: replay})
+			deliverClient(t, c, SIMBAOrderLog, clientFragment(13))
+			deliverClient(t, c, SIMBAOrderLog, tc.tail)
+			err := c.Recover(t.Context())
+			v, st := c.Snapshot(42, time.Unix(0, 200)), c.Stats()
+			if err == nil || v.Valid || v.Reason != tc.reason || st.UnknownOrders != tc.unknown || st.ReplayFailures != 1 || st.ReplayedPackets != 0 {
+				t.Fatalf("Recover=%v view=%+v stats=%s", err, v, st)
+			}
+		})
+	}
+}
+
+func TestSIMBAClientRecoverCorruptUDPHeader(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		channel  SIMBAChannel
+		packet   []byte
+		failures uint64
+	}{
+		{"incremental", SIMBAOrderLog, clientFragment(14), 1},
+		{"snapshot", SIMBAOrdersSnapshot, clientSnapshot(2, 14, 4), 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var c *SIMBAClient
+			replay := func(ctx context.Context, first, last uint32) ([2][][]byte, error) {
+				pair := independentPair(first, last)
+				for _, packets := range pair {
+					packets[1], packets[2] = clientFragment(12), clientFragment(13)
+				}
+				// The second leg fills the gap and drains 13 while Replay is in flight.
+				if err := c.HandlePacket(SIMBAPacket{Channel: SIMBAOrderLog, Line: 'B', Data: clientFragment(12)}); err != nil {
+					t.Fatal(err)
+				}
+				binary.LittleEndian.PutUint16(tc.packet[4:], 0) // Invalid MsgSize.
+				deliverClient(t, c, tc.channel, tc.packet)
+				return pair, nil
+			}
+			c = seededClient(t, SIMBAClientConfig{Offline: true, Replay: replay})
+			deliverClient(t, c, SIMBAOrderLog, clientFragment(13))
+			err := c.Recover(t.Context())
+			v, st := c.Snapshot(42, time.Unix(0, 200)), c.Stats()
+			if (err != nil) != (tc.failures != 0) || v.Valid || v.Packet != 13 || v.Reason != "feed_loss" ||
+				st.ParseErrors != 1 || st.ReplayFailures != tc.failures || st.ReplayedPackets != 0 {
+				t.Fatalf("Recover=%v view=%+v stats=%s", err, v, st)
+			}
+		})
+	}
+}
+
 func TestSIMBAClientReplayConcurrentUDP(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		started, release := make(chan struct{}), make(chan struct{})
