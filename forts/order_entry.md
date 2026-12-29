@@ -74,6 +74,15 @@ replaced order updates its successors without counting that match twice.
 The client rejects an execution that would exceed a known total after
 subtracting the quantity confirmed as canceled.
 
+An execution carrying the replacement ClOrdID can arrive before the
+replacement reply. It updates the position and binds a single successor
+to the predecessor. Later executions for that OrderID remain subject to
+the replacement limit even if they omit ClOrdID. Until the reply, the
+successor shows only its own fills and cannot be replaced again.
+The matching reply closes the predecessor, combines both orders' fills
+and average prices, and completes ModifyOrder. It cannot increase the
+observed remainder or contradict a confirmed cancellation of the successor.
+
 The local model treats OrderQty in a 7018 as the successor's remainder.
 When the target is already reached, it returns an addressed 7017 for the
 old order. ModifyOrder then returns that order with Canceled status,
