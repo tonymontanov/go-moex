@@ -233,7 +233,12 @@ be restored, even when it happens to contain every reply.
    trading session, account, symbol and security ID. Supply the signed opening
    quantity and average entry price at the boundary, plus the unique 7019
    reports already included for this session. A flat position has a zero
-   average price. Retain the old checkpoint until the replacement is durable.
+   average price. Save each confirmed mass cancellation in
+   `MassCancelOrders` (7017, unique by order ID) and each final reply in
+   `MassCancelSummaries` (7007, unique by request ID). Keep individual
+   replies even when the summary is still pending. Older checkpoints
+   without these records cannot identify copies of pre-checkpoint replies.
+   Retain the old checkpoint until the replacement is durable.
 2. Use a separate guarded journal and the designated test Recovery tunnel.
    Call `forts.ReadTWIMEHistoryFrom(ctx, cfg, serverNext, checkpoint, verify)`.
    The verifier must check the saved boundary and position against independent
@@ -241,7 +246,16 @@ be restored, even when it happens to contain every reply.
    against the owner's journal and confirm the resulting position. It receives
    owned copies, including system events and empty-book notifications.
    Verify account ownership independently and resolve the instrument of each
-   cancellation and replacement from the original order. For a `mass-cancel`
+   cancellation and replacement from the original order. For each
+   `mass-cancel-order`, set `event.MassCancelOrder.RequestID` from the
+   verified original request before returning. This lets a later 7007
+   account for the order after restore. Retain `*event.MassCancelOrder`
+   for the next checkpoint. The wire client ID may refer to the order or
+   the group, or be null. Use zero only for an unsolicited reply with no
+   associated request. Without this binding, a reply with the order's ID
+   or a null ID cannot establish the count for a later summary.
+   Verify the removed quantity against the remaining order
+   quantity and count distinct orders across the boundary. For a `mass-cancel`
    summary (7007), look up the original request by `ClientID` to establish
    the account, session and requested scope. The reply carries no session
    or instrument. Both fields remain zero. `TotalAffectedOrders` may be
