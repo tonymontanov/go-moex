@@ -123,7 +123,7 @@ func readTWIMEHistory(ctx context.Context, cfg moex.TWIMEConfig, expected uint64
 	}
 	tc := twime.Config{Addr: cfg.Addr, Credentials: cfg.Credentials, Journal: cfg.Journal,
 		KeepaliveInterval: cfg.KeepaliveInterval, DialTimeout: cfg.DialTimeout, EstablishTimeout: cfg.EstablishTimeout,
-		MaxRecoverMessages: cfg.MaxRecoverMessages, Dialer: dial}
+		RecoveryTimeout: cfg.RecoveryTimeout, MaxRecoverMessages: cfg.MaxRecoverMessages, Dialer: dial}
 	var raw twime.History
 	var err error
 	if checkpoint == nil {

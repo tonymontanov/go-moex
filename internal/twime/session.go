@@ -72,6 +72,9 @@ const (
 	// DefaultEstablishTimeout — wait for EstablishmentAck/Reject. Keep it
 	// below the gateway's own 10 s Establish deadline.
 	DefaultEstablishTimeout = 5 * time.Second
+	// DefaultRecoveryTimeout bounds each request through its retransmission
+	// header and each subsequent reply, independently of heartbeats.
+	DefaultRecoveryTimeout = 5 * time.Second
 	// MinReconnectInterval — the gateway rejects Establish and TCP
 	// connects that come sooner than one second after the previous one.
 	MinReconnectInterval = time.Second
@@ -98,7 +101,8 @@ var (
 	// progress (the spec forbids sending during recovery).
 	ErrRecovering = errors.New("twime: sequence recovery in progress")
 	// ErrRecovery — непрерывность ответов не подтверждена.
-	ErrRecovery = errors.New("twime: incomplete sequence recovery")
+	ErrRecovery        = errors.New("twime: incomplete sequence recovery")
+	errRecoveryTimeout = fmt.Errorf("%w: progress timeout", ErrRecovery)
 	// ErrBudgetMismatch means the bound budget cannot be used for this login or rate.
 	ErrBudgetMismatch = errors.New("twime: trading budget does not match login or rate")
 	// ErrCredentialsTooLong — Credentials exceeds String20.
@@ -186,6 +190,8 @@ type Config struct {
 	// DialTimeout / EstablishTimeout — see Default*.
 	DialTimeout      time.Duration
 	EstablishTimeout time.Duration
+	// RecoveryTimeout bounds inactivity during replay. Non-positive values use the default.
+	RecoveryTimeout time.Duration
 	// TradingRate — trading messages per second the login is allowed
 	// (30 per performance unit). Default DefaultTradingRate.
 	TradingRate int
@@ -225,6 +231,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.EstablishTimeout == 0 {
 		c.EstablishTimeout = DefaultEstablishTimeout
+	}
+	if c.RecoveryTimeout <= 0 {
+		c.RecoveryTimeout = DefaultRecoveryTimeout
 	}
 	if c.TradingRate <= 0 {
 		c.TradingRate = DefaultTradingRate
@@ -301,6 +310,8 @@ type Session struct {
 	pending      replayRange // still to deliver, independent of live progress
 	recRequest   RetransmitRequest
 	recRemaining uint32 // frames left in the current Retransmission block
+	recTimer     *time.Timer
+	recWriteCtx  context.Context // canceled only on recovery timeout
 	recovered    chan struct{}
 
 	terminateSent bool // under outcomeMu, distinguishes an early EOF from a clean shutdown
@@ -357,8 +368,12 @@ func Dial(ctx context.Context, cfg Config) (*Session, error) {
 	}
 	if err := conn.SetDeadline(time.Time{}); err != nil {
 		_ = conn.Close()
-		if s.recActive {
-			// The Ack still sets a lower bound for the next reconnect.
+		// The timeout callback may already have cleared recActive. The
+		// first request still pins the Ack for the next reconnect.
+		if s.recTimer != nil {
+			if !s.recTimer.Stop() {
+				err = errRecoveryTimeout
+			}
 			return nil, &RecoveryStartError{ServerNext: s.initialNext, cause: err}
 		}
 		return nil, err
@@ -508,13 +523,32 @@ func (s *Session) requestNextChunkLocked() error {
 		FromSeqNo: s.pending.first,
 		Count:     uint32(count),
 	}
-	// The caller ends the session after releasing recMu. ErrClosing only
-	// describes an unsent command, never orders awaiting a recovered reply.
-	err := s.writeControl(context.Background(), s.recRequest)
-	if errors.Is(err, ErrClosing) {
-		return ErrRecovery
+	// Wake a request queued on writeMu before fail waits for recMu.
+	// Closing the connection only interrupts an active socket write.
+	if s.recTimer == nil {
+		ctx, cancel := context.WithCancel(context.Background())
+		s.recWriteCtx = ctx
+		s.recTimer = time.AfterFunc(s.cfg.RecoveryTimeout, func() {
+			cancel()
+			s.fail(errRecoveryTimeout)
+		})
+	} else {
+		s.recTimer.Reset(s.cfg.RecoveryTimeout)
 	}
-	return err
+	if err := s.writeControl(s.recWriteCtx, s.recRequest); err != nil {
+		// Dial can return directly on failure. Disarm the timer unless
+		// its callback already interrupted the write.
+		if !s.recTimer.Stop() {
+			return errRecoveryTimeout
+		}
+		// ErrClosing only describes an unsent command, never orders
+		// awaiting a recovered reply.
+		if errors.Is(err, ErrClosing) {
+			return ErrRecovery
+		}
+		return err
+	}
+	return nil
 }
 
 func (s *Session) finishRecoveryLocked() {
@@ -1020,6 +1054,9 @@ func (s *Session) fail(err error) {
 		s.errMu.Unlock()
 		s.outcomeMu.Unlock()
 		if s.recActive {
+			if s.recTimer != nil {
+				s.recTimer.Stop()
+			}
 			s.recActive = false
 			close(s.recovered)
 		}
@@ -1161,6 +1198,11 @@ func (s *Session) deliver(f Frame) error {
 		return ErrClosed
 	default:
 	}
+	// If Stop loses to the timeout callback, fail owns shutdown. Never
+	// acknowledge a late reply or unblock senders in that case.
+	if f.Retransmitted && !s.recTimer.Stop() {
+		return errRecoveryTimeout
+	}
 	if f.SeqNo == s.progress.Applied+1 {
 		s.progress.Applied = f.SeqNo
 	}
@@ -1180,6 +1222,7 @@ func (s *Session) deliver(f Frame) error {
 	if s.recRemaining == 0 {
 		return s.requestNextChunkLocked()
 	}
+	s.recTimer.Reset(s.cfg.RecoveryTimeout)
 	return nil
 }
 
@@ -1223,10 +1266,14 @@ func (s *Session) onRetransmission(r Retransmission) error {
 	s.recMu.Lock()
 	defer s.recMu.Unlock()
 	q := s.recRequest
-	if !s.recActive || s.recRemaining != 0 || r.NextSeqNo != q.FromSeqNo || r.RequestTimestamp != q.Timestamp || r.Count != q.Count {
+	if !s.recActive || s.recTimer == nil || s.recRemaining != 0 || r.NextSeqNo != q.FromSeqNo || r.RequestTimestamp != q.Timestamp || r.Count != q.Count {
 		s.met.seqMismatch.Inc()
 		return fmt.Errorf("%w: unexpected retransmission header", ErrRecovery)
 	}
+	if !s.recTimer.Stop() {
+		return errRecoveryTimeout
+	}
+	s.recTimer.Reset(s.cfg.RecoveryTimeout)
 	s.recRemaining = r.Count
 	return nil
 }

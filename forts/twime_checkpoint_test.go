@@ -816,6 +816,53 @@ func TestTWIMEHistoryFullRecovery(t *testing.T) {
 	}
 }
 
+func TestTWIMERecoveryTimeout(t *testing.T) {
+	const timeout = 100 * time.Millisecond
+	ignoreRequest := func(_ *twimetest.Gateway, f twime.Frame) bool {
+		return f.Template() == twime.TemplateRetransmitRequest
+	}
+	t.Run("trading", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c := pipeClient(t, nil, nil)
+			c.cfg.TWIME.RecoveryTimeout = timeout
+			g, conn := twimetest.NewPipe(t)
+			connectPipe(t, c, g, conn)
+			g.Record(twime.SystemEvent{EventID: 1, TradingSessionID: 12})
+			g.Push(twime.Sequence{NextSeqNo: 2})
+			g.Expect(twime.TemplateRetransmitRequest, time.Second)
+			time.Sleep(2 * timeout)
+			if state := c.TWIMEState(); !state.Connected || state.Recovering || state.Applied != 1 {
+				t.Fatal("completed replay left a timeout armed", state)
+			}
+			g.SetScript(ignoreRequest)
+			g.Push(twime.Sequence{NextSeqNo: 3})
+			g.Expect(twime.TemplateRetransmitRequest, time.Second)
+			time.Sleep(timeout)
+			synctest.Wait()
+			state := c.TWIMEState()
+			if state.Connected || !errors.Is(state.Err, twime.ErrRecovery) || state.Next != 2 || state.ServerNext != 3 {
+				t.Fatal("second recovery did not time out at the resume point", state)
+			}
+		})
+	})
+	t.Run("history", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			cfg := checkpointConfig()
+			cfg.RecoveryTimeout = timeout
+			g, conn := twimetest.NewPipe(t)
+			g.SetNextSeq(2)
+			g.SetScript(ignoreRequest)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			start := time.Now()
+			h, err := readTWIMEHistory(ctx, cfg, 2, nil, nil, func(context.Context, string) (net.Conn, error) { return conn, nil })
+			if !errors.Is(err, twime.ErrRecovery) || h.Next != 0 || time.Since(start) != timeout {
+				t.Fatal("expected empty history at recovery timeout", h.Next, err, time.Since(start))
+			}
+		})
+	})
+}
+
 func TestTWIMECheckpointServerAdvance(t *testing.T) {
 	c, g, l := managedPipe(t, confirmReply)
 	g.SetScript(func(_ *twimetest.Gateway, f twime.Frame) bool { return f.Template() == twime.TemplateRetransmitRequest })
