@@ -55,11 +55,12 @@ network, logging and SDK calls.
 
 After recovery, budget admission and acquisition of the write lock, the
 session registers the attempt, checks the context and asks for a grant
-per trading frame. It rechecks a managed budget and the context before
-the socket write. A guard refusal returns
+per trading frame. It rechecks the trading budget and the context before
+the socket write in both pacing modes. A guard refusal returns
 `forts.ErrTWIMESendRevoked` through `errors.Is`. No frame in the batch
 is written. A local refusal before `Write` releases the whole batch's
-trading budget and wakes callers waiting for capacity. A socket write
+trading budget and wakes callers waiting for capacity. They recheck the
+available slots and any remaining FloodReject penalty. A socket write
 keeps its charge even if it fails. An earlier grant in a refused batch
 remains spent. Each retry and each leg of a caller-emulated cancel/create
 replacement needs a new grant.
@@ -108,6 +109,12 @@ The journal continues collecting evidence while its storage is healthy.
 No counter proves exchange acceptance.
 
 ## Uncertain outcomes
+
+If the caller's deadline expires while queued for a write, the call returns
+`context.DeadlineExceeded` without a network error. A socket write timeout
+ends the session and matches `moex.IsNetwork(err)`. Use `errors.Is` to check
+the underlying socket error. When the caller's deadline limits the write
+and expires, the error also matches `context.DeadlineExceeded`.
 
 A request with no bytes written releases its local ClOrdID reservation.
 A prefix, a complete write with an error, a disconnect before the reply

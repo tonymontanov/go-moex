@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"slices"
 	"sync"
 	"testing"
@@ -70,6 +71,12 @@ func (c faultConn) Write(b []byte) (int, error) {
 		return 0, io.ErrClosedPipe
 	case "prefix":
 		return c.Conn.Write(b[:len(b)-1])
+	case "prefix-timeout":
+		n, err := c.Conn.Write(b[:len(b)-1])
+		if err != nil {
+			return n, err
+		}
+		return n, os.ErrDeadlineExceeded
 	case "full-error":
 		n, _ := c.Conn.Write(b)
 		return n, io.ErrClosedPipe
@@ -99,7 +106,7 @@ func checkNoWaiters(t *testing.T, l *twimeLeg) {
 }
 
 func TestPipeSocketOutcome(t *testing.T) {
-	for _, mode := range []string{"zero", "prefix", "full-error", "drop-after-full"} {
+	for _, mode := range []string{"zero", "prefix", "prefix-timeout", "full-error", "drop-after-full"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 			defer cancel()
@@ -130,6 +137,9 @@ func TestPipeSocketOutcome(t *testing.T) {
 				default:
 				}
 				l.cancelCorrelator.mu.Unlock()
+			}
+			if mode == "prefix-timeout" && (ctx.Err() != nil || !errors.Is(sendErr, os.ErrDeadlineExceeded) || errors.Is(sendErr, context.DeadlineExceeded)) {
+				t.Error("lost transport cause or misreported caller deadline", sendErr, ctx.Err())
 			}
 			if !moex.IsNetwork(sendErr) {
 				t.Fatal(sendErr)
@@ -413,4 +423,141 @@ func TestPipeRevocationReleasesBudget(t *testing.T) {
 		}
 		checkNoWaiters(t, l)
 	})
+}
+
+func TestPipeCloseBlockedWrite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g, conn := twimetest.NewPipe(t)
+		c := pipeClient(t, nil, nil)
+		l := connectPipe(t, c, g, conn)
+		release := make(chan struct{})
+		defer close(release)
+		g.SetScript(func(_ *twimetest.Gateway, f twime.Frame) bool {
+			if f.Template() == twime.TemplateSequence {
+				<-release
+				return true
+			}
+			return false
+		})
+		if err := l.sess.Send(t.Context(), twime.Sequence{NextSeqNo: twime.NullUint64}); err != nil {
+			t.Fatal(err)
+		}
+		g.Expect(twime.TemplateSequence, time.Second)
+		sent := make(chan error, 1)
+		go func() {
+			_, err := c.Trading().CreateOrder(t.Context(), pipeOrder("41"))
+			sent <- err
+		}()
+		synctest.Wait()
+		if len(sent) != 0 {
+			t.Fatal("order did not block")
+		}
+		queued := make(chan error, 1)
+		go func() {
+			_, err := c.Trading().CreateOrder(t.Context(), pipeOrder("42"))
+			queued <- err
+		}()
+		synctest.Wait()
+		// A status sample may be waiting for recMu behind the second order.
+		// It must not pin the client lock needed by a cancel or Close.
+		sampled := make(chan TWIMEState, 1)
+		go func() { sampled <- c.TWIMEState() }()
+		synctest.Wait()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		start := time.Now()
+		_, err := c.Trading().CancelOrder(ctx, types.CancelOrderRequest{ClientOrderID: "43", OrderID: 1, Symbol: twSymbol})
+		if !errors.Is(err, context.DeadlineExceeded) || moex.IsNetwork(err) || time.Since(start) != time.Second {
+			t.Errorf("CancelOrder: %v after %v", err, time.Since(start))
+		}
+		start = time.Now()
+		err = c.Close()
+		if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != 3*time.Second {
+			t.Fatalf("Close: %v after %v", err, time.Since(start))
+		}
+		if err := <-sent; err == nil || len(c.TWIMEUncertainIDs()) != 0 {
+			t.Fatal("zero-byte write", err, c.TWIMEUncertainIDs())
+		}
+		if err := <-queued; !errors.Is(err, ErrTWIMEClosing) {
+			t.Error("queued order", err)
+		}
+		<-sampled
+		if !errors.Is(c.TWIMEState().Err, context.DeadlineExceeded) || len(g.Inbound()) != 0 {
+			t.Fatal(c.TWIMEState(), len(g.Inbound()))
+		}
+		checkNoWaiters(t, l)
+	})
+}
+
+func TestPipeGapDuringTerminateKeepsSentOrderUncertain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g, conn := twimetest.NewPipe(t)
+		c := pipeClient(t, nil, nil)
+		l := connectPipe(t, c, g, conn)
+		g.SetScript(func(_ *twimetest.Gateway, f twime.Frame) bool {
+			return f.Template() == twime.TemplateNewOrderSingle || f.Template() == twime.TemplateTerminate
+		})
+		sent := make(chan error, 1)
+		go func() {
+			_, err := c.Trading().CreateOrder(t.Context(), pipeOrder("41"))
+			sent <- err
+		}()
+		g.Expect(twime.TemplateNewOrderSingle, time.Second)
+		closed := make(chan error, 1)
+		go func() { closed <- c.Close() }()
+		g.Expect(twime.TemplateTerminate, time.Second)
+		g.Push(twime.Sequence{NextSeqNo: 2})
+		if err := <-sent; !moex.IsNetwork(err) || !errors.Is(err, twime.ErrRecovery) || errors.Is(err, ErrTWIMEClosing) {
+			t.Error("sent order reported as unsent", err)
+		}
+		if err := <-closed; !errors.Is(err, twime.ErrRecovery) || errors.Is(err, ErrTWIMEClosing) {
+			t.Error("incorrect termination error", err)
+		}
+		state := c.TWIMEState()
+		if !errors.Is(state.Err, twime.ErrRecovery) || state.Next != 1 || state.ServerNext != 2 ||
+			!slices.Equal(c.TWIMEUncertainIDs(), []uint64{41}) || len(g.Inbound()) != 0 {
+			t.Fatal("lost gap or sent order", state, c.TWIMEUncertainIDs(), len(g.Inbound()))
+		}
+		checkNoWaiters(t, l)
+	})
+}
+
+func TestPipeWriteTimeoutCategory(t *testing.T) {
+	for _, limit := range []time.Duration{time.Second, 15 * time.Second} {
+		t.Run(limit.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				g, conn := twimetest.NewPipe(t)
+				c := pipeClient(t, nil, nil)
+				l := connectPipe(t, c, g, conn)
+				release := make(chan struct{})
+				defer close(release)
+				g.SetScript(func(_ *twimetest.Gateway, f twime.Frame) bool {
+					if f.Template() == twime.TemplateSequence {
+						<-release // Do not read the order.
+						return true
+					}
+					return false
+				})
+				if err := l.sess.Send(t.Context(), twime.Sequence{NextSeqNo: twime.NullUint64}); err != nil {
+					t.Fatal(err)
+				}
+				g.Expect(twime.TemplateSequence, time.Second)
+				ctx, cancel := context.WithTimeout(t.Context(), limit)
+				defer cancel()
+				start := time.Now()
+				_, err := c.Trading().CreateOrder(ctx, pipeOrder("41"))
+				if !moex.IsNetwork(err) || !errors.Is(err, os.ErrDeadlineExceeded) {
+					t.Error("missing socket timeout or network category", err)
+				}
+				if time.Since(start) != min(limit, 10*time.Second) || errors.Is(err, context.DeadlineExceeded) != (limit == time.Second) {
+					t.Error("wrong deadline cause", err, time.Since(start))
+				}
+				<-l.retired
+				if state := c.TWIMEState(); state.Connected || !errors.Is(state.Err, os.ErrDeadlineExceeded) || len(c.TWIMEUncertainIDs()) != 0 {
+					t.Fatal("unexpected session state after zero-byte timeout", state, c.TWIMEUncertainIDs())
+				}
+				checkNoWaiters(t, l)
+			})
+		})
+	}
 }

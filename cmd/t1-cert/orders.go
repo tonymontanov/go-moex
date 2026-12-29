@@ -120,9 +120,7 @@ func exerciseOrders(ctx context.Context, cfg twime.Config, p orderParams) (resul
 	// A refused or timed-out order is never retried. Give a live session
 	// its own deadline to exchange Terminate even after a step failed.
 	end, cancel := context.WithTimeout(ctx, orderTimeout)
-	stopEnd := context.AfterFunc(end, func() { _ = s.Close() })
 	endErr := s.Terminate(end)
-	stopEnd()
 	cancel()
 	stop()
 	_ = s.Close()
@@ -130,19 +128,12 @@ func exerciseOrders(ctx context.Context, cfg twime.Config, p orderParams) (resul
 	return finishExercise(out, errors.Join(err, endErr), cfg.Journal)
 }
 
-// Send checks the context before Write, but only closing the connection
-// interrupts a stalled Write. A reject can arrive before Send returns and
-// must leave the session open for Terminate.
+// A reject can arrive before Send returns. Preserve its cause while the
+// session enforces the step deadline independently on the socket.
 func (o *orderFlow) send(ctx context.Context, req twime.Marshaler) error {
-	// A reject cancels ctx without disarming the independent write deadline.
-	timer := time.AfterFunc(orderTimeout, func() { _ = o.session.Close() })
 	err := o.session.Send(ctx, req)
-	stopped := timer.Stop()
 	if cause := context.Cause(ctx); cause != nil {
 		return cause
-	}
-	if !stopped {
-		return context.DeadlineExceeded
 	}
 	return err
 }

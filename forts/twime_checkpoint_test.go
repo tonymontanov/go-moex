@@ -846,3 +846,62 @@ func TestTWIMECheckpointRejectedLogin(t *testing.T) {
 		}
 	}
 }
+
+type resetDeadlineConn struct{ net.Conn }
+
+func (c resetDeadlineConn) SetDeadline(d time.Time) error {
+	if d.IsZero() {
+		return io.ErrClosedPipe
+	}
+	return c.Conn.SetDeadline(d)
+}
+
+func TestTWIMECheckpointDeadlineResetFailure(t *testing.T) {
+	c, g, l := managedPipe(t, confirmReply)
+	g.Drop()
+	select {
+	case <-l.retired:
+	case <-time.After(time.Second):
+		t.Fatal("session did not retire")
+	}
+	next, pipe := twimetest.NewPipe(t)
+	next.SetNextSeq(9)
+	next.SetScript(func(_ *twimetest.Gateway, f twime.Frame) bool {
+		return f.Template() == twime.TemplateRetransmitRequest
+	})
+	err := c.ConnectTWIMEConn(t.Context(), resetDeadlineConn{pipe})
+	next.Expect(twime.TemplateEstablish, time.Second)
+	next.Expect(twime.TemplateRetransmitRequest, time.Second)
+	var recovery *twime.RecoveryStartError
+	if !errors.Is(err, io.ErrClosedPipe) || !errors.As(err, &recovery) || recovery.ServerNext != 9 {
+		t.Errorf("lost recovery boundary or transport error: %v", err)
+	}
+	state := c.TWIMEState()
+	if state.ServerNext != 9 || state.Next != 1 || state.Applied != 0 || state.Connected {
+		t.Error("advanced or lost cursor", state)
+	}
+	lower, conn := twimetest.NewPipe(t)
+	lower.SetNextSeq(8)
+	if err := c.ConnectTWIMEConn(t.Context(), conn); !errors.Is(err, twime.ErrRecovery) {
+		t.Fatal("accepted a lower server position", err)
+	}
+	lower.Expect(twime.TemplateEstablish, time.Second)
+	if len(lower.Inbound()) != 0 || c.TWIMEState().ServerNext != 9 {
+		t.Fatal("retried from the lower position", c.TWIMEState())
+	}
+}
+
+func TestTWIMEFreshDeadlineResetFailure(t *testing.T) {
+	c := pipeClient(t, nil, nil)
+	g, conn := twimetest.NewPipe(t)
+	g.SetNextSeq(9)
+	if err := c.ConnectTWIMEConn(t.Context(), resetDeadlineConn{conn}); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatal(err)
+	}
+	if state := c.TWIMEState(); state.ServerNext != 0 || state.Next != 0 {
+		t.Fatal("fresh login created a resume cursor", state)
+	}
+	next, pipe := twimetest.NewPipe(t)
+	next.SetNextSeq(9)
+	connectPipe(t, c, next, pipe)
+}

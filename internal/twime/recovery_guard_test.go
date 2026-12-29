@@ -463,3 +463,58 @@ func TestRecoveryOvertakesPreparedOrder(t *testing.T) {
 		t.Fatal(s.Err(), s.Progress())
 	}
 }
+
+func TestRecoveryLateEstablishmentAck(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g, cfg := recoveryPipe(t, 1)
+		cfg.EstablishTimeout = 15 * time.Second
+		g.Record(twime.ExecutionSingleReport{ClOrdID: 1})
+		g.SetScript(func(_ *twimetest.Gateway, f twime.Frame) bool {
+			if f.Template() == twime.TemplateEstablish {
+				// The first write deadline expires before the valid Ack.
+				time.Sleep(11 * time.Second)
+			}
+			return false
+		})
+		s, err := twime.Dial(t.Context(), cfg)
+		if err != nil {
+			t.Fatal("first recovery write inherited an expired deadline", err)
+		}
+		defer s.Close()
+		g.Expect(twime.TemplateEstablish, time.Second)
+		g.Expect(twime.TemplateRetransmitRequest, time.Second)
+		<-s.Recovered()
+		if s.Err() != nil || s.Progress().Applied != 1 || s.NextSeqNo() != 2 {
+			t.Fatal("incomplete replay", s.Err(), s.Progress())
+		}
+	})
+}
+
+func TestRecoveryWriteRespectsEstablishLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g, cfg := recoveryPipe(t, 1)
+		cfg.EstablishTimeout = 15 * time.Second
+		release := make(chan struct{})
+		defer close(release)
+		g.SetScript(func(g *twimetest.Gateway, f twime.Frame) bool {
+			if f.Template() != twime.TemplateEstablish {
+				return false
+			}
+			time.Sleep(11 * time.Second)
+			g.Push(twime.EstablishmentAck{RequestTimestamp: binary.LittleEndian.Uint64(f.Body), NextSeqNo: 2, KeepaliveInterval: 1000})
+			<-release // Leave the first retransmit request blocked in Write.
+			return true
+		})
+		start := time.Now()
+		s, err := twime.Dial(t.Context(), cfg)
+		if s != nil {
+			_ = s.Close()
+			t.Fatal("login succeeded with a blocked recovery write")
+		}
+		var recovery *twime.RecoveryStartError
+		if !errors.As(err, &recovery) || recovery.ServerNext != 2 || !errors.Is(err, context.DeadlineExceeded) ||
+			time.Since(start) != cfg.EstablishTimeout {
+			t.Fatal("recovery exceeded or shortened login deadline", err, time.Since(start))
+		}
+	})
+}

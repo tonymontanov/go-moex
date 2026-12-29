@@ -41,7 +41,7 @@ CONCURRENCY:
   - readLoop is the only reader of the socket and the only writer of the
     inbound sequence state; Handler runs on it and must not block.
   - keepaliveLoop owns the heartbeat timer and the server-silence check.
-  - Every socket write goes through send() under writeMu; Send/TrySend
+  - Every socket write goes through writeLockedContext under writeMu; Send/TrySend
     take the pacer before writeMu, so a paced caller never holds the
     write lock while waiting.
   - done is closed exactly once (closeOnce); Err() is stable after that.
@@ -277,11 +277,15 @@ type Session struct {
 	rd    *Reader
 	pacer *Pacer
 
-	writeMu  sync.Mutex
-	writeErr error
-	wbuf     []byte
-	lastSent atomic.Int64 // unix nanos
-	lastRecv atomic.Int64
+	writeMu           sessionLock
+	writeDeadline     time.Time
+	establishDeadline time.Time
+	outcomeMu         sync.Mutex // fences journal admission and transport accounting against Done
+	journalPending    int
+	writeErr          error
+	wbuf              []byte
+	lastSent          atomic.Int64 // unix nanos
+	lastRecv          atomic.Int64
 
 	decoded Application // reader-owned scratch, supplied to callbacks by value
 
@@ -289,7 +293,7 @@ type Session struct {
 	serverKeepalive time.Duration
 	nextSeq         atomic.Uint64 // server position, retained across failure
 
-	recMu        sync.Mutex
+	recMu        sessionLock
 	progress     Progress
 	sendBlocked  atomic.Bool   // recovery or managed application, checked immediately before Write
 	applyWait    chan struct{} // allocated only when a sender waits on live delivery
@@ -299,12 +303,13 @@ type Session struct {
 	recRemaining uint32 // frames left in the current Retransmission block
 	recovered    chan struct{}
 
-	terminating atomic.Bool
-	closing     chan struct{} // wakes senders before the Terminate acknowledgement
-	done        chan struct{}
-	closeOnce   sync.Once
-	errMu       sync.Mutex
-	err         error
+	terminateSent bool // under outcomeMu, distinguishes an early EOF from a clean shutdown
+	terminating   atomic.Bool
+	closing       chan struct{} // wakes senders before the Terminate acknowledgement
+	done          chan struct{}
+	closeOnce     sync.Once
+	errMu         sync.Mutex
+	err           error
 }
 
 var closedCh = func() chan struct{} { c := make(chan struct{}); close(c); return c }()
@@ -327,6 +332,8 @@ func Dial(ctx context.Context, cfg Config) (*Session, error) {
 	}
 	s := &Session{
 		cfg:       cfg,
+		writeMu:   make(sessionLock, 1),
+		recMu:     make(sessionLock, 1),
 		log:       cfg.Logger,
 		met:       newMetrics(cfg.Metrics),
 		conn:      conn,
@@ -348,6 +355,16 @@ func Dial(ctx context.Context, cfg Config) (*Session, error) {
 		_ = conn.Close()
 		return nil, err
 	}
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		_ = conn.Close()
+		if s.recActive {
+			// The Ack still sets a lower bound for the next reconnect.
+			return nil, &RecoveryStartError{ServerNext: s.initialNext, cause: err}
+		}
+		return nil, err
+	}
+	s.establishDeadline = time.Time{}
+	s.writeDeadline = time.Time{}
 	go s.readLoop()
 	go s.keepaliveLoop()
 	return s, nil
@@ -358,15 +375,18 @@ func (s *Session) establish(ctx context.Context) error {
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
 	}
-	_ = s.conn.SetDeadline(deadline)
-	defer func() { _ = s.conn.SetDeadline(time.Time{}) }()
+	if err := s.conn.SetDeadline(deadline); err != nil {
+		return err
+	}
+	s.establishDeadline = deadline
+	s.writeDeadline = deadline
 
 	req := Establish{
 		Timestamp:         TimestampOf(time.Now()),
 		KeepaliveInterval: uint32(s.cfg.KeepaliveInterval / time.Millisecond),
 		Credentials:       s.cfg.Credentials,
 	}
-	if err := s.send(req); err != nil {
+	if err := s.writeControl(ctx, req); err != nil {
 		return err
 	}
 	for {
@@ -488,10 +508,13 @@ func (s *Session) requestNextChunkLocked() error {
 		FromSeqNo: s.pending.first,
 		Count:     uint32(count),
 	}
-	// recMu уже захвачен. Завершение сессии выполняет вызывающий после разблокировки.
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	return s.writeLocked(s.recRequest)
+	// The caller ends the session after releasing recMu. ErrClosing only
+	// describes an unsent command, never orders awaiting a recovered reply.
+	err := s.writeControl(context.Background(), s.recRequest)
+	if errors.Is(err, ErrClosing) {
+		return ErrRecovery
+	}
+	return err
 }
 
 func (s *Session) finishRecoveryLocked() {
@@ -569,38 +592,33 @@ func (s *Session) Err() error {
 	return s.err
 }
 
-// send writes one message immediately (no pacing, no recovery barrier):
-// session-layer traffic and the establish handshake.
+// send writes a heartbeat without pacing or a recovery barrier.
 func (s *Session) send(m Marshaler) error {
-	s.writeMu.Lock()
-	err := s.writeLocked(m)
-	s.writeMu.Unlock()
-	if err != nil {
+	err := s.writeControl(context.Background(), m)
+	if err != nil && err != ErrClosing {
 		s.fail(err)
 	}
 	return err
 }
 
-func (s *Session) writeLocked(msgs ...Marshaler) error {
-	_, err := s.writeLockedContext(context.Background(), nil, msgs...)
-	return err
-}
-
-func (s *Session) writeLockedContext(ctx context.Context, r *reservation, msgs ...Marshaler) (int, error) {
+func (s *Session) writeLockedContext(ctx context.Context, deadline time.Time, r *reservation, msgs ...Marshaler) (int, bool, error) {
 	// A sender queued on writeMu must not journal or authorize a late order.
-	if r != nil && s.terminating.Load() {
-		return 0, ErrClosing
+	if s.terminating.Load() && (r != nil || msgs[0].Template() != TemplateTerminate) {
+		return 0, false, ErrClosing
 	}
 	select {
 	case <-s.done:
-		return 0, s.closedErr()
+		return 0, false, s.closedErr()
 	default:
 	}
 	if err := ctx.Err(); err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	if s.writeErr != nil {
-		return 0, s.writeErr
+		return 0, false, s.writeErr
+	}
+	if err := s.armWrite(ctx, deadline); err != nil {
+		return 0, false, err
 	}
 	s.wbuf = s.wbuf[:0]
 	for _, m := range msgs {
@@ -608,14 +626,15 @@ func (s *Session) writeLockedContext(ctx context.Context, r *reservation, msgs .
 	}
 	j := s.cfg.Journal
 	if j != nil {
-		if err := j.sent(s.wbuf, msgs); err != nil {
-			return 0, err
+		if err := s.admitJournal(msgs); err != nil {
+			return 0, false, err
 		}
 	}
 	// Pacing waits and attempt registration precede the local grant. There
 	// are no journal locks or calls to user encoders after the grant.
 	err := s.authorize(ctx, r)
-	if err == nil && r != nil && s.pacer.managed {
+	// Either pacer can reuse a queued sender's slot before it gets writeMu.
+	if err == nil && r != nil {
 		err = s.pacer.confirm(*r)
 		if err != nil {
 			s.met.pacerWaits.Inc()
@@ -623,8 +642,16 @@ func (s *Session) writeLockedContext(ctx context.Context, r *reservation, msgs .
 			err = ctx.Err()
 		}
 	}
-	// Terminate can start during encoding or authorization. This final
-	// admission and the Write share writeMu with the Terminate frame.
+	// Shutdown may have interrupted authorization. Only an actual socket
+	// write (unblocked by Close) may delay publication of its outcome.
+	s.outcomeMu.Lock()
+	select {
+	case <-s.done:
+		s.outcomeMu.Unlock()
+		return 0, false, s.interruptedSendErr()
+	default:
+	}
+	s.journalPending = 0
 	if err == nil && r != nil {
 		err = s.applicationErr()
 	}
@@ -632,24 +659,31 @@ func (s *Session) writeLockedContext(ctx context.Context, r *reservation, msgs .
 		if j != nil {
 			j.aborted(len(msgs))
 		}
-		return 0, err
+		s.outcomeMu.Unlock()
+		return 0, false, err
 	}
 	n, err := s.conn.Write(s.wbuf)
-	if err == nil && n != len(s.wbuf) {
+	if err != nil {
+		err = s.writeError(ctx, err)
+	} else if n != len(s.wbuf) {
 		err = io.ErrShortWrite
+	}
+	if err == nil && r == nil && msgs[0].Template() == TemplateTerminate {
+		s.terminateSent = true
 	}
 	if j != nil {
 		j.transmitted(s.wbuf, len(msgs), n, err)
 	}
+	s.outcomeMu.Unlock()
 	if err != nil {
 		s.writeErr = err
-		return n, err
+		return n, true, err
 	}
 	s.lastSent.Store(time.Now().UnixNano())
 	for _, m := range msgs {
 		s.met.onSent(m.Template())
 	}
-	return n, nil
+	return n, true, nil
 }
 
 func (s *Session) authorize(ctx context.Context, r *reservation) error {
@@ -704,23 +738,29 @@ func tradingCount(msgs []Marshaler) tradingBatch {
 // A caller awakened by a matched reply may submit the next request while
 // its handler is still returning. Wait for that decision without allocating
 // a channel for each delivery. Recovery already has its own barrier.
-func (s *Session) sendReady() <-chan struct{} {
-	s.recMu.Lock()
+func (s *Session) sendReady(ctx context.Context) (<-chan struct{}, error) {
+	if !s.sendBlocked.Load() {
+		return closedCh, nil
+	}
+	if err := s.recMu.lockUntil(ctx, writeLimit(ctx), s.closing); err != nil {
+		return nil, err
+	}
 	defer s.recMu.Unlock()
 	if !s.recActive && s.sendBlocked.Load() {
 		if s.applyWait == nil {
 			s.applyWait = make(chan struct{})
 		}
-		return s.applyWait
+		return s.applyWait, nil
 	}
-	return s.recovered
+	return s.recovered, nil
 }
 
 // Send writes msgs as one TCP write (pipelining: N frames, one syscall,
 // still N transactions for the budget). It blocks while sequence
 // recovery is pending and while the pacer or a FloodReject penalty
 // requires. A bound LoginBudget returns *BudgetError without a pacing
-// wait. A batch exceeding either quota fails with ErrBatchTooLarge.
+// wait. Either budget can refuse a stale reservation at the final write
+// check with *BudgetError. A batch exceeding either quota fails with ErrBatchTooLarge.
 // Terminate interrupts pending sends with ErrClosing, including cancels.
 // Если разрыв обнаружен за время ожидания лимита, вернётся ErrRecovering без отправки.
 func (s *Session) Send(ctx context.Context, msgs ...Marshaler) error {
@@ -743,8 +783,12 @@ func (s *Session) SendTracked(ctx context.Context, msgs ...Marshaler) (int, erro
 		return 0, s.closedErr()
 	default:
 	}
+	ready, err := s.sendReady(ctx)
+	if err != nil {
+		return 0, err
+	}
 	select {
-	case <-s.sendReady():
+	case <-ready:
 	case <-s.closing:
 		return 0, ErrClosing
 	case <-s.done:
@@ -806,7 +850,7 @@ func (s *Session) TrySend(msgs ...Marshaler) error {
 	if s.terminating.Load() {
 		return ErrClosing
 	}
-	if s.Recovering() {
+	if s.sendBlocked.Load() {
 		return ErrRecovering
 	}
 	r, err := s.pacer.reserve(tradingCount(msgs), false)
@@ -831,29 +875,33 @@ func (s *Session) applicationErr() error {
 	return nil
 }
 
-// За время ожидания лимита могла начаться новая выдача повтора.
-// Порядок блокировок совпадает с requestNextChunkLocked.
+// Keep recMu -> writeMu order and share a single limit across both waits
+// and the socket. Only an attempted Write consumes the reservation.
 func (s *Session) writeApplication(ctx context.Context, r reservation, msgs ...Marshaler) (int, error) {
-	s.recMu.Lock()
-	if err := s.applicationErr(); err != nil {
-		s.recMu.Unlock()
+	deadline := writeLimit(ctx)
+	if err := s.recMu.lockUntil(ctx, deadline, s.closing); err != nil {
 		s.pacer.refund(r.ticket)
 		return 0, err
 	}
-	s.writeMu.Lock()
+	err := s.applicationErr()
+	if err == nil {
+		err = s.writeMu.lockUntil(ctx, deadline, s.closing)
+	}
 	s.recMu.Unlock()
-	// A previous Write may have failed while this caller waited for the
-	// lock. Only a new transport error belongs to this reservation.
+	if err != nil {
+		s.pacer.refund(r.ticket)
+		return 0, err
+	}
 	alreadyFailed := s.writeErr != nil
-	n, err := s.writeLockedContext(ctx, &r, msgs...)
+	n, attempted, err := s.writeLockedContext(ctx, deadline, &r, msgs...)
 	transportFailure := !alreadyFailed && s.writeErr != nil
 	s.writeMu.Unlock()
 	if err != nil {
+		if !attempted {
+			s.pacer.refund(r.ticket)
+		}
 		if transportFailure {
 			s.fail(err)
-		} else {
-			// No Write was attempted. Refund only the trading budget.
-			s.pacer.refund(r.ticket)
 		}
 	}
 	return n, err
@@ -899,8 +947,13 @@ func (s *Session) Terminate(ctx context.Context) error {
 	}
 	s.errMu.Unlock()
 	if start {
-		if err := s.send(Terminate{Code: TerminationFinished}); err != nil {
-			return err
+		// Cancellation without a deadline must also interrupt the frame.
+		stop := context.AfterFunc(ctx, func() { s.fail(ctx.Err()) })
+		err := s.writeControl(ctx, Terminate{Code: TerminationFinished})
+		stop()
+		if err != nil {
+			s.fail(err)
+			return s.Err()
 		}
 	}
 	select {
@@ -929,14 +982,22 @@ func (s *Session) fail(err error) {
 		if err == nil && s.sendBlocked.Load() {
 			err = ErrRecovery
 		}
-		// Close the socket first to interrupt a blocked Write. Publish Done
-		// only after its outcome has been counted. Keep recMu -> writeMu.
-		s.writeMu.Lock()
+		// Never queue behind a sender preparing a frame under writeMu.
+		// Close interrupts an active Write. Account for it or abort the
+		// prepared attempt before publishing Done.
+		s.outcomeMu.Lock()
+		if err == nil && !s.terminateSent {
+			err = ErrClosed
+		}
+		if s.journalPending != 0 {
+			s.cfg.Journal.aborted(s.journalPending)
+			s.journalPending = 0
+		}
 		s.errMu.Lock()
 		s.err = err
 		close(s.done)
 		s.errMu.Unlock()
-		s.writeMu.Unlock()
+		s.outcomeMu.Unlock()
 		if s.recActive {
 			s.recActive = false
 			close(s.recovered)
@@ -1199,8 +1260,11 @@ func (s *Session) keepaliveLoop() {
 				s.fail(ErrServerSilent)
 				return
 			}
-			if now.Sub(time.Unix(0, s.lastSent.Load())) >= period {
+			if !s.terminating.Load() && now.Sub(time.Unix(0, s.lastSent.Load())) >= period {
 				if err := s.send(Sequence{NextSeqNo: NullUint64}); err != nil {
+					if err == ErrClosing {
+						continue
+					}
 					return
 				}
 				s.met.heartbeats.Inc()
