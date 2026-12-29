@@ -140,8 +140,12 @@ func (o *orderFlow) send(ctx context.Context, req twime.Marshaler) error {
 
 func (o *orderFlow) exchange(ctx context.Context, req twime.Marshaler, id uint64, want uint16) (orderReply, error) {
 	var empty orderReply
-	if _, err := o.journal.Snapshot(); err != nil {
-		return empty, err
+	// Keep protective cancels available. finishExercise still reports journal failures.
+	template := req.Template()
+	if template != twime.TemplateOrderCancelRequest && template != twime.TemplateOrderMassCancelRequest {
+		if _, err := o.journal.Snapshot(); err != nil {
+			return empty, err
+		}
 	}
 	step, cancel := context.WithTimeout(ctx, orderTimeout)
 	defer cancel()
@@ -149,7 +153,7 @@ func (o *orderFlow) exchange(ctx context.Context, req twime.Marshaler, id uint64
 	o.wait.Store(w)
 	defer o.wait.Store(nil)
 	if err := o.send(step, req); err != nil {
-		return empty, fmt.Errorf("sending %s ClOrdID=%d: %w", twime.TemplateName(req.Template()), id, err)
+		return empty, fmt.Errorf("sending %s ClOrdID=%d: %w", twime.TemplateName(template), id, err)
 	}
 	select {
 	case a := <-w.reply:

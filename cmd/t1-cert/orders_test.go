@@ -291,6 +291,62 @@ func TestOrdersJournalFailure(t *testing.T) {
 	}
 }
 
+type failingOrderJournal struct {
+	remaining int
+}
+
+func (w *failingOrderJournal) Write(b []byte) (int, error) {
+	if bytes.HasPrefix(b, []byte("NewOrderSingle (")) || bytes.HasPrefix(b, []byte("OrderReplaceRequest (")) {
+		w.remaining--
+		if w.remaining == 0 {
+			return 0, errors.New("test journal failure")
+		}
+	}
+	return len(b), nil
+}
+
+func TestOrdersCancelAfterJournalFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		failAt int
+	}{
+		{"before addressed cancel", 2},
+		{"before replace", 4},
+		{"before mass cancels", 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g, cfg, p, _ := orderFixture(t)
+			cfg.Journal = twime.NewGuardedJournal(&failingOrderJournal{remaining: tc.failAt})
+			g.SetScript(func(g *twimetest.Gateway, f twime.Frame) bool {
+				// Make the writer failure visible before the gateway acknowledges the request.
+				if f.Template() == twime.TemplateNewOrderSingle || f.Template() == twime.TemplateOrderReplaceRequest {
+					_, _ = cfg.Journal.Status()
+				}
+				return cancelSix(g, f)
+			})
+			_, err := exerciseOrders(t.Context(), cfg, p)
+			_, journalErr := cfg.Journal.Status()
+			if journalErr == nil || !errors.Is(err, journalErr) {
+				t.Fatal("missing journal failure", err)
+			}
+			g.Expect(twime.TemplateEstablish, time.Second)
+			g.Expect(twime.TemplateNewOrderSingle, time.Second)
+			g.Expect(twime.TemplateNewOrderSingle, time.Second)
+			g.Expect(twime.TemplateOrderCancelRequest, time.Second)
+			if tc.failAt >= 4 {
+				g.Expect(twime.TemplateNewOrderSingle, time.Second)
+				g.Expect(twime.TemplateNewOrderSingle, time.Second)
+			}
+			if tc.failAt == 5 {
+				g.Expect(twime.TemplateOrderReplaceRequest, time.Second)
+				g.Expect(twime.TemplateOrderMassCancelRequest, time.Second)
+				g.Expect(twime.TemplateOrderMassCancelRequest, time.Second)
+			}
+			g.Expect(twime.TemplateTerminate, time.Second)
+		})
+	}
+}
+
 func TestOrdersUnconfirmedMassCancel(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
