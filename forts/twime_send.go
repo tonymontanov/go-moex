@@ -156,7 +156,7 @@ func (l *twimeLeg) authorize(ctx context.Context, template uint16, id uint64) bo
 }
 
 // Use the reader's lock order. Never hold either lock across the external
-// guard. Fills during recovery, pacing or the guard can invalidate mode 3.
+// guard. Updates during recovery, pacing or the guard can invalidate a replacement.
 func (c *Client) checkTWIMEWrite(template uint16, id uint64, authorize bool) bool {
 	if template == twime.TemplateOrderReplaceRequest || template == twime.TemplateOrderMassCancelRequest || template == twime.TemplateOrderCancelRequest {
 		c.openOrdersMu.RLock()
@@ -174,8 +174,8 @@ func (c *Client) checkTWIMEWrite(template uint16, id uint64, authorize bool) boo
 	if p.externalCancel && (template != twime.TemplateOrderCancelRequest || c.openOrders[p.orderID] != nil) {
 		return false
 	}
-	if p.kind == twimeReqReplace && p.mode == twime.ReplaceModeFixStyleReplace &&
-		(template != twime.TemplateOrderReplaceRequest || !c.twimeOrders[p.orderID].canSetTotal(c.openOrders[p.orderID])) {
+	if p.kind == twimeReqReplace &&
+		(template != twime.TemplateOrderReplaceRequest || !c.twimeOrders[p.orderID].canReplace(c.openOrders[p.orderID], p.mode)) {
 		return false
 	}
 	if !p.canWrite(c, authorize) {

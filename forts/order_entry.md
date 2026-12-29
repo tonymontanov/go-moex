@@ -47,11 +47,19 @@ for a positive value. Explicit modes apply only to TWIME.
 | `TWIMEReplaceSetTotal` | 3 | Positive | NewQuantity minus cumulative fills, floored at zero |
 
 Mode 2, unknown modes and incompatible quantities fail before reservation.
+If an acknowledgement already reflects a fill whose execution report is
+pending, the SDK rejects any replacement of that order locally before
+reserving its ID. This includes automatic modes 0 and 1. Cancellation
+remains available. Once the missing reports arrive, the caller can retry
+with the same unused ID. This is a local safeguard because the SDK cannot
+apply a successful [TWIME OrderReplaceResponse (7018)](https://docshub.moex.com/docs/protocols/derivatives/twime/specification/app_level#orderreplaceresponse-message-id7018)
+while the previous order still has fills awaiting prices.
+
 Mode 3 also requires a tracked order with a complete execution chain.
 A late acknowledgement cannot increase the remainder reported by an
 execution on that order. A gap between reported fills and the observed
 remainder blocks mode 3 until the missing execution is accounted for.
-The SDK checks completeness again at write authorization, including
+The SDK rechecks these conditions at write authorization, including
 after a configured send guard returns. A failed check at this boundary
 returns ErrTWIMESendRevoked without transmitting the request.
 
