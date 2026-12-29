@@ -343,6 +343,80 @@ func TestTWIMEReplacePartialDefault(t *testing.T) {
 	}
 }
 
+func TestTWIMEReplaceUnpriced(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode types.TWIMEReplaceMode
+		qty  int64
+	}{
+		{"keep", types.TWIMEReplaceKeepLeaves, 0},
+		{"set", types.TWIMEReplaceSetLeaves, 3},
+		{"default-keep", "", 0},
+		{"default-set", "", 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, g, _ := managedPipe(t, nil)
+			tr := c.Trading()
+			updates := tr.WatchOpenOrders(t.Context())
+			left := max(1, tc.qty)
+			g.SetScript(func(g *twimetest.Gateway, f twime.Frame) bool {
+				switch f.Template() {
+				case twime.TemplateNewOrderSingle:
+					g.Push(bindingAck()) // One of two contracts already matched.
+				case twime.TemplateOrderReplaceRequest:
+					g.Push(twime.OrderReplaceResponse{ClOrdID: twimetest.ClOrdID(f), PrevOrderID: 410, OrderID: 411,
+						TradingSessionID: 6543, Price: 200000, OrderQty: uint32(left), Flags: twime.FlagReplace})
+				default:
+					return false
+				}
+				return true
+			})
+			order := pipeOrder("41")
+			order.Quantity, order.ClOrdLinkID = 2, 17
+			if _, err := tr.CreateOrder(t.Context(), order); err != nil {
+				t.Fatal(err)
+			}
+			g.Expect(twime.TemplateNewOrderSingle, time.Second)
+			if got := nextUpdate(t, updates); got.CumQty != 1 || got.LeavesQty != 1 || !got.AvgPx.IsZero() {
+				t.Fatal("expected one fill awaiting its execution report", got)
+			}
+			req := types.ModifyOrderRequest{ClientOrderID: "42", OrigClientOrderID: "41",
+				NewPrice: decimal.NewFromInt(2), NewQuantity: tc.qty, ReplaceMode: tc.mode}
+			if _, err := tr.ModifyOrder(t.Context(), req); !moex.IsInvalidRequest(err) || len(g.Inbound()) != 0 ||
+				c.TWIMEFillConflict() || len(c.TWIMEUncertainIDs()) != 0 {
+				t.Fatal("expected local refusal", err, "frames", len(g.Inbound()), "conflict", c.TWIMEFillConflict())
+			}
+			g.Push(bindingFill())
+			if got := nextUpdate(t, updates); got.CumQty != 1 || got.AvgPx.IsZero() {
+				t.Fatal("execution did not price the fill", got)
+			}
+			got, err := tr.ModifyOrder(t.Context(), req)
+			if err != nil || got.OrderID != 411 || got.CumQty != 1 || got.LeavesQty != left {
+				t.Fatal("retry with the same ID failed", got, err)
+			}
+			g.Expect(twime.TemplateOrderReplaceRequest, time.Second)
+		})
+	}
+}
+
+func TestTWIMEReplaceUnpricedDuringGuard(t *testing.T) {
+	for _, mode := range []twime.ReplaceMode{twime.ReplaceModeDontChangeOrderQty, twime.ReplaceModeChangeOrderQty} {
+		c := pipeClient(t, nil, nil)
+		c.initTWIMERequestsLocked()
+		c.openOrders[410] = &types.OrderInfo{OrderID: 410, LeavesQty: 1}
+		c.twimeIntents[42] = twimePending{kind: twimeReqReplace, mode: mode, orderID: 410, securityID: twSecurityID, symbol: twSymbol}
+		var grants int
+		l := twimeLeg{c: c, guard: func(context.Context, uint16, uint64) bool {
+			grants++
+			c.twimeOrders[410] = twimeOrderState{unpriced: 1}
+			return true
+		}}
+		if l.authorize(t.Context(), twime.TemplateOrderReplaceRequest, 42) || grants != 1 || c.twimeIntents[42].authorized {
+			t.Errorf("mode %d allowed an unpriced target after guard", mode)
+		}
+	}
+}
+
 func TestTWIMEReplaceProfile(t *testing.T) {
 	c, g, _ := managedPipe(t, nil)
 	o := partialTWIMEOrder(t, c, g)
@@ -739,12 +813,20 @@ func TestTWIMEUnsolicitedCancelReplay(t *testing.T) {
 }
 
 func BenchmarkTWIMEAuthorizeTotal(b *testing.B) {
+	benchmarkTWIMEAuthorizeReplace(b, twime.ReplaceModeFixStyleReplace)
+}
+
+func BenchmarkTWIMEAuthorizeLeaves(b *testing.B) {
+	benchmarkTWIMEAuthorizeReplace(b, twime.ReplaceModeChangeOrderQty)
+}
+
+func benchmarkTWIMEAuthorizeReplace(b *testing.B, mode twime.ReplaceMode) {
 	c := pipeClient(b, nil, nil)
 	l := twimeLeg{c: c, guard: func(context.Context, uint16, uint64) bool { return true }}
 	c.initTWIMERequestsLocked()
 	c.openOrders[410] = &types.OrderInfo{OrderID: 410, Quantity: 10, CumQty: 4, LeavesQty: 6}
 	c.twimeOrders[410] = twimeOrderState{quantityKnown: true, cumKnown: true}
-	req := twimePending{kind: twimeReqReplace, mode: twime.ReplaceModeFixStyleReplace, orderID: 410, qty: 8,
+	req := twimePending{kind: twimeReqReplace, mode: mode, orderID: 410, qty: 8,
 		securityID: twSecurityID, symbol: twSymbol}
 	ctx := b.Context()
 	b.ReportAllocs()

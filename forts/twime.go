@@ -99,6 +99,15 @@ func (s twimeOrderState) canSetTotal(o *types.OrderInfo) bool {
 		o.LeavesQty > 0 && o.Quantity-o.CumQty == o.LeavesQty
 }
 
+// A successor cannot inherit fills still awaiting execution prices.
+// Only a total replacement also needs the full execution chain.
+func (s twimeOrderState) canReplace(o *types.OrderInfo, mode twime.ReplaceMode) bool {
+	if mode == twime.ReplaceModeFixStyleReplace {
+		return s.canSetTotal(o)
+	}
+	return s.unpriced == 0
+}
+
 type twimePending struct {
 	kind                twimeReqKind
 	mode                twime.ReplaceMode
@@ -532,8 +541,8 @@ func (l *twimeLeg) createOrder(ctx context.Context, req types.CreateOrderRequest
 	return info, err
 }
 
-// orderByRequest — locate the tracked order for a cancel/modify request.
-func (l *twimeLeg) orderByRequest(orderID int64, origClOrdID, symbol string, requireTotal bool) (*types.OrderInfo, int64, error) {
+// orderByRequest resolves a cancellation (nil mode) or a replacement.
+func (l *twimeLeg) orderByRequest(orderID int64, origClOrdID, symbol string, mode *twime.ReplaceMode) (*types.OrderInfo, int64, error) {
 	l.c.openOrdersMu.RLock()
 	defer l.c.openOrdersMu.RUnlock()
 	if origClOrdID != "" {
@@ -555,8 +564,11 @@ func (l *twimeLeg) orderByRequest(orderID int64, origClOrdID, symbol string, req
 	}
 	o := l.c.openOrders[orderID]
 	state := l.c.twimeOrders[orderID]
-	if requireTotal && !state.canSetTotal(o) {
-		return nil, 0, moex.NewError(moex.TransportTWIME, moex.ErrorKindInvalidRequest, "", "forts: TWIME total replacement requires a tracked order with confirmed fills", nil)
+	if mode != nil && !state.canReplace(o, *mode) {
+		if *mode == twime.ReplaceModeFixStyleReplace {
+			return nil, 0, moex.NewError(moex.TransportTWIME, moex.ErrorKindInvalidRequest, "", "forts: TWIME total replacement requires a tracked order with confirmed fills", nil)
+		}
+		return nil, 0, moex.NewError(moex.TransportTWIME, moex.ErrorKindInvalidRequest, "", "forts: TWIME replacement awaits execution prices", nil)
 	}
 	if o != nil {
 		if symbol != "" && symbol != o.Symbol && symbol != state.alias {
@@ -572,7 +584,7 @@ func (l *twimeLeg) cancelOrder(ctx context.Context, req types.CancelOrderRequest
 	if l.sess == nil {
 		return nil, l.notConnected()
 	}
-	known, orderID, err := l.orderByRequest(req.OrderID, req.OrigClientOrderID, req.Symbol, false)
+	known, orderID, err := l.orderByRequest(req.OrderID, req.OrigClientOrderID, req.Symbol, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -645,7 +657,7 @@ func (l *twimeLeg) modifyOrder(ctx context.Context, req types.ModifyOrderRequest
 	if l.sess == nil {
 		return nil, l.notConnected()
 	}
-	known, orderID, err := l.orderByRequest(req.OrderID, req.OrigClientOrderID, req.Symbol, mode == twime.ReplaceModeFixStyleReplace)
+	known, orderID, err := l.orderByRequest(req.OrderID, req.OrigClientOrderID, req.Symbol, &mode)
 	if err != nil {
 		return nil, err
 	}
