@@ -156,6 +156,9 @@ type instrumentBook struct {
 	asm         snapshotAssembler
 	changed     bool
 	lossChecked bool // Полный снимок покрывает последний пропуск Incremental.
+
+	// A fragment may precede confirmation of its session by a heartbeat or snapshot.
+	fragmentSession, fragmentRpt uint32
 }
 
 // BookSession — see file doc.
@@ -497,6 +500,8 @@ func (s *BookSession) processIncrementalLocked(p *simba.Packet, m simba.Message)
 		return
 	}
 	if !tx.open {
+		// Even a malformed first packet can stage deltas before it fails.
+		tx.header = inc
 		tx.first, tx.possDup = seq, h.IsPossDup()
 	}
 	s.afterEmptyBook = false
@@ -545,7 +550,7 @@ func (s *BookSession) processIncrementalLocked(p *simba.Packet, m simba.Message)
 		}
 	}
 	if !h.IsLastFragment() {
-		tx.open, tx.header, tx.version = true, inc, p.Version()
+		tx.open, tx.version = true, p.Version()
 		if !s.cfg.Offline || s.running.Load() {
 			s.armTailTimerLocked()
 		}
@@ -756,6 +761,29 @@ func (s *BookSession) corruptLocked(through uint32) {
 }
 
 func (s *BookSession) invalidateFeedLocked(through uint32) {
+	// A lost tail prevents commit, but a recovery snapshot must still
+	// cover the RptSeq observed in each instrument's staged updates.
+	for i := range s.tx.deltas {
+		var d = &s.tx.deltas[i]
+		var b = s.books[d.sec]
+		if b == nil {
+			continue
+		}
+		var id = s.tx.header.ExchangeTradingSessionID
+		if id == s.sessionID {
+			b.minRpt = max(b.minRpt, d.rpt)
+			continue
+		}
+		// A heartbeat may have confirmed the previous fragment's session
+		// without a covering snapshot for this instrument yet.
+		if b.fragmentSession != id {
+			if b.fragmentSession == s.sessionID {
+				b.minRpt = max(b.minRpt, b.fragmentRpt)
+			}
+			b.fragmentSession, b.fragmentRpt = id, 0
+		}
+		b.fragmentRpt = max(b.fragmentRpt, d.rpt)
+	}
 	s.discardTransactionLocked()
 	s.afterEmptyBook = false
 	s.postGapHeartbeat = 0
@@ -770,6 +798,7 @@ func (s *BookSession) invalidateFeedLocked(through uint32) {
 }
 
 func (s *BookSession) toLiveLocked(b *instrumentBook) {
+	b.fragmentSession, b.fragmentRpt = 0, 0
 	b.meta.generation++
 	b.meta.reason = ""
 	if b.state == BookCollecting {
@@ -797,6 +826,7 @@ func (s *BookSession) resetGenerationLocked() {
 	for _, b := range s.books {
 		s.invalidateBookLocked(b, s.feed.expected)
 		b.through, b.minRpt = s.feed.expected, 0
+		b.fragmentSession, b.fragmentRpt = 0, 0
 		b.repair = false
 	}
 	s.notifyChangedLocked()
@@ -1039,7 +1069,8 @@ func (s *BookSession) completeSnapshotLocked(b *instrumentBook) {
 			s.stats.SnapshotsDiscarded++
 			return
 		}
-	} else if a.R < b.minRpt {
+	}
+	if (!change && a.R < b.minRpt) || (a.session == b.fragmentSession && a.R < b.fragmentRpt) {
 		s.stats.SnapshotsDeferred++
 		return
 	}

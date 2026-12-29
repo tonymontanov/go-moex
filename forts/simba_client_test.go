@@ -266,6 +266,93 @@ func TestSIMBAClientAgeAndRpt(t *testing.T) {
 	}
 }
 
+func TestSIMBAClientLostTailRetainsRptFloor(t *testing.T) {
+	for _, mode := range []string{"timeout", "packet gap", "new session"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var c = seededClient(t, SIMBAClientConfig{GapTimeout: time.Second})
+				var start = clientUpdate(12) // RptSeq 2 follows the committed RptSeq 1.
+				binary.LittleEndian.PutUint16(start[6:], simba.FlagIncrementalPacket)
+				binary.LittleEndian.PutUint64(start[28+8+24:], 1) // No EndOfTransaction.
+				var heartbeat = incPacket(14, simba.FlagLastFragment, sbeHeader(simba.TemplateHeartbeat, 0))
+				binary.LittleEndian.PutUint64(heartbeat[8:], 140)
+				var stale, covering = clientSnapshot(2, 13, 1), clientSnapshot(3, 13, 2)
+				if mode == "new session" {
+					binary.LittleEndian.PutUint32(start[24:], 7563)
+					binary.LittleEndian.PutUint32(heartbeat[24:], 7563)
+					binary.LittleEndian.PutUint32(stale[36:], 7563)
+					binary.LittleEndian.PutUint32(covering[36:], 7563)
+				}
+				deliverClient(t, c, SIMBAOrderLog, start)
+
+				if mode == "packet gap" {
+					deliverClient(t, c, SIMBAOrderLog, heartbeat)
+				}
+				time.Sleep(2 * time.Second)
+				synctest.Wait()
+				if mode != "packet gap" {
+					binary.LittleEndian.PutUint32(heartbeat, 13)
+					deliverClient(t, c, SIMBAOrderLog, heartbeat)
+				}
+
+				var at = time.Unix(0, 150)
+				var lost = c.Snapshot(42, at)
+				if lost.Valid || lost.HasRptSeq || lost.Packet < 13 {
+					t.Fatal(lost)
+				}
+				// Both snapshots cover packet 13, but only the second covers the fragment.
+				deliverClient(t, c, SIMBAOrdersSnapshot, stale)
+				if v := c.Snapshot(42, at); v.Valid || v.HasBid || v.HasAsk {
+					t.Fatalf("stale snapshot published: %+v", v)
+				}
+				deliverClient(t, c, SIMBAOrdersSnapshot, covering)
+				if v := c.Snapshot(42, at); !v.Valid || v.RptSeq != 2 || v.Generation != 2 {
+					t.Fatal(v)
+				}
+			})
+		})
+	}
+}
+
+func TestSIMBAClientMalformedFirstPacketRptFloor(t *testing.T) {
+	var bad = clientUpdate(12) // RptSeq 2, LastFragment without EndOfTransaction.
+	binary.LittleEndian.PutUint32(bad[24:], 7563)
+	binary.LittleEndian.PutUint64(bad[28+8+24:], 1)
+	var at = time.Unix(0, 150)
+
+	t.Run("new session confirmed by heartbeat", func(t *testing.T) {
+		var c = seededClient(t, SIMBAClientConfig{Offline: true})
+		deliverClient(t, c, SIMBAOrderLog, bad)
+		if v := c.Snapshot(42, at); v.Valid || v.Reason != "incomplete_transaction" {
+			t.Fatal(v)
+		}
+		var heartbeat = incPacket(13, simba.FlagLastFragment, sbeHeader(simba.TemplateHeartbeat, 0))
+		binary.LittleEndian.PutUint32(heartbeat[24:], 7563)
+		binary.LittleEndian.PutUint64(heartbeat[8:], 130)
+		deliverClient(t, c, SIMBAOrderLog, heartbeat)
+		for _, rpt := range []uint32{1, 2} {
+			var snap = clientSnapshot(rpt+1, 13, rpt)
+			binary.LittleEndian.PutUint32(snap[36:], 7563)
+			deliverClient(t, c, SIMBAOrdersSnapshot, snap)
+			var v = c.Snapshot(42, at)
+			if v.Session != 7563 || v.Valid != (rpt == 2) || v.Valid && v.RptSeq != rpt {
+				t.Fatalf("snapshot RptSeq %d: %+v", rpt, v)
+			}
+		}
+	})
+
+	t.Run("other session before initial binding", func(t *testing.T) {
+		var c = NewSIMBAClient(SIMBAClientConfig{Offline: true})
+		t.Cleanup(c.EndOfInput)
+		c.Subscribe(42)
+		deliverClient(t, c, SIMBAOrderLog, bad)
+		deliverClient(t, c, SIMBAOrdersSnapshot, clientSnapshot(1, 12, 1))
+		if v := c.Snapshot(42, at); !v.Valid || v.Session != 7562 || v.RptSeq != 1 {
+			t.Fatal(v)
+		}
+	})
+}
+
 func TestSIMBAClientPhases(t *testing.T) {
 	halted := true
 	resolver := func(p SIMBAPacket, index int) (SIMBAGroupStatus, error) {
