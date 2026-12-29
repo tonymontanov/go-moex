@@ -127,7 +127,7 @@ func (s *BookSession) feedAcceptLocked(buf []byte) {
 	var h = p.Header()
 	if err != nil || !h.IsIncremental() || h.MsgSeqNum == 0 || h.IsStartOfSnapshot() || h.IsEndOfSnapshot() {
 		// Even a truncated header can identify a loss beyond expected.
-		s.corruptLocked(max(f.expected, simba.PacketHeaderSeq(buf)))
+		s.corruptIncrementalLocked(max(f.expected, simba.PacketHeaderSeq(buf)))
 		return
 	}
 	if h.SendingTime < f.lastReset {
@@ -154,7 +154,7 @@ func (s *BookSession) feedAcceptLocked(buf []byte) {
 		return
 	}
 	var seq = h.MsgSeqNum
-	if w := f.replayWindow; w != nil && seq >= w.left && seq <= w.right {
+	if w := f.replayWindow; w != nil && w.udp != nil && seq >= w.left && seq <= w.right {
 		if prev, seen := w.udp[seq]; !seen {
 			w.udp[seq] = bytes.Clone(buf)
 		} else if !bytes.Equal(prev, buf) {
@@ -171,7 +171,7 @@ func (s *BookSession) feedAcceptLocked(buf []byte) {
 		f.copies.remember(seq, buf)
 		f.expected++
 		if firstErr != nil || !ok {
-			s.corruptLocked(seq)
+			s.corruptIncrementalLocked(seq)
 		} else {
 			s.processIncrementalLocked(&p, first)
 		}
@@ -244,6 +244,7 @@ func (s *BookSession) feedDrainLocked() {
 		}
 		delete(f.pending, f.expected)
 		if buf == nil {
+			s.rejectReplayLocked(f.expected)
 			s.invalidateFeedLocked(f.expected)
 			f.expected++
 			continue
@@ -253,7 +254,7 @@ func (s *BookSession) feedDrainLocked() {
 		var p, _ = simba.ParsePacket(buf, 0) // checked before queueing
 		var first, valid, err = p.Next()
 		if err != nil || !valid {
-			s.corruptLocked(f.expected - 1)
+			s.corruptIncrementalLocked(f.expected - 1)
 			continue
 		}
 		s.processIncrementalLocked(&p, first)

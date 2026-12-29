@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"time"
 
@@ -205,6 +206,7 @@ func (c *SIMBAClient) Snapshot(id int32, at time.Time) SIMBAView {
 }
 
 // Recover synchronously settles all currently pending offline gaps in order.
+// It returns an error if the book session rejects an update in the replay window.
 // A failed request declares loss and requires a covering snapshot. Additional
 // ranges have independent per-pair limits and budget reservations.
 func (c *SIMBAClient) Recover(ctx context.Context) error {
@@ -235,6 +237,19 @@ func (c *SIMBAClient) Recover(ctx context.Context) error {
 type replayWindow struct {
 	left, right uint32
 	udp         map[uint32][]byte
+	rejected    uint32
+}
+
+// The feed cursor advances even on rejection. A transaction started in
+// the window can fail when a queued fragment beyond the window commits it.
+func (s *BookSession) rejectReplayLocked(seq uint32) {
+	var w = s.feed.replayWindow
+	if w == nil || w.rejected != 0 || seq <= w.left {
+		return
+	}
+	if seq <= w.right || s.tx.open && s.tx.first <= w.right {
+		w.rejected = seq
+	}
 }
 
 // prepareReplayLocked pins both original UDP neighbors before releasing the
@@ -252,7 +267,7 @@ func (c *SIMBAClient) prepareReplayLocked(parent context.Context) func() error {
 	f.replayCtx, f.replayCancel = ctx, cancel
 	var window *replayWindow
 	if left != 0 && right > left && right-left <= MaxSIMBAGap+1 && before != nil && after != nil && session != 0 {
-		window = &replayWindow{left, right, map[uint32][]byte{left: before, right: after}}
+		window = &replayWindow{left: left, right: right, udp: map[uint32][]byte{left: before, right: after}}
 	}
 	f.replayWindow = window
 	s.stats.Replays++
@@ -270,7 +285,7 @@ func (c *SIMBAClient) prepareReplayLocked(parent context.Context) func() error {
 		if f.replayCtx != ctx {
 			return context.Canceled
 		}
-		f.replayWindow, f.replayCtx, f.replayCancel = nil, nil, nil
+		f.replayCtx, f.replayCancel = nil, nil
 		if err == nil {
 			err = ctx.Err()
 		}
@@ -278,6 +293,7 @@ func (c *SIMBAClient) prepareReplayLocked(parent context.Context) func() error {
 			err = VerifySIMBAReplay(session, before, after, window.udp, pair)
 		}
 		if err != nil {
+			f.replayWindow = nil
 			s.stats.ReplayFailures++
 			if f.expected < right {
 				s.feedSkipGapLocked("paired replay failed")
@@ -304,14 +320,24 @@ func (c *SIMBAClient) prepareReplayLocked(parent context.Context) func() error {
 			}
 			return err
 		}
+		// Stop collecting UDP evidence, but track rejection through the
+		// pending right boundary drained by feedAcceptLocked.
+		window.udp = nil
+		var replayed uint64
 		for n := f.expected; n < right; n++ {
 			if n < f.expected {
 				continue
 			}
 			s.feedAcceptLocked(pair[0][n-left])
-			s.stats.ReplayedPackets++
+			replayed++
 		}
 		s.feedDrainLocked()
+		f.replayWindow = nil
+		if window.rejected != 0 {
+			s.stats.ReplayFailures++
+			return fmt.Errorf("forts: SIMBA update rejected at packet %d during replay", window.rejected)
+		}
+		s.stats.ReplayedPackets += replayed
 		return nil
 	}
 }
