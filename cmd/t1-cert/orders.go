@@ -243,13 +243,21 @@ func (o *orderFlow) run(ctx context.Context, p orderParams) error {
 	if err != nil {
 		return fmt.Errorf("2-5 replace: %w", err)
 	}
+	// Mode 0 carries the predecessor's working remainder into the new OrderID.
+	// Include fills received while the replacement was in flight.
+	left, err = option.remainder(a.fills)
+	if err != nil {
+		return fmt.Errorf("2-5: %w", err)
+	}
 	r := a.Replace
 	key := orderKey{r.TradingSessionID, r.OrderID}
 	if r.TradingSessionID != option.session || r.PrevOrderID != option.order ||
 		r.OrderID <= 0 || r.OrderID == twime.NullInt64 || issued[key] ||
-		r.Price != replace.Price || r.OrderQty != replace.OrderQty {
+		r.Price != replace.Price || left == 0 || r.OrderQty != left {
 		return errors.New("2-5: inconsistent OrderReplaceResponse")
 	}
+	// Keep both identities for late executions through the mass cancel summary.
+	option.prevOrder, option.prevClient = option.order, option.client
 	option.orderKey, option.client = key, r.ClOrdID
 	var proofErr error
 	for _, scope := range []struct {

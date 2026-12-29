@@ -13,34 +13,46 @@ type orderKey struct {
 
 type placedOrder struct {
 	orderKey
-	client   uint64
-	security int32
-	qty      uint32
+	client     uint64
+	security   int32
+	qty        uint32 // Original quantity, unchanged by a mode 0 replacement.
+	prevOrder  int64
+	prevClient uint64
 }
 
-// A 7019 reports the remaining quantity after the fill. Require a consistent
-// chain from the submitted quantity, counting each trade only once.
+// Replay the entire prefix from the original quantity. A late predecessor
+// fill reports its own remainder, but only its LastQty reduces the successor.
 func (p placedOrder) remainder(fills []twime.ExecutionSingleReport) (uint32, error) {
-	left := p.qty
-	seen := make(map[int64]twime.ExecutionSingleReport)
+	type tradeKey struct{ order, match int64 }
+	left, prevLeft := p.qty, p.qty
+	seen := make(map[tradeKey]twime.ExecutionSingleReport)
 	for _, f := range fills {
-		if f.TradingSessionID != p.session || f.OrderID != p.order {
+		previous := p.prevOrder != 0 && f.OrderID == p.prevOrder
+		if f.TradingSessionID != p.session || (!previous && f.OrderID != p.order) {
 			continue
 		}
-		if prev, ok := seen[f.TrdMatchID]; ok {
+		key := tradeKey{f.OrderID, f.TrdMatchID}
+		if prev, ok := seen[key]; ok {
 			if prev != f {
-				return 0, fmt.Errorf("conflicting execution for OrderID=%d TrdMatchID=%d", p.order, f.TrdMatchID)
+				return 0, fmt.Errorf("conflicting execution for OrderID=%d TrdMatchID=%d", f.OrderID, f.TrdMatchID)
 			}
 			continue
 		}
-		if f.SecurityID != p.security || f.Side != twime.SideBuy ||
-			(f.ClOrdID != 0 && f.ClOrdID != twime.NullUint64 && f.ClOrdID != p.client) ||
-			f.TrdMatchID <= 0 || f.TrdMatchID == twime.NullInt64 || f.LastQty == 0 ||
-			f.LastQty > left || f.OrderQty != left-f.LastQty {
-			return 0, fmt.Errorf("inconsistent execution for OrderID=%d", p.order)
+		client, before := p.client, left
+		if previous {
+			client, before = p.prevClient, prevLeft
 		}
-		seen[f.TrdMatchID] = f
-		left = f.OrderQty
+		if f.SecurityID != p.security || f.Side != twime.SideBuy ||
+			(f.ClOrdID != 0 && f.ClOrdID != twime.NullUint64 && f.ClOrdID != client) ||
+			f.TrdMatchID <= 0 || f.TrdMatchID == twime.NullInt64 || f.LastQty == 0 ||
+			f.LastQty > left || f.OrderQty != before-f.LastQty {
+			return 0, fmt.Errorf("inconsistent execution for OrderID=%d", f.OrderID)
+		}
+		seen[key] = f
+		left -= f.LastQty
+		if previous {
+			prevLeft = f.OrderQty
+		}
 	}
 	return left, nil
 }

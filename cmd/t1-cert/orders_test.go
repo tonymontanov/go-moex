@@ -60,6 +60,7 @@ type orderModel struct {
 	accepted     []twimetest.AcceptedOrder
 	fillOption   bool
 	massID       string
+	onReplace    func(twimetest.AcceptedOrder, uint64) bool
 	changeCancel func(*twime.OrderCancelResponse)
 }
 
@@ -80,6 +81,9 @@ func (m *orderModel) setup(g *twimetest.Gateway) {
 	g.SetScript(func(g *twimetest.Gateway, f twime.Frame) bool {
 		if f.Template() == twime.TemplateOrderReplaceRequest {
 			replacementID = twimetest.ClOrdID(f)
+			if m.onReplace != nil {
+				return m.onReplace(m.accepted[3], replacementID)
+			}
 		}
 		if f.Template() != twime.TemplateOrderMassCancelRequest {
 			return cancelSix(g, f)
@@ -486,6 +490,122 @@ func TestOrdersMassCancelEvidence(t *testing.T) {
 			a.MassCancel = twime.OrderMassCancelResponse{ClOrdID: req.ClOrdID, TotalAffectedOrders: tc.total}
 			if err := a.verifyMassCancel(req, []placedOrder{p}); (err == nil) != tc.valid {
 				t.Fatalf("valid=%t, err=%v", tc.valid, err)
+			}
+		})
+	}
+}
+
+func TestOrdersReplaceModeZeroAfterFill(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		filled     uint32
+		left       uint32
+		forgeReply bool
+		cancelQty  uint32
+		wantErr    string
+	}{
+		{"keep remainder", 4, 6, false, 6, ""},
+		{"echo original quantity", 4, 6, true, 10, "2-5"},
+		{"inconsistent fill", 4, 7, false, 7, "2-5"},
+		{"fully filled", 10, 0, true, 0, "2-5"},
+		{"cancel original quantity", 4, 6, false, 10, "2-7"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g, cfg, p, log := orderFixture(t)
+			var model orderModel
+			model.onReplace = func(old twimetest.AcceptedOrder, id uint64) bool {
+				// The predecessor trades after the request but before the reply.
+				g.Push(twime.ExecutionSingleReport{
+					ClOrdID: old.ClientID, OrderID: old.OrderID, SecurityID: old.SecurityID,
+					Side: twime.SideBuy, TradingSessionID: twimetest.AccountSession, TrdMatchID: 9,
+					LastPx: old.PriceMantissa, LastQty: tc.filled, OrderQty: tc.left,
+				})
+				if !tc.forgeReply {
+					return false
+				}
+				g.Push(twime.OrderReplaceResponse{
+					ClOrdID: id, PrevOrderID: old.OrderID, OrderID: old.OrderID + 1,
+					TradingSessionID: twimetest.AccountSession, Flags: twime.FlagReplace,
+					Price: p.replacePrice, OrderQty: tc.cancelQty,
+				})
+				return true
+			}
+			model.changeCancel = func(c *twime.OrderCancelResponse) {
+				if c.OrderQty == 10 {
+					c.OrderQty = tc.cancelQty
+				}
+			}
+			model.setup(g)
+			out, err := exerciseOrders(t.Context(), cfg, p)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("want failure at %s, got %v", tc.wantErr, err)
+				}
+				return
+			}
+			if err != nil || out.Count != 12 || strings.Count(log.String(), "OrderMassCancelRequest (") != 2 {
+				t.Fatalf("incomplete replacement and cancellation: %+v %v", out, err)
+			}
+		})
+	}
+}
+
+func TestOrdersReplaceModeZeroLateFill(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		cancelQty uint32
+		newFirst  bool
+		conflict  bool
+		wantErr   string
+	}{
+		{"late fill and replays", 5, false, false, ""},
+		{"stale cancellation", 6, false, false, "unexpected cancel"},
+		{"successor trades first", 3, true, false, ""},
+		{"conflicting replay", 5, false, true, "conflicting execution"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g, cfg, p, _ := orderFixture(t)
+			var first twime.ExecutionSingleReport
+			var model orderModel
+			model.onReplace = func(old twimetest.AcceptedOrder, _ uint64) bool {
+				first = twime.ExecutionSingleReport{
+					ClOrdID: old.ClientID, OrderID: old.OrderID, SecurityID: old.SecurityID,
+					Side: twime.SideBuy, TradingSessionID: twimetest.AccountSession, TrdMatchID: 9,
+					LastPx: old.PriceMantissa, LastQty: 4, OrderQty: 6,
+				}
+				g.Push(first)
+				return false
+			}
+			model.changeCancel = func(c *twime.OrderCancelResponse) {
+				if c.OrderQty != 10 {
+					return
+				}
+				// Replay the pre-replacement fill, then deliver a late match twice.
+				g.Push(first)
+				late := first
+				late.TrdMatchID, late.LastQty, late.OrderQty = 10, 1, 5
+				if tc.newFirst {
+					// The same match number on a different OrderID is distinct.
+					next := late
+					next.OrderID, next.ClOrdID = c.OrderID, c.ClOrdID
+					next.LastPx, next.LastQty, next.OrderQty = p.replacePrice, 2, 4
+					g.Push(next)
+				}
+				g.Push(late)
+				if tc.conflict {
+					late.LastPx++
+				}
+				g.Push(late)
+				c.OrderQty = tc.cancelQty
+			}
+			model.setup(g)
+			_, err := exerciseOrders(t.Context(), cfg, p)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "2-7") || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("want 2-7 %s, got %v", tc.wantErr, err)
 			}
 		})
 	}
