@@ -27,15 +27,26 @@ type TWIMEHistory struct {
 }
 
 type historyProof struct {
-	raw        twime.History
-	addr       string
-	login      [sha256.Size]byte
-	account    string
-	checkpoint *TWIMECheckpoint
+	raw          twime.History
+	addr         string
+	login        [sha256.Size]byte
+	account      string
+	checkpoint   *TWIMECheckpoint
+	massRequests map[int64]uint64 // Verified request ID by canceled order.
 }
 
 // TWIMECheckpointFill is an owned 7019 report already included in a snapshot.
 type TWIMECheckpointFill = twime.ExecutionSingleReport
+
+// TWIMECheckpointMassCancelOrder pairs the original 7017 with the request
+// verified by the owner. Its wire ClOrdID may identify the order instead.
+type TWIMECheckpointMassCancelOrder struct {
+	twime.OrderCancelResponse
+	RequestID uint64 // Zero only for an unattributed unsolicited reply.
+}
+
+// TWIMECheckpointMassCancelSummary is the final 7007 of a mass cancellation.
+type TWIMECheckpointMassCancelSummary = twime.OrderMassCancelResponse
 
 // TWIMECheckpoint describes a single-instrument position immediately before
 // ConfirmedNext. Fills must include all executions in this session already
@@ -49,6 +60,17 @@ type TWIMECheckpoint struct {
 	Quantity                          int64
 	AvgEntryPrice                     decimal.Decimal
 	Fills                             []TWIMECheckpointFill
+	// Retain each mass cancel 7017 by OrderID and each 7007 by ClOrdID
+	// for this session, including orders still awaiting their summary.
+	MassCancelOrders    []TWIMECheckpointMassCancelOrder
+	MassCancelSummaries []TWIMECheckpointMassCancelSummary
+}
+
+func (cp TWIMECheckpoint) clone() TWIMECheckpoint {
+	cp.Fills = slices.Clone(cp.Fills)
+	cp.MassCancelOrders = slices.Clone(cp.MassCancelOrders)
+	cp.MassCancelSummaries = slices.Clone(cp.MassCancelSummaries)
+	return cp
 }
 
 // TWIMEVerifyHistory must independently verify the durable checkpoint for
@@ -57,6 +79,8 @@ type TWIMECheckpoint struct {
 // Events include every sequence, including "system", "empty-book" and
 // "mass-cancel-order" (7017) and "mass-cancel" (7007). Reconcile individual
 // orders and summary counts against the original request and checkpoint.
+// Set MassCancelOrder.RequestID on verified individual replies before
+// returning. Do not modify the events concurrently with the read.
 // Missing replies, including 5007-5009, never establish a request outcome.
 // Verification must not publish state. Restore may still fail.
 type TWIMEVerifyHistory func(context.Context, TWIMECheckpoint, uint64, []TWIMEOrderEvent) error
@@ -108,8 +132,7 @@ func readTWIMEHistory(ctx context.Context, cfg moex.TWIMEConfig, expected uint64
 		if tail || verify == nil || !cfg.Journal.Guarded() || !checkpoint.valid(cfg.Account, expected) {
 			return TWIMEHistory{}, errInvalidHistory
 		}
-		snapshot := *checkpoint
-		snapshot.Fills = slices.Clone(checkpoint.Fills)
+		snapshot := checkpoint.clone()
 		checkpoint = &snapshot
 		raw, err = twime.ReadHistoryFrom(ctx, tc, expected, checkpoint.ConfirmedNext)
 	}
@@ -122,27 +145,55 @@ func readTWIMEHistory(ctx context.Context, cfg moex.TWIMEConfig, expected uint64
 		result.proof = &historyProof{raw: raw, addr: cfg.Addr, login: sha256.Sum256([]byte(cfg.Credentials)), account: cfg.Account, checkpoint: checkpoint}
 	}
 	if checkpoint != nil {
-		events, ok := rawOrderEvents(raw, checkpoint)
+		rows, ok := raw.Replies()
+		if !ok {
+			return TWIMEHistory{}, errInvalidHistory
+		}
+		events, ok := rawOrderEvents(rows, checkpoint)
 		if !ok || len(events) != len(raw.Hashes) {
 			return TWIMEHistory{}, errInvalidHistory
 		}
-		ownerCopy := *checkpoint
-		ownerCopy.Fills = slices.Clone(checkpoint.Fills)
-		if err := verify(ctx, ownerCopy, expected, events); err != nil {
+		if err := verify(ctx, checkpoint.clone(), expected, events); err != nil {
 			return TWIMEHistory{}, err
 		}
 		if err := ctx.Err(); err != nil {
 			return TWIMEHistory{}, err
 		}
+		if !result.proof.bindMassRequests(rows, events) {
+			return TWIMEHistory{}, errInvalidHistory
+		}
 	}
 	return result, nil
+}
+
+// Only the association comes from the verifier. Keep the original frame
+// authoritative and reject contradictory bindings on replay.
+func (p *historyProof) bindMassRequests(rows []twime.Reply, events []TWIMEOrderEvent) bool {
+	for i := range events {
+		m := events[i].MassCancelOrder
+		if m == nil || m.RequestID == 0 {
+			continue
+		}
+		r, ok := rows[i].Message.(twime.OrderCancelResponse)
+		if !ok || !r.MassCancelLeg() || r != m.OrderCancelResponse || m.RequestID == twime.NullUint64 {
+			return false
+		}
+		if p.massRequests == nil {
+			p.massRequests = make(map[int64]uint64)
+		}
+		if previous := p.massRequests[r.OrderID]; previous != 0 && previous != m.RequestID {
+			return false
+		}
+		p.massRequests[r.OrderID] = m.RequestID
+	}
+	return true
 }
 
 func (cp TWIMECheckpoint) valid(account string, serverNext uint64) bool {
 	if cp.ConfirmedNext == 0 || cp.ConfirmedNext > cp.PreviousServerNext || cp.PreviousServerNext > serverNext ||
 		cp.Session <= 0 || cp.Session == twime.NullInt32 ||
 		cp.SecurityID <= 0 || cp.SecurityID == twime.NullInt32 || cp.Symbol == "" || cp.Account != account || len(account) != twime.AccountLen ||
-		uint64(len(cp.Fills)) >= cp.ConfirmedNext {
+		uint64(len(cp.Fills)+len(cp.MassCancelOrders)+len(cp.MassCancelSummaries)) >= cp.ConfirmedNext {
 		return false
 	}
 	for _, c := range []byte(account) {
@@ -373,6 +424,7 @@ func (c *Client) RestoreTWIMEExecutions(h TWIMEHistory, symbol string, session i
 			c.twimeRequests[r.ClOrdID] = struct{}{}
 		}
 		if r.request != 0 {
+			c.twimeRequests[r.request] = struct{}{}
 			if _, settled := summaries[r.request]; !settled {
 				pending := c.twimeIntents[r.request]
 				pending.kind = twimeReqRecoveredMassCancel
@@ -408,34 +460,63 @@ func (p *historyProof) massCancelHistory(session int32, orders map[int64]orderCa
 	replies, complete := p.raw.Replies()
 	summaries := make(map[uint64]twime.OrderMassCancelResponse)
 	counts := make(map[uint64]int64)
+	addOrder := func(r twime.OrderCancelResponse, request uint64) bool {
+		if prev, seen := orders[r.OrderID]; seen {
+			return prev.OrderCancelResponse == r && (request == 0 || request == prev.request)
+		}
+		_, addressed := cancels[r.ClOrdID]
+		_, addressedRequest := cancels[request]
+		_, alreadyClosed := closed[r.OrderID]
+		group := request
+		if group == 0 {
+			group = r.ClOrdID
+		}
+		_, settled := summaries[group]
+		if r.TradingSessionID != session || !r.MassCancelLeg() || addressed || addressedRequest || alreadyClosed || settled {
+			return false
+		}
+		orders[r.OrderID] = orderCancelAck{OrderCancelResponse: r, request: request}
+		counts[group]++
+		return true
+	}
+	addSummary := func(r twime.OrderMassCancelResponse) bool {
+		if prev, seen := summaries[r.ClOrdID]; seen {
+			return prev == r
+		}
+		if _, addressed := cancels[r.ClOrdID]; !r.ValidSummary() || addressed || counts[r.ClOrdID] > int64(r.TotalAffectedOrders) {
+			return false
+		}
+		summaries[r.ClOrdID] = r
+		return true
+	}
+	// The checkpoint holds unique replies. Only the replay may contain
+	// copies of those replies, including a 7017 repeated after its 7007.
+	if cp := p.checkpoint; cp != nil {
+		for _, r := range cp.MassCancelOrders {
+			if r.RequestID == twime.NullUint64 || r.RequestID == 0 && !r.Unsolicited() ||
+				!addOrder(r.OrderCancelResponse, r.RequestID) {
+				return nil, false
+			}
+		}
+		for _, r := range cp.MassCancelSummaries {
+			if !addSummary(r) {
+				return nil, false
+			}
+		}
+		if len(orders) != len(cp.MassCancelOrders) || len(summaries) != len(cp.MassCancelSummaries) {
+			return nil, false
+		}
+	}
 	for _, row := range replies {
 		switch r := row.Message.(type) {
 		case twime.OrderMassCancelResponse:
-			if prev, seen := summaries[r.ClOrdID]; !r.ValidSummary() || (seen && prev != r) {
+			if !addSummary(r) {
 				return nil, false
 			}
-			if _, addressed := cancels[r.ClOrdID]; addressed || counts[r.ClOrdID] > int64(r.TotalAffectedOrders) {
-				return nil, false
-			}
-			summaries[r.ClOrdID] = r
 		case twime.OrderCancelResponse:
-			if r.TradingSessionID != session || !r.Flags.Has(twime.FlagMassCancel) {
-				continue
-			}
-			if prev, seen := orders[r.OrderID]; seen {
-				if prev.OrderCancelResponse != r {
-					return nil, false
-				}
-				continue
-			}
-			_, addressed := cancels[r.ClOrdID]
-			_, alreadyClosed := closed[r.OrderID]
-			_, settled := summaries[r.ClOrdID]
-			if !r.MassCancelLeg() || addressed || alreadyClosed || settled {
+			if r.TradingSessionID == session && r.Flags.Has(twime.FlagMassCancel) && !addOrder(r, p.massRequests[r.OrderID]) {
 				return nil, false
 			}
-			orders[r.OrderID] = orderCancelAck{OrderCancelResponse: r}
-			counts[r.ClOrdID]++
 		}
 	}
 	if len(orders) == 0 && len(summaries) == 0 {
@@ -454,11 +535,21 @@ func (p *historyProof) massCancelHistory(session int32, orders map[int64]orderCa
 		if _, summary := summaries[id]; summary {
 			return false
 		}
+		// Check the reverse binding too: a verified group cannot make
+		// a foreign ClOrdID another client ID for this order.
+		if r, canceled := orders[order]; canceled && r.request != 0 && !r.MatchesMassCancel(r.request, id) {
+			return false
+		}
 		if prev, known := owners[id]; known && prev != order {
 			return false
 		}
 		owners[id] = order
 		return true
+	}
+	for _, r := range orders {
+		if r.request != 0 && r.ClOrdID != r.request && !bind(r.ClOrdID, r.OrderID, r.TradingSessionID) {
+			return nil, false
+		}
 	}
 	if p.checkpoint != nil {
 		for _, f := range p.checkpoint.Fills {
@@ -486,6 +577,12 @@ func (p *historyProof) massCancelHistory(session int32, orders map[int64]orderCa
 		}
 	}
 	for order, r := range orders {
+		if r.request != 0 {
+			if _, bound := owners[r.request]; bound {
+				return nil, false
+			}
+			continue
+		}
 		if r.Unsolicited() {
 			continue
 		}
@@ -557,6 +654,9 @@ type TWIMEOrderEvent struct {
 	// TotalAffectedOrders is the signed count from a "mass-cancel" summary.
 	// Zero is valid. Session and Security are absent on this template.
 	TotalAffectedOrders int32
+	// MassCancelOrder holds a copy of the complete 7017. The verifier
+	// supplies RequestID when it can identify the owning request.
+	MassCancelOrder *TWIMECheckpointMassCancelOrder
 	// Lifecycle events and mass cancel summaries carry the wire timestamp.
 	EventID      int64
 	TradSesEvent uint8
@@ -570,14 +670,14 @@ func (h TWIMEHistory) OrderEvents() ([]TWIMEOrderEvent, bool) {
 	if !h.validRecovery() || h.proof.checkpoint != nil {
 		return nil, false
 	}
-	return rawOrderEvents(h.proof.raw, nil)
-}
-
-func rawOrderEvents(raw twime.History, cp *TWIMECheckpoint) ([]TWIMEOrderEvent, bool) {
-	rows, ok := raw.Replies()
+	rows, ok := h.proof.raw.Replies()
 	if !ok {
 		return nil, false
 	}
+	return rawOrderEvents(rows, nil)
+}
+
+func rawOrderEvents(rows []twime.Reply, cp *TWIMECheckpoint) ([]TWIMEOrderEvent, bool) {
 	out := make([]TWIMEOrderEvent, 0, len(rows))
 	for _, row := range rows {
 		e := TWIMEOrderEvent{Seq: row.Seq}
@@ -618,6 +718,7 @@ func rawOrderEvents(raw twime.History, cp *TWIMECheckpoint) ([]TWIMEOrderEvent, 
 				e.Kind = "cancel"
 			case cp != nil && r.MassCancelLeg():
 				e.Kind = "mass-cancel-order"
+				e.MassCancelOrder = &TWIMECheckpointMassCancelOrder{OrderCancelResponse: r}
 			default:
 				return nil, false
 			}

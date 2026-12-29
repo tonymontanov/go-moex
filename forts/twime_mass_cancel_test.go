@@ -232,6 +232,230 @@ func TestTWIMEMassCancelCheckpoint(t *testing.T) {
 	}
 }
 
+func TestTWIMEMassCancelCheckpointRestart(t *testing.T) {
+	cp := checkpointFixture()
+	first := twime.OrderCancelResponse{ClOrdID: 42, TradingSessionID: cp.Session, OrderID: 112, OrderQty: 1, Flags: twime.FlagMassCancel, Flags2: 7, Timestamp: 123}
+	second := first
+	second.OrderID++
+	summary := twime.OrderMassCancelResponse{ClOrdID: 42, TotalAffectedOrders: 2}
+	cp.PreviousServerNext, cp.ConfirmedNext = 3, 3
+	cp.MassCancelOrders = []TWIMECheckpointMassCancelOrder{{OrderCancelResponse: first, RequestID: 42}}
+	verify := func(_ context.Context, start TWIMECheckpoint, next uint64, events []TWIMEOrderEvent) error {
+		if !slices.Equal(start.MassCancelOrders, cp.MassCancelOrders) || next != 5 || len(events) != 2 ||
+			events[0].Seq != 3 || events[0].Kind != "mass-cancel-order" || events[0].MassCancelOrder == nil || events[0].MassCancelOrder.OrderCancelResponse != second ||
+			events[0].Order != second.OrderID || events[1].Seq != 4 || events[1].Kind != "mass-cancel" ||
+			events[1].ClientID != summary.ClOrdID || events[1].TotalAffectedOrders != 2 {
+			t.Fatal("wrong recovery suffix", next, events)
+		}
+		start.MassCancelOrders[0].Flags2++
+		events[0].MassCancelOrder.Flags2++
+		return nil
+	}
+	h, err := readCheckpointPipe(t, &cp, verify, cp.Fills[0], first, second, summary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp.MassCancelOrders[0].Timestamp++
+	c := checkpointClient(t)
+	if err := c.RestoreTWIMEExecutions(h, twSymbol, cp.Session); err != nil {
+		t.Fatal(err)
+	}
+	leg := twimeLeg{c: c}
+	if _, settled := leg.responseTerms(summary.ClOrdID); !settled || c.twimeMassSummaries[summary.ClOrdID] != summary ||
+		len(c.twimeCancels) != 0 || c.TWIMEState().Next != 5 || c.Account().GetSymbolPosition(twSymbol).Quantity != cp.Quantity {
+		t.Fatal("incorrect mass cancel state", c.TWIMEState())
+	}
+	for _, r := range []twime.OrderCancelResponse{first, second} {
+		var a TWIMEApplication
+		a.TemplateID, a.Cancel = twime.TemplateOrderCancelResponse, r
+		if err := leg.validateApplication(&a, &twimeReply{}); err != nil || !a.Duplicate {
+			t.Fatalf("replayed 7017 for order %d after restart: duplicate=%v err=%v", r.OrderID, a.Duplicate, err)
+		}
+	}
+}
+
+func TestTWIMEMassCancelCheckpointPrefix(t *testing.T) {
+	cp := checkpointFixture()
+	first := twime.OrderCancelResponse{ClOrdID: 42, TradingSessionID: cp.Session, OrderID: 112, OrderQty: 1, Flags: twime.FlagMassCancel}
+	summary := twime.OrderMassCancelResponse{ClOrdID: 42, TotalAffectedOrders: 1}
+	changed := first
+	changed.Flags2++
+	other := first
+	other.OrderID++
+	undercount := summary
+	undercount.TotalAffectedOrders = 0
+	for _, tc := range []struct {
+		name    string
+		settled bool
+		suffix  []twime.Marshaler
+		invalid bool
+	}{
+		{name: "pending"},
+		{name: "settled", settled: true},
+		{name: "duplicates", settled: true, suffix: []twime.Marshaler{first, summary}},
+		{name: "changed order", suffix: []twime.Marshaler{changed}, invalid: true},
+		{name: "changed summary", settled: true, suffix: []twime.Marshaler{undercount}, invalid: true},
+		{name: "late order", settled: true, suffix: []twime.Marshaler{other}, invalid: true},
+		{name: "undercount", suffix: []twime.Marshaler{other, summary}, invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			start := cp
+			start.MassCancelOrders = []TWIMECheckpointMassCancelOrder{{OrderCancelResponse: first, RequestID: 42}}
+			messages := []twime.Marshaler{cp.Fills[0], first}
+			if tc.settled {
+				start.MassCancelSummaries = []TWIMECheckpointMassCancelSummary{summary}
+				messages = append(messages, summary)
+			}
+			start.ConfirmedNext = uint64(len(messages)) + 1
+			start.PreviousServerNext = start.ConfirmedNext
+			h, err := readCheckpointPipe(t, &start, func(_ context.Context, saved TWIMECheckpoint, _ uint64, events []TWIMEOrderEvent) error {
+				if len(events) != len(tc.suffix) || !slices.Equal(saved.MassCancelSummaries, start.MassCancelSummaries) {
+					t.Fatal("wrong checkpoint boundary", saved, events)
+				}
+				if tc.settled {
+					saved.MassCancelSummaries[0].Timestamp++
+				}
+				return nil
+			}, append(messages, tc.suffix...)...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := checkpointClient(t)
+			err = c.RestoreTWIMEExecutions(h, twSymbol, cp.Session)
+			if tc.invalid {
+				if !errors.Is(err, errInvalidHistory) || c.twimeRestored || c.TWIMEState().Next != 0 || len(c.twimeOrderCancels) != 0 {
+					t.Fatal("published conflicting prefix", err, c.TWIMEState())
+				}
+				return
+			}
+			if err != nil || c.twimeOrderCancels[first.OrderID].OrderCancelResponse != first {
+				t.Fatal("lost individual cancel", err)
+			}
+			leg := twimeLeg{c: c}
+			var a TWIMEApplication
+			a.TemplateID, a.MassCancel = twime.TemplateOrderMassCancelResponse, summary
+			if err := leg.validateApplication(&a, &twimeReply{}); err != nil || a.Duplicate != tc.settled {
+				t.Fatal("incorrect summary replay", err, a)
+			}
+			if !tc.settled {
+				a.MassCancel = undercount
+				if err := leg.validateApplication(&a, &twimeReply{}); !errors.Is(err, ErrTWIMEApply) {
+					t.Fatal("late summary ignored the confirmed order", err)
+				}
+			}
+		})
+	}
+}
+
+func TestTWIMEMassCancelCheckpointRequest(t *testing.T) {
+	for _, id := range []uint64{41, 42, twime.NullUint64} {
+		cp := checkpointFixture()
+		cp.Fills[0].ClOrdID = 41
+		r := twime.OrderCancelResponse{ClOrdID: id, OrderID: cp.Fills[0].OrderID, OrderQty: cp.Fills[0].OrderQty,
+			TradingSessionID: cp.Session, Flags: twime.FlagMassCancel}
+		cp.ConfirmedNext, cp.PreviousServerNext = 3, 3
+		cp.MassCancelOrders = []TWIMECheckpointMassCancelOrder{{OrderCancelResponse: r, RequestID: 42}}
+		h, err := readCheckpointPipe(t, &cp, func(context.Context, TWIMECheckpoint, uint64, []TWIMEOrderEvent) error {
+			return nil
+		}, cp.Fills[0], r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := checkpointClient(t)
+		if err := c.RestoreTWIMEExecutions(h, twSymbol, cp.Session); err != nil {
+			t.Fatal(err)
+		}
+		leg := twimeLeg{c: c}
+		var a TWIMEApplication
+		a.TemplateID, a.MassCancel.ClOrdID = twime.TemplateOrderMassCancelResponse, 42
+		if err := leg.validateApplication(&a, &twimeReply{}); !errors.Is(err, ErrTWIMEApply) {
+			t.Fatalf("accepted late zero count for 7017 ClOrdID=%d: %v", id, err)
+		}
+		a.MassCancel.TotalAffectedOrders = 1
+		leg.handleApplication(a.Application)
+		if c.twimeMassSummaries[42] != a.MassCancel || c.TWIMEFillConflict() {
+			t.Fatal("late summary did not settle recovered request", id)
+		}
+	}
+}
+
+func TestTWIMEMassCancelCheckpointForeignClientID(t *testing.T) {
+	for _, source := range []string{"checkpoint", "replay"} {
+		t.Run(source, func(t *testing.T) {
+			cp := checkpointFixture()
+			cp.Fills[0].ClOrdID = 41
+			r := twime.OrderCancelResponse{ClOrdID: 43, OrderID: cp.Fills[0].OrderID, OrderQty: cp.Fills[0].OrderQty,
+				TradingSessionID: cp.Session, Flags: twime.FlagMassCancel}
+			if source == "checkpoint" {
+				cp.ConfirmedNext, cp.PreviousServerNext = 3, 3
+				cp.MassCancelOrders = []TWIMECheckpointMassCancelOrder{{OrderCancelResponse: r, RequestID: 42}}
+			}
+			verify := func(_ context.Context, _ TWIMECheckpoint, _ uint64, events []TWIMEOrderEvent) error {
+				if source == "replay" {
+					events[0].MassCancelOrder.RequestID = 42
+				}
+				return nil
+			}
+			h, err := readCheckpointPipe(t, &cp, verify, cp.Fills[0], r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := checkpointClient(t)
+			err = c.RestoreTWIMEExecutions(h, twSymbol, cp.Session)
+			if !errors.Is(err, errInvalidHistory) || c.twimeRestored || c.TWIMEState().Next != 0 ||
+				len(c.twimeRequests) != 0 || len(c.twimeOrderCancels) != 0 {
+				t.Fatal("foreign ClOrdID accepted or state published", err, c.twimeRequests)
+			}
+		})
+	}
+}
+
+func TestTWIMEMassCancelCheckpointLateSummary(t *testing.T) {
+	cp := checkpointFixture()
+	first := twime.OrderCancelResponse{ClOrdID: 42, TradingSessionID: cp.Session, OrderID: 112, OrderQty: 1, Flags: twime.FlagMassCancel}
+	second := first
+	second.ClOrdID, second.OrderID = twime.NullUint64, 113
+	cp.ConfirmedNext, cp.PreviousServerNext = 3, 3
+	cp.MassCancelOrders = []TWIMECheckpointMassCancelOrder{{OrderCancelResponse: first, RequestID: 42}}
+	conflict := func(_ context.Context, _ TWIMECheckpoint, _ uint64, events []TWIMEOrderEvent) error {
+		events[0].MassCancelOrder.RequestID = 42
+		events[1].MassCancelOrder.RequestID = 43
+		return nil
+	}
+	if h, err := readCheckpointPipe(t, &cp, conflict, cp.Fills[0], first, second, second); !errors.Is(err, errInvalidHistory) || h.proof != nil {
+		t.Fatal("same 7017 attributed to two requests", err)
+	}
+	var saved *TWIMECheckpointMassCancelOrder
+	h, err := readCheckpointPipe(t, &cp, func(_ context.Context, _ TWIMECheckpoint, _ uint64, events []TWIMEOrderEvent) error {
+		if len(events) != 1 || events[0].Order != second.OrderID || events[0].MassCancelOrder == nil {
+			t.Fatal("wrong individual cancel", events)
+		}
+		saved = events[0].MassCancelOrder
+		saved.RequestID = 42
+		return nil
+	}, cp.Fills[0], first, second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved.RequestID++
+	c := checkpointClient(t)
+	if err := c.RestoreTWIMEExecutions(h, twSymbol, cp.Session); err != nil {
+		t.Fatal(err)
+	}
+	leg := twimeLeg{c: c}
+	var a TWIMEApplication
+	a.TemplateID = twime.TemplateOrderMassCancelResponse
+	a.MassCancel = twime.OrderMassCancelResponse{ClOrdID: 42, TotalAffectedOrders: 1}
+	if err := leg.validateApplication(&a, &twimeReply{}); !errors.Is(err, ErrTWIMEApply) {
+		t.Fatal("late summary missed the recovered order", err)
+	}
+	a.MassCancel.TotalAffectedOrders = 2
+	leg.handleApplication(a.Application)
+	if c.twimeMassSummaries[42] != a.MassCancel || c.TWIMEFillConflict() {
+		t.Fatal("late summary rejected")
+	}
+}
+
 func TestTWIMEMassCancelScope(t *testing.T) {
 	c, g, leg := managedPipe(t, nil)
 	bindMassFuture(t, c)
