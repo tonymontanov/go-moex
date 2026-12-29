@@ -332,3 +332,37 @@ func TestPacerConfirmPreservesOrder(t *testing.T) {
 		t.Fatal(w, err, p.InFlight())
 	}
 }
+
+func TestPacerStaleConfirmationKeepsWaiter(t *testing.T) {
+	clk := newFakeClock()
+	p := NewPacer(1, clk.now)
+	order := tradingBatch{regular: 1}
+	stale, err := p.reserve(order, false)
+	if err != nil || stale.ticket == 0 {
+		t.Fatal(stale, err)
+	}
+	clk.advance(time.Second)
+	current, err := p.reserve(order, false)
+	if err != nil || current.ticket == 0 {
+		t.Fatal(current, err)
+	}
+	waiter, err := p.reserve(tradingBatch{cancels: 1}, true)
+	if err != nil || waiter.wait != time.Second || waiter.refunded == nil {
+		t.Fatal(waiter, err)
+	}
+	if err := p.confirm(stale); err == nil {
+		t.Fatal("expired ticket took a reused slot")
+	}
+	p.refund(stale.ticket)
+	select {
+	case <-waiter.refunded:
+		t.Fatal("stale ticket signaled capacity still in use")
+	default:
+	}
+	p.refund(current.ticket)
+	select {
+	case <-waiter.refunded:
+	default:
+		t.Fatal("current ticket did not wake the waiter")
+	}
+}

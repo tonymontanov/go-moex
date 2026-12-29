@@ -9,12 +9,15 @@ import (
 
 type discardConn struct{ net.Conn }
 
+func (discardConn) SetWriteDeadline(time.Time) error { return nil }
+
 func (discardConn) Write(b []byte) (int, error) { return len(b), nil }
 
 // Use a synthetic pacer clock so admission never waits for a new window.
 func sendSession(conn net.Conn, j *Journal) *Session {
 	var now time.Time
 	return &Session{
+		writeMu: make(sessionLock, 1), recMu: make(sessionLock, 1),
 		cfg: Config{Journal: j}, conn: conn, met: newMetrics(nil),
 		wbuf: make([]byte, 0, 4096), closing: make(chan struct{}), done: make(chan struct{}), recovered: closedCh,
 		pacer: NewPacer(1, func() time.Time {

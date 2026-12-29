@@ -34,6 +34,8 @@ type recordConn struct {
 	wire bytes.Buffer
 }
 
+func (c *recordConn) SetWriteDeadline(time.Time) error { return nil }
+
 func (c *recordConn) Close() error { return nil }
 
 func (c *recordConn) Write(b []byte) (int, error) { return c.wire.Write(b) }

@@ -291,11 +291,7 @@ func (l *twimeLeg) close() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	err := l.sess.Terminate(ctx)
-	if errors.Is(err, context.DeadlineExceeded) {
-		return nil // socket was closed by Terminate's fallback.
-	}
-	return err
+	return l.sess.Terminate(ctx)
 }
 
 func (l *twimeLeg) notConnected() error {
@@ -444,6 +440,8 @@ func (l *twimeLeg) sendErr(err error) error {
 		return moex.NewError(moex.TransportTWIME, moex.ErrorKindProtocol, "", "forts: TWIME not sent", err)
 	case errors.Is(err, twime.ErrBatchTooLarge), errors.As(err, &be):
 		return moex.NewError(moex.TransportTWIME, moex.ErrorKindRateLimit, "", "forts: TWIME trading budget", err)
+	case errors.Is(err, twime.ErrWriteTimeout):
+		return moex.NewError(moex.TransportTWIME, moex.ErrorKindNetwork, "", "forts: TWIME write timeout", err)
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		return err
 	}
@@ -1845,11 +1843,25 @@ type TWIMEState struct {
 func (c *Client) TWIMEState() TWIMEState {
 	c.twimeMu.Lock()
 	defer c.twimeMu.Unlock()
-	l := c.twimeLeg
-	if l == nil {
-		return c.twimeLast
+	// SequenceState can wait behind a stalled write during recovery.
+	// Keep Close and protective cancellations able to reach the session.
+	var l *twimeLeg
+	var progress twime.Progress
+	var next uint64
+	var recovering bool
+	for {
+		l = c.twimeLeg
+		if l == nil {
+			return c.twimeLast
+		}
+		closing := l.closing
+		c.twimeMu.Unlock()
+		progress, next, recovering = l.sess.SequenceState()
+		c.twimeMu.Lock()
+		if c.twimeLeg == l && l.closing == closing {
+			break
+		}
 	}
-	progress, next, recovering := l.sess.SequenceState()
 	state := TWIMEState{ServerNext: next, Next: next, Received: progress.Received, Decoded: progress.Decoded, Applied: progress.Applied}
 	state.Closing = l.closing
 	state.InitialNext = l.sess.InitialNextSeqNo()

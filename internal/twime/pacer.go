@@ -260,8 +260,12 @@ func (p *Pacer) confirm(r reservation) error {
 	}
 	// Exclude our own charge before checking both penalty and capacity.
 	// An expired ticket's slots may already belong to another sender.
-	p.removeLocked(r.ticket)
+	removed := p.removeLocked(r.ticket)
 	if wait := p.waitLocked(r.batch, now); wait > 0 {
+		// The caller's later refund can no longer find this ticket.
+		if removed {
+			p.notifyRefundLocked()
+		}
 		p.waits++
 		return &BudgetError{Wait: wait}
 	}
@@ -277,15 +281,19 @@ func (p *Pacer) refund(ticket uint64) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	before := p.n
-	p.removeLocked(ticket)
-	if before != p.n && p.refunded != nil {
+	if p.removeLocked(ticket) {
+		p.notifyRefundLocked()
+	}
+}
+
+func (p *Pacer) notifyRefundLocked() {
+	if p.refunded != nil {
 		close(p.refunded)
 		p.refunded = nil
 	}
 }
 
-func (p *Pacer) removeLocked(ticket uint64) {
+func (p *Pacer) removeLocked(ticket uint64) bool {
 	kept := 0
 	for i := 0; i < p.n; i++ {
 		stamp := p.stamps[(p.head+i)%p.limit]
@@ -300,7 +308,9 @@ func (p *Pacer) removeLocked(ticket uint64) {
 		}
 		kept++
 	}
+	removed := kept != p.n
 	p.n = kept
+	return removed
 }
 
 // Penalize pauses admission for d from now (FloodReject.PenaltyRemain).
