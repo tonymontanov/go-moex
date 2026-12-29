@@ -21,6 +21,7 @@ type CreateOrderRequest struct {
 	// Price — limit price. Mandatory: FORTS FIX Gate has no Market OrdType
 	// (see enums.go doc) — pass an aggressive price + TimeInForceIOC/FOK to
 	// emulate one. Must be nonzero and exactly representable in Price16.5.
+	// TWIME requires a positive price.
 	// SetFuturesDirectory additionally enforces the confirmed price step.
 	Price decimal.Decimal
 	// Quantity — order size in contracts (must be > 0).

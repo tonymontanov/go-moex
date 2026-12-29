@@ -311,6 +311,7 @@ func TestTWIMEConfirmedStep(t *testing.T) {
 		}
 		rejectBoth("1.25", nil) // The A/B definition has a 0.5 step.
 		rejectBoth("1.000001", nil)
+		rejectBoth("-0.5", nil) // Exact and on tick, but negative.
 		c.SetSecurityID(req.Symbol, alumID+1)
 		rejectBoth("1.5", nil)
 		c.SetSecurityID(req.Symbol, alumID)
@@ -375,6 +376,9 @@ func TestFIXExactOrderParameters(t *testing.T) {
 		t.Fatal("wrong transport")
 	}
 	tr.SetFuturesDirectory(orderDirectoryFixture(t), futureSession, time.Minute)
+	if p, err := tr.orderParams(t.Context(), "ANU6", 0, decimal.RequireFromString("-0.5"), 1, false); err != nil || p.price != -50000 {
+		t.Fatal("signed FIX price", p.price, err)
+	}
 	for _, tc := range []struct {
 		price string
 		qty   int64

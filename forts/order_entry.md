@@ -121,7 +121,13 @@ already observed with that ID.
 
 ## Exact prices and confirmed ticks
 
-CreateOrder and ModifyOrder accept nonzero, exact Price16.5 values.
+CreateOrder and ModifyOrder require exact Price16.5 values. FIX requires
+a nonzero price. TWIME requires a positive price for both requests and
+executions (`LastPx`). The SDK rejects negative prices in order replies
+and executions before publishing them, including during Recovery.
+The [signed Decimal5 encoding](../docs/twime-notes-2026-09-15.md)
+does not establish whether the exchange accepts negative prices.
+
 Extra trailing zeros are harmless. Prices requiring rounding, such as
 `1.000001`, fail locally. Quantities are whole contracts. TWIME accepts
 1 through 4294967294, with zero allowed only as NewQuantity to keep the
@@ -148,7 +154,7 @@ against that definition. Without a pin, the directory resolves a unique
 symbol across both lines. Stale, incomplete or conflicting data blocks
 submission. Passing nil also blocks submission. The check runs before
 reservation. Use the send guard for revocation while queued. Clients
-that never configure a directory retain wire-only price validation.
+that never configure a directory still check price format and sign.
 SetSecurityID supplies no tick data.
 
 ## TWIME cancellation by symbol

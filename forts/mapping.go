@@ -72,6 +72,17 @@ func mantissaFromDecimal(d decimal.Decimal) (int64, bool) {
 	return m, m >= -limit && m <= limit
 }
 
+// Apply the Recovery price bounds to TWIME limits and executions.
+// Decimal5 encoding alone does not establish that signed prices are tradable.
+func validTWIMEPrice(price int64) bool {
+	return price > 0 && price != twime.NullInt64
+}
+
+// Keep zero valid in acknowledgement and leg fields, never in LastPx.
+func validTWIMEReportedPrice(price int64) bool {
+	return price == 0 || validTWIMEPrice(price)
+}
+
 type orderParams struct {
 	symbol, alias         string
 	price, quantity       int64
@@ -116,6 +127,9 @@ func (tc *TradingClient) orderParams(ctx context.Context, symbol string, expecte
 	m, ok := mantissaFromDecimal(price)
 	if !ok || m == 0 {
 		return orderParams{}, moex.NewError(transport, moex.ErrorKindInvalidRequest, "", "forts: non-zero exact Price16.5 required", nil)
+	}
+	if transport == moex.TransportTWIME && !validTWIMEPrice(m) {
+		return orderParams{}, moex.NewError(transport, moex.ErrorKindInvalidRequest, "", "forts: positive TWIME price required", nil)
 	}
 	// Only TWIME has an explicit keep-quantity mode. FIX uses Int64.
 	if quantity < 0 || (quantity == 0 && !(replace && transport == moex.TransportTWIME)) ||

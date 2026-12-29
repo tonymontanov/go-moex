@@ -201,6 +201,11 @@ func (cp TWIMECheckpoint) valid(account string, serverNext uint64) bool {
 			return false
 		}
 	}
+	for _, fill := range cp.Fills {
+		if !validTWIMEPrice(fill.LastPx) {
+			return false
+		}
+	}
 	return cp.Quantity == 0 && cp.AvgEntryPrice.IsZero() || cp.Quantity != 0 && cp.AvgEntryPrice.IsPositive()
 }
 
@@ -391,7 +396,7 @@ func (c *Client) RestoreTWIMEExecutions(h TWIMEHistory, symbol string, session i
 			return invalid
 		}
 	}
-	summaries, ok := p.massCancelHistory(session, massOrders, closed, cancels)
+	summaries, ok := p.reconcileOrderReplies(session, massOrders, closed, cancels)
 	if !ok {
 		return invalid
 	}
@@ -452,10 +457,11 @@ func (c *Client) RestoreTWIMEExecutions(h TWIMEHistory, symbol string, session i
 	return nil
 }
 
+// Check new order prices even though restore does not recreate open orders.
 // A recovered 7017 can identify either the order or the whole group.
 // Keep both namespaces separate from addressed cancels. A suffix can
 // begin inside a group, so only its verifier can check the full count.
-func (p *historyProof) massCancelHistory(session int32, orders map[int64]orderCancelAck,
+func (p *historyProof) reconcileOrderReplies(session int32, orders map[int64]orderCancelAck,
 	closed map[int64]uint64, cancels map[uint64]cancelAck) (map[uint64]twime.OrderMassCancelResponse, bool) {
 	replies, complete := p.raw.Replies()
 	summaries := make(map[uint64]twime.OrderMassCancelResponse)
@@ -509,6 +515,10 @@ func (p *historyProof) massCancelHistory(session int32, orders map[int64]orderCa
 	}
 	for _, row := range replies {
 		switch r := row.Message.(type) {
+		case twime.NewOrderSingleResponse:
+			if r.TradingSessionID == session && !validTWIMEReportedPrice(r.Price) {
+				return nil, false
+			}
 		case twime.OrderMassCancelResponse:
 			if !addSummary(r) {
 				return nil, false
@@ -602,7 +612,7 @@ func (p *historyProof) massCancelHistory(session int32, orders map[int64]orderCa
 
 func validHistoryFill(r twime.ExecutionSingleReport) bool {
 	return r.OrderID > 0 && r.OrderID != twime.NullInt64 && r.TrdMatchID > 0 && r.TrdMatchID != twime.NullInt64 &&
-		r.LastPx > 0 && r.LastPx != twime.NullInt64 && r.LastQty > 0 && r.LastQty != twime.NullUint32 &&
+		validTWIMEPrice(r.LastPx) && r.LastQty > 0 && r.LastQty != twime.NullUint32 &&
 		r.OrderQty != twime.NullUint32 && (r.Side == twime.SideBuy || r.Side == twime.SideSell)
 }
 
@@ -626,7 +636,7 @@ type cancelAck struct {
 
 func validReplacement(r twime.OrderReplaceResponse) bool {
 	return r.ClOrdID != 0 && r.ClOrdID != twime.NullUint64 && validOrderID(r.OrderID) && validOrderID(r.PrevOrderID) &&
-		r.OrderID != r.PrevOrderID && r.OrderQty != twime.NullUint32
+		r.OrderID != r.PrevOrderID && r.OrderQty != twime.NullUint32 && validTWIMEReportedPrice(r.Price)
 }
 
 // RecoveredTWIMECancel подтверждает только адресный ответ на отмену одного
@@ -704,10 +714,13 @@ func rawOrderEvents(rows []twime.Reply, cp *TWIMECheckpoint) ([]TWIMEOrderEvent,
 			}
 			e.Kind, e.Session, e.Timestamp = "empty-book", r.TradingSessionID, r.Timestamp
 		case twime.NewOrderSingleResponse:
+			if !validTWIMEReportedPrice(r.Price) {
+				return nil, false
+			}
 			e.Kind, e.ClientID, e.Link, e.Order, e.Session, e.Security, e.Remaining, side = "new", r.ClOrdID, r.ClOrdLinkID, r.OrderID, r.TradingSessionID, r.SecurityID, r.OrderQty, r.Side
 			e.Price = decimalFromSIMBAMantissa(r.Price).String()
 		case twime.ExecutionSingleReport:
-			if cp != nil && !validHistoryFill(r) {
+			if !validTWIMEPrice(r.LastPx) || cp != nil && !validHistoryFill(r) {
 				return nil, false
 			}
 			e.Kind, e.ClientID, e.Link, e.Order, e.Session, e.Security, e.Remaining, side = "fill", r.ClOrdID, r.ClOrdLinkID, r.OrderID, r.TradingSessionID, r.SecurityID, r.OrderQty, r.Side
