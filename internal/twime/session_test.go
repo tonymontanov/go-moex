@@ -3,11 +3,13 @@ package twime_test
 import (
 	"bufio"
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/tonymontanov/go-moex/forts/twimetest"
@@ -246,6 +248,63 @@ func TestSessionServerSilent(t *testing.T) {
 	}
 }
 
+func TestSessionServerSilentLongClientInterval(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		serverMS uint32
+		want     time.Duration
+	}{
+		{"minimum", 1000, 2 * time.Second},
+		{"longer server interval", 1500, 3 * time.Second},
+		{"zero uses minimum", 0, 2 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				g, dial := pipeGateway(t)
+				g.SetKeepalive(tc.serverMS)
+				g.SetSilent(true)
+				s, _ := dialTest(t, g, twime.Config{Dialer: dial, KeepaliveInterval: time.Minute})
+				g.Expect(twime.TemplateEstablish, time.Second)
+
+				// A server heartbeat moves the deadline without changing the client cadence.
+				time.Sleep(750 * time.Millisecond)
+				g.Push(twime.Sequence{NextSeqNo: 1})
+				start := time.Now()
+				select {
+				case <-s.Done():
+					if elapsed := time.Since(start); elapsed != tc.want || !errors.Is(s.Err(), twime.ErrServerSilent) {
+						t.Fatalf("session ended after %v with %v, want ErrServerSilent after %v", elapsed, s.Err(), tc.want)
+					}
+				case <-time.After(time.Minute):
+					t.Fatal("silent gateway not detected")
+				}
+				if len(g.Inbound()) != 0 {
+					t.Fatal("unexpected client heartbeat")
+				}
+			})
+		})
+	}
+}
+
+func TestSessionServerSilentAtHeartbeat(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g, dial := pipeGateway(t)
+		g.SetKeepalive(1000)
+		g.SetSilent(true)
+		// The first client heartbeat and the server deadline both fall at 2s.
+		s, _ := dialTest(t, g, twime.Config{Dialer: dial, KeepaliveInterval: 4 * time.Second})
+		g.Expect(twime.TemplateEstablish, time.Second)
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if !errors.Is(s.Err(), twime.ErrServerSilent) {
+			t.Fatalf("Err = %v, want ErrServerSilent", s.Err())
+		}
+		if len(g.Inbound()) != 0 {
+			t.Fatal("sent a heartbeat at the server silence deadline")
+		}
+	})
+}
+
 func TestSessionRecoveryOnReconnect(t *testing.T) {
 	g := twimetest.New(t)
 	// The client saw 1..4 in a previous session; 5..27 happened while it
@@ -460,6 +519,40 @@ func TestSessionRejectsReachHandler(t *testing.T) {
 	}
 	if s.NextSeqNo() != 2 {
 		t.Fatalf("NextSeqNo %d", s.NextSeqNo())
+	}
+}
+
+func TestSessionShortBusinessMessageRejectEndsSession(t *testing.T) {
+	g, cfg := recoveryPipe(t, 1)
+	s, frames := dialTest(t, g, cfg)
+	g.Expect(twime.TemplateEstablish, time.Second)
+
+	reject := twime.BusinessMessageReject{ClOrdID: 8, OrdRejReason: 4103}
+	g.Write(reject.Append(nil))
+	f := frames.next(t, time.Second)
+	if got, err := f.BusinessMessageReject(); err != nil || got != reject || f.SeqNo != 0 {
+		t.Fatalf("business reject %+v seq %d %v", got, f.SeqNo, err)
+	}
+
+	// Send a complete but undersized block followed by a valid application frame.
+	const size = twime.BlockLengthBusinessMessageReject - 1
+	raw := reject.Append(nil)
+	binary.LittleEndian.PutUint16(raw, size)
+	g.Write(twime.EmptyBook{TradingSessionID: 1}.Append(raw[:len(raw)-1]))
+	select {
+	case <-s.Done():
+	case got := <-frames.ch:
+		t.Fatalf("handler received template %d after short reject", got.Template())
+	case <-time.After(time.Second):
+		t.Fatal("session survived a short business reject")
+	}
+	var short *twime.ErrShortBlock
+	if !errors.As(s.Err(), &short) || short.Template != twime.TemplateBusinessMessageReject ||
+		short.Got != size || short.Want != twime.BlockLengthBusinessMessageReject {
+		t.Fatalf("unexpected session error: %v", s.Err())
+	}
+	if len(frames.ch) != 0 || s.NextSeqNo() != 1 {
+		t.Fatalf("pending frames=%d next=%d", len(frames.ch), s.NextSeqNo())
 	}
 }
 

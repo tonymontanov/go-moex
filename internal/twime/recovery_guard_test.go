@@ -22,6 +22,154 @@ func recoveryPipe(t *testing.T, next uint64) (*twimetest.Gateway, twime.Config) 
 		Dialer: func(context.Context, string) (net.Conn, error) { return conn, nil }}
 }
 
+func TestRecoveryProgressTimeout(t *testing.T) {
+	for _, mode := range []string{"silent", "heartbeat", "partial"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				g, cfg := recoveryPipe(t, 5)
+				cfg.KeepaliveInterval = time.Minute
+				g.SetKeepalive(60000)
+				g.SetNextSeq(7)
+				g.SetScript(func(_ *twimetest.Gateway, f twime.Frame) bool {
+					return f.Template() == twime.TemplateRetransmitRequest
+				})
+				s, _ := dialTest(t, g, cfg)
+				g.Expect(twime.TemplateEstablish, time.Second)
+				req := g.Expect(twime.TemplateRetransmitRequest, time.Second)
+				sent := make(chan error, 1)
+				go func() { sent <- s.Send(t.Context(), nos(1)) }()
+				want := uint64(5)
+				time.Sleep(4 * time.Second)
+				switch mode {
+				case "heartbeat":
+					g.Write(twime.Sequence{NextSeqNo: 7}.Append(nil))
+				case "partial":
+					g.Write(twime.Retransmission{NextSeqNo: 5, Count: 2, RequestTimestamp: binary.LittleEndian.Uint64(req.Body)}.Append(nil))
+					time.Sleep(4 * time.Second)
+					g.Write(historyEvent(5).Append(nil))
+					time.Sleep(4 * time.Second)
+					want = 6
+				}
+				synctest.Wait()
+				if !s.Recovering() || len(sent) != 0 {
+					t.Fatal("recovery ended early", s.Err())
+				}
+				time.Sleep(time.Second)
+				synctest.Wait()
+				select {
+				case <-s.Done():
+				default:
+					t.Fatal("recovery still pending after five seconds without progress")
+				}
+				select {
+				case <-s.Recovered():
+				default:
+					t.Fatal("recovery waiters still blocked")
+				}
+				p, server, active := s.SequenceState()
+				if !errors.Is(s.Err(), twime.ErrRecovery) || active || server != 7 || p.Applied+1 != want || s.NextSeqNo() != want {
+					t.Fatal("wrong recovery boundary", p, server, active, s.Err())
+				}
+				if len(sent) != 1 || !errors.Is(<-sent, twime.ErrRecovery) || len(g.Inbound()) != 0 {
+					t.Fatal("waiting order was not rejected on timeout")
+				}
+			})
+		})
+	}
+}
+
+func TestRecoveryBlockedRequestWrite(t *testing.T) {
+	const timeout = 100 * time.Millisecond
+	t.Run("write lock", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			g, cfg := recoveryPipe(t, 1)
+			cfg.RecoveryTimeout = timeout
+			entered, release := make(chan struct{}), make(chan struct{})
+			cfg.SendGuard = func(context.Context, uint16, uint64) bool {
+				close(entered)
+				<-release
+				return true
+			}
+			s, _ := dialTest(t, g, cfg)
+			g.Expect(twime.TemplateEstablish, time.Second)
+			sent := make(chan error, 1)
+			go func() { sent <- s.Send(t.Context(), nos(1)) }()
+			<-entered
+			g.Push(twime.Sequence{NextSeqNo: 2})
+			time.Sleep(timeout)
+			synctest.Wait()
+			if !errors.Is(s.Err(), twime.ErrRecovery) {
+				t.Error("recovery timeout still waiting for the write lock", s.Err())
+			}
+			close(release)
+			if err := <-sent; err == nil || len(g.Inbound()) != 0 {
+				t.Fatal("late write after recovery timeout", err)
+			}
+		})
+	})
+	t.Run("next chunk", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			const next = twime.MaxRetransmitCount + 2
+			g, cfg := recoveryPipe(t, 1)
+			cfg.RecoveryTimeout = timeout
+			g.SetNextSeq(next)
+			resume := make(chan struct{})
+			defer close(resume)
+			g.SetScript(func(_ *twimetest.Gateway, f twime.Frame) bool {
+				if f.Template() != twime.TemplateRetransmitRequest {
+					return false
+				}
+				// Stop reading the pipe while the first block arrives.
+				<-resume
+				return true
+			})
+			s, _ := dialTest(t, g, cfg)
+			g.Expect(twime.TemplateEstablish, time.Second)
+			req := g.Expect(twime.TemplateRetransmitRequest, time.Second)
+			block := twime.Retransmission{RequestTimestamp: binary.LittleEndian.Uint64(req.Body),
+				NextSeqNo: 1, Count: twime.MaxRetransmitCount}.Append(nil)
+			for seq := uint64(1); seq <= twime.MaxRetransmitCount; seq++ {
+				block = historyEvent(seq).Append(block)
+			}
+			g.Write(block)
+			time.Sleep(timeout)
+			synctest.Wait()
+			select {
+			case <-s.Done():
+			default:
+				t.Fatal("second RetransmitRequest still blocked after RecoveryTimeout")
+			}
+			p, server, active := s.SequenceState()
+			if !errors.Is(s.Err(), twime.ErrRecovery) || active || server != next || p.Applied != twime.MaxRetransmitCount || s.NextSeqNo() != next-1 {
+				t.Fatal("wrong recovery boundary after blocked write", p, server, active, s.Err())
+			}
+		})
+	})
+	t.Run("login", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			g, cfg := recoveryPipe(t, 1)
+			cfg.RecoveryTimeout = timeout
+			resume := make(chan struct{})
+			defer close(resume)
+			g.SetScript(func(g *twimetest.Gateway, f twime.Frame) bool {
+				if f.Template() != twime.TemplateEstablish {
+					return false
+				}
+				g.Write(twime.EstablishmentAck{RequestTimestamp: binary.LittleEndian.Uint64(f.Body),
+					KeepaliveInterval: 1000, NextSeqNo: 2}.Append(nil))
+				<-resume
+				return true
+			})
+			start := time.Now()
+			s, err := twime.Dial(t.Context(), cfg)
+			var recovery *twime.RecoveryStartError
+			if s != nil || !errors.As(err, &recovery) || recovery.ServerNext != 2 || !errors.Is(err, twime.ErrRecovery) || time.Since(start) != timeout {
+				t.Fatal("expected recovery timeout during login", err, time.Since(start))
+			}
+		})
+	})
+}
+
 func TestRecoveryInvalidReply(t *testing.T) {
 	for _, name := range []string{"start", "timestamp", "empty", "short", "long", "nested", "disconnect", "heartbeat"} {
 		t.Run(name, func(t *testing.T) {
@@ -292,7 +440,7 @@ func TestRecoveryShort7019(t *testing.T) {
 }
 
 func TestRecoveryFinalApply(t *testing.T) {
-	for _, outcome := range []string{"success", "failure", "close"} {
+	for _, outcome := range []string{"success", "failure", "close", "timeout"} {
 		t.Run(outcome, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				g, conn := twimetest.NewPipe(t)
@@ -303,6 +451,7 @@ func TestRecoveryFinalApply(t *testing.T) {
 				release := make(chan struct{})
 				s, err := twime.Dial(t.Context(), twime.Config{
 					NextSeqNo: 5, Dialer: func(context.Context, string) (net.Conn, error) { return conn, nil },
+					RecoveryTimeout: time.Second,
 					Apply: func(a twime.Application) error {
 						if a.SeqNo == 6 {
 							if !a.Retransmitted || a.SystemEvent.EventID != 2 {
@@ -331,6 +480,13 @@ func TestRecoveryFinalApply(t *testing.T) {
 				}
 				if outcome == "close" {
 					_ = s.Close()
+				}
+				if outcome == "timeout" {
+					time.Sleep(time.Second)
+					synctest.Wait()
+					if !errors.Is(s.Err(), twime.ErrRecovery) {
+						t.Errorf("stalled apply: %v", s.Err())
+					}
 				}
 				close(release)
 				synctest.Wait()

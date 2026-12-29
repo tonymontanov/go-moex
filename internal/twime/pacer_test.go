@@ -319,7 +319,7 @@ func TestPacerConfirmPreservesOrder(t *testing.T) {
 		t.Fatal(later, err)
 	}
 	clk.advance(100 * time.Millisecond)
-	if err := p.confirm(a); err != nil {
+	if err := p.confirm(&a); err != nil {
 		t.Fatal(err)
 	}
 	// The first ticket is now the last to expire, after both later slots.
@@ -350,10 +350,11 @@ func TestPacerStaleConfirmationKeepsWaiter(t *testing.T) {
 	if err != nil || waiter.wait != time.Second || waiter.refunded == nil {
 		t.Fatal(waiter, err)
 	}
-	if err := p.confirm(stale); err == nil {
+	staleTicket := stale.ticket
+	if err := p.confirm(&stale); err == nil {
 		t.Fatal("expired ticket took a reused slot")
 	}
-	p.refund(stale.ticket)
+	p.refund(staleTicket)
 	select {
 	case <-waiter.refunded:
 		t.Fatal("stale ticket signaled capacity still in use")

@@ -107,7 +107,8 @@ func (c *SIMBAClient) handleInfo(packet SIMBAPacket) (err error) {
 			c.books.mu.Unlock()
 		}
 	}()
-	if err = c.directory.HandlePacket(packet); err != nil {
+	gap, err := c.directory.handlePacket(packet)
+	if err != nil {
 		return err
 	}
 	p, err := simba.ParsePacket(packet.Data, 0)
@@ -119,7 +120,7 @@ func (c *SIMBAClient) handleInfo(packet SIMBAPacket) (err error) {
 		return errors.New("forts: invalid SIMBA phase header")
 	}
 	if !h.IsIncremental() {
-		if !c.acceptInfoReplay(packet.Line) {
+		if !c.acceptInfoReplay(gap) {
 			return nil
 		}
 		return c.handlePhase(packet, p)
@@ -218,13 +219,13 @@ func (c *SIMBAClient) handleInfo(packet SIMBAPacket) (err error) {
 // Directory loss is independent of Incremental sequencing. Statuses may
 // follow the final definition, so wait for both legs to close a fresh
 // paired cycle before resuming publication.
-func (c *SIMBAClient) acceptInfoReplay(line byte) bool {
+func (c *SIMBAClient) acceptInfoReplay(gap bool) bool {
 	d, s, f := &c.directory, c.books, &c.info
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if d.lines[line-'A'].records == nil {
+	if gap {
 		c.replayPhaseGap = true
 		f.recoveryGeneration = 0
 		return false

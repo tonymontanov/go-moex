@@ -811,6 +811,350 @@ func TestTWIMELateFillChainSide(t *testing.T) {
 	}
 }
 
+func TestTWIMEReplaceSuccessorFillBeforeReply(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		mode        types.TWIMEReplaceMode
+		qty         int64
+		left, reply uint32
+		cum         int64
+	}{
+		{"total", types.TWIMEReplaceSetTotal, 8, 3, 3, 5},
+		{"total-stale", types.TWIMEReplaceSetTotal, 8, 3, 4, 5},
+		{"total-interleaved", types.TWIMEReplaceSetTotal, 8, 2, 2, 6},
+		{"total-null-client", types.TWIMEReplaceSetTotal, 8, 2, 2, 6},
+		{"keep", types.TWIMEReplaceKeepLeaves, 0, 5, 6, 5},
+		{"set", types.TWIMEReplaceSetLeaves, 8, 7, 7, 5},
+		{"filled", types.TWIMEReplaceSetLeaves, 1, 0, 1, 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, g, _ := managedPipe(t, confirmReply)
+				o := partialTWIMEOrder(t, c, g)
+				ack := twime.OrderReplaceResponse{ClOrdID: 42, PrevOrderID: o.OrderID, OrderID: 411, Price: 200000,
+					TradingSessionID: o.TradingSessionID, ClOrdLinkID: 18, OrderQty: tc.reply, Flags: twime.FlagReplace}
+				fill := twime.ExecutionSingleReport{ClOrdID: 42, OrderID: ack.OrderID, TradingSessionID: o.TradingSessionID,
+					ClOrdLinkID: 18, SecurityID: twSecurityID, Side: twime.SideBuy, TrdMatchID: 2, LastQty: 1, LastPx: 200000, OrderQty: tc.left}
+				if tc.name == "total-null-client" {
+					fill.OrderQty++
+				}
+				g.SetScript(func(g *twimetest.Gateway, f twime.Frame) bool {
+					if f.Template() != twime.TemplateOrderReplaceRequest {
+						return false
+					}
+					g.Push(fill)
+					g.Push(fill)
+					if tc.name == "total-interleaved" {
+						g.Push(twime.ExecutionSingleReport{ClOrdID: 41, OrderID: o.OrderID, TradingSessionID: o.TradingSessionID,
+							ClOrdLinkID: 17, SecurityID: twSecurityID, Side: twime.SideBuy, TrdMatchID: 3, LastQty: 1, LastPx: 100000, OrderQty: 5})
+					} else if tc.name == "total-null-client" {
+						next := fill
+						next.ClOrdID, next.TrdMatchID, next.LastPx, next.OrderQty = twime.NullUint64, 3, 100000, tc.left
+						g.Push(next)
+					}
+					g.Push(ack)
+					return true
+				})
+				got, err := c.Trading().ModifyOrder(t.Context(), types.ModifyOrderRequest{OrderID: o.OrderID,
+					ClientOrderID: "42", ClOrdLinkID: 18, NewPrice: decimal.NewFromInt(2), NewQuantity: tc.qty, ReplaceMode: tc.mode})
+				status := types.OrdStatusPartiallyFilled
+				if tc.left == 0 {
+					status = types.OrdStatusFilled
+				}
+				// One contract at 2, all other contracts at 1.
+				avg := decimal.NewFromInt(tc.cum + 1).Div(decimal.NewFromInt(tc.cum))
+				if err != nil || got.OrderID != ack.OrderID || got.ClientOrderID != "42" || got.Status != status ||
+					got.Quantity != tc.cum+int64(tc.left) || got.CumQty != tc.cum || got.LeavesQty != int64(tc.left) || !got.AvgPx.Equal(avg) {
+					t.Fatal("wrong successor", got, err, c.TWIMEState().Err)
+				}
+				g.Push(fill)
+				g.Push(ack)
+				synctest.Wait()
+				if tc.name == "total-null-client" {
+					next, ok := c.TWIMEExecution(o.TradingSessionID, twSecurityID, ack.OrderID, 3)
+					if !ok || next.ClientID != twime.NullUint64 {
+						t.Fatal("wire client ID changed", next)
+					}
+				}
+				exec, ok := c.TWIMEExecution(o.TradingSessionID, twSecurityID, ack.OrderID, fill.TrdMatchID)
+				orders := c.Trading().GetOpenOrders(twSymbol)
+				if !ok || exec.ClientID != 42 || c.Account().GetSymbolPosition(twSymbol).Quantity != tc.cum ||
+					c.openOrders[o.OrderID].Status != types.OrdStatusCanceled || c.twimeOrders[ack.OrderID].unpriced != 0 ||
+					(tc.left == 0 && len(orders) != 0) || (tc.left > 0 && (len(orders) != 1 || orders[0].OrderID != ack.OrderID)) ||
+					c.TWIMEState().Err != nil || c.TWIMEFillConflict() {
+					t.Fatal("wrong state after replay", exec, orders, c.TWIMEState())
+				}
+			})
+		})
+	}
+}
+
+func TestTWIMEReplaceSuccessorConflict(t *testing.T) {
+	for _, conflict := range []string{"previous-order", "excess", "different-successor", "cumulative-excess", "cumulative-excess-null-client", "predecessor-excess"} {
+		t.Run(conflict, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, g, _ := managedPipe(t, nil)
+				o := partialTWIMEOrder(t, c, g)
+				fill := twime.ExecutionSingleReport{ClOrdID: 42, OrderID: 411, TradingSessionID: o.TradingSessionID,
+					ClOrdLinkID: 18, SecurityID: twSecurityID, Side: twime.SideBuy, TrdMatchID: 2, LastQty: 1, LastPx: 200000, OrderQty: 3}
+				wantPosition, wantLeaves := int64(4), int64(6)
+				switch conflict {
+				case "previous-order":
+					fill.OrderID = o.OrderID
+				case "excess":
+					fill.OrderQty++
+				case "different-successor":
+					wantPosition++
+				case "predecessor-excess":
+					fill.LastQty, fill.OrderQty = 4, 0
+					wantPosition = 8
+				case "cumulative-excess", "cumulative-excess-null-client":
+					fill.OrderQty = 2
+					wantPosition, wantLeaves = 6, 5
+				}
+				g.SetScript(func(g *twimetest.Gateway, f twime.Frame) bool {
+					if f.Template() != twime.TemplateOrderReplaceRequest {
+						return false
+					}
+					g.Push(fill)
+					if conflict == "different-successor" {
+						g.Push(twime.OrderReplaceResponse{ClOrdID: 42, PrevOrderID: o.OrderID, OrderID: 412, Price: 200000,
+							TradingSessionID: o.TradingSessionID, ClOrdLinkID: 18, OrderQty: 3, Flags: twime.FlagReplace})
+					} else if conflict == "cumulative-excess" || conflict == "cumulative-excess-null-client" || conflict == "predecessor-excess" {
+						g.Push(twime.ExecutionSingleReport{ClOrdID: 41, OrderID: o.OrderID, TradingSessionID: o.TradingSessionID,
+							ClOrdLinkID: 17, SecurityID: twSecurityID, Side: twime.SideBuy, TrdMatchID: 3, LastQty: 1, LastPx: 100000, OrderQty: 5})
+						if conflict == "predecessor-excess" {
+							return true
+						}
+						fill.TrdMatchID, fill.LastQty, fill.OrderQty = 4, 3, 0
+						if conflict == "cumulative-excess-null-client" {
+							fill.ClOrdID = twime.NullUint64
+						}
+						g.Push(fill)
+					}
+					return true
+				})
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				got, err := c.Trading().ModifyOrder(ctx, types.ModifyOrderRequest{OrderID: o.OrderID,
+					ClientOrderID: "42", ClOrdLinkID: 18, NewPrice: decimal.NewFromInt(2), NewQuantity: 8, ReplaceMode: types.TWIMEReplaceSetTotal})
+				synctest.Wait()
+				if got != nil || !moex.IsProtocol(err) || !c.TWIMEFillConflict() || c.openOrders[o.OrderID].LeavesQty != wantLeaves ||
+					c.Account().GetSymbolPosition(twSymbol).Quantity != wantPosition || c.openOrders[412] != nil {
+					t.Fatal("invalid successor accepted", got, err, c.Account().GetSymbolPosition(twSymbol).Quantity, c.TWIMEState())
+				}
+			})
+		})
+	}
+}
+
+func TestTWIMEReplaceCompetingSuccessors(t *testing.T) {
+	for _, second := range []string{"execution", "reply"} {
+		t.Run(second, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, g, _ := managedPipe(t, confirmReply)
+				o := partialTWIMEOrder(t, c, g)
+				g.SetScript(func(_ *twimetest.Gateway, f twime.Frame) bool {
+					return f.Template() == twime.TemplateOrderReplaceRequest
+				})
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				done := make(chan error, 2)
+				for _, id := range []string{"42", "43"} {
+					go func() {
+						_, err := c.Trading().ModifyOrder(ctx, types.ModifyOrderRequest{OrderID: o.OrderID, ClientOrderID: id,
+							NewPrice: decimal.NewFromInt(2), NewQuantity: 4})
+						done <- err
+					}()
+					g.Expect(twime.TemplateOrderReplaceRequest, time.Second)
+				}
+				fill := twime.ExecutionSingleReport{ClOrdID: 42, OrderID: 411, TradingSessionID: o.TradingSessionID,
+					SecurityID: twSecurityID, Side: twime.SideBuy, TrdMatchID: 2, LastQty: 1, LastPx: 200000, OrderQty: 3}
+				g.Push(fill)
+				if second == "execution" {
+					fill.ClOrdID, fill.OrderID, fill.TrdMatchID = 43, 412, 3
+					g.Push(fill)
+				} else {
+					g.Push(twime.OrderReplaceResponse{ClOrdID: 43, PrevOrderID: o.OrderID, OrderID: 412,
+						TradingSessionID: o.TradingSessionID, Price: 200000, OrderQty: 4, Flags: twime.FlagReplace})
+				}
+				synctest.Wait()
+				cancel()
+				firstErr, secondErr := <-done, <-done
+				state := c.TWIMEState()
+				pos := c.Account().GetSymbolPosition(twSymbol).Quantity
+				if !errors.Is(state.Err, ErrTWIMEApply) || state.Applied != 3 || pos != 5 || c.openOrders[412] != nil ||
+					c.clOrdToOrder["42"] != 411 || c.clOrdToOrder["43"] != 0 || firstErr == nil || secondErr == nil {
+					t.Fatal("competing successor accepted", pos, state, firstErr, secondErr)
+				}
+			})
+		})
+	}
+}
+
+func TestTWIMEReplaceCanceledSuccessor(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		id    uint64
+		flags twime.Flags
+		left  uint32
+	}{
+		{"addressed", 43, twime.FlagCancel, 2},
+		{"unsolicited", twime.NullUint64, twime.FlagCOD, 2},
+		{"mass", twime.NullUint64, twime.FlagMassCancel, 2},
+		{"matching", 43, twime.FlagCancel, 3},
+		{"stale", 43, twime.FlagCancel, 4},
+		{"excess-before", 43, twime.FlagCancel, 3},
+		{"excess-after", 43, twime.FlagCancel, 3},
+		{"valid-late", 43, twime.FlagCancel, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, g, _ := managedPipe(t, nil)
+				o := partialTWIMEOrder(t, c, g)
+				late := twime.ExecutionSingleReport{ClOrdID: 42, OrderID: 411, TradingSessionID: o.TradingSessionID,
+					SecurityID: twSecurityID, Side: twime.SideBuy, TrdMatchID: 3, LastQty: 1, LastPx: 200000}
+				canceled := uint32(3)
+				if tc.name == "valid-late" {
+					canceled, late.OrderQty = 2, 2
+				}
+				g.SetScript(func(g *twimetest.Gateway, f twime.Frame) bool {
+					if f.Template() != twime.TemplateOrderReplaceRequest {
+						return false
+					}
+					g.Push(twime.ExecutionSingleReport{ClOrdID: 42, OrderID: 411, TradingSessionID: o.TradingSessionID,
+						SecurityID: twSecurityID, Side: twime.SideBuy, TrdMatchID: 2, LastQty: 1, LastPx: 200000, OrderQty: 3})
+					g.Push(twime.OrderCancelResponse{ClOrdID: tc.id, OrderID: 411, TradingSessionID: o.TradingSessionID,
+						OrderQty: canceled, Flags: tc.flags})
+					if tc.name == "excess-before" {
+						g.Push(late)
+					}
+					g.Push(twime.OrderReplaceResponse{ClOrdID: 42, PrevOrderID: o.OrderID, OrderID: 411,
+						TradingSessionID: o.TradingSessionID, Price: 200000, OrderQty: tc.left, Flags: twime.FlagReplace})
+					return true
+				})
+				got, err := c.Trading().ModifyOrder(t.Context(), types.ModifyOrderRequest{OrderID: o.OrderID,
+					ClientOrderID: "42", NewPrice: decimal.NewFromInt(2), NewQuantity: 4})
+				if tc.name == "excess-after" || tc.name == "valid-late" {
+					g.Push(late)
+				}
+				synctest.Wait()
+				pos := c.Account().GetSymbolPosition(twSymbol).Quantity
+				if tc.name == "valid-late" {
+					if err != nil || pos != 6 || c.openOrders[411].CumQty != 6 || c.openOrders[411].Status != types.OrdStatusCanceled || c.TWIMEFillConflict() {
+						t.Fatal("valid late fill lost", pos, err, c.TWIMEState())
+					}
+					return
+				}
+				if pos != 5 || c.openOrders[411].Status != types.OrdStatusCanceled {
+					t.Fatal("wrong position or cancellation", pos, c.TWIMEState())
+				}
+				if tc.name == "excess-after" {
+					if err != nil || !c.TWIMEFillConflict() || c.TWIMEState().Applied != 5 || c.openOrders[411].CumQty != 5 {
+						t.Fatal("excess late fill accepted", err, c.TWIMEState())
+					}
+				} else if tc.left < 3 || tc.name == "excess-before" {
+					if got != nil || !moex.IsProtocol(err) || !c.TWIMEFillConflict() || c.TWIMEState().Applied != 4 ||
+						c.openOrders[o.OrderID].LeavesQty != 6 || c.openOrders[411].CumQty != 1 {
+						t.Fatal("replacement contradicts cancellation", got, err, c.TWIMEState())
+					}
+				} else if err != nil || got.Status != types.OrdStatusCanceled || got.Quantity != 8 || got.CumQty != 5 ||
+					got.LeavesQty != 0 || got.TWIMECancelQty != 3 || c.TWIMEFillConflict() {
+					t.Fatal("valid cancellation lost", got, err)
+				}
+			})
+		})
+	}
+}
+
+func TestTWIMEReplaceInterleavedChain(t *testing.T) {
+	for _, name := range []string{"matching", "excess", "external-side", "external-link"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var calls int
+				c, g, _ := managedPipe(t, func(a TWIMEApplication) (uint64, error) {
+					calls++
+					return a.SeqNo, nil
+				})
+				req := types.ModifyOrderRequest{ClientOrderID: "42", Symbol: twSymbol, OrderID: 410,
+					NewPrice: decimal.NewFromInt(2), NewQuantity: 3, ReplaceMode: types.TWIMEReplaceSetLeaves}
+				if name == "matching" || name == "excess" {
+					o := partialTWIMEOrder(t, c, g)
+					req.OrderID, req.NewQuantity, req.ReplaceMode = o.OrderID, 8, types.TWIMEReplaceSetTotal
+				}
+				middle, err := c.Trading().ModifyOrder(t.Context(), req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				// The last order trades before its reply. A late report on the
+				// first order must respect this binding through the middle order.
+				g.SetScript(func(g *twimetest.Gateway, f twime.Frame) bool {
+					if f.Template() != twime.TemplateOrderReplaceRequest {
+						return false
+					}
+					early := bindingFill()
+					early.ClOrdID, early.OrderID, early.ClOrdLinkID = 43, 412, 0
+					g.Push(early)
+					reply := twime.OrderReplaceResponse{ClOrdID: 43, PrevOrderID: middle.OrderID, OrderID: 412,
+						TradingSessionID: middle.TradingSessionID, Price: 200000, OrderQty: 1, Flags: twime.FlagReplace}
+					if name == "external-link" {
+						g.Push(reply)
+						early.TrdMatchID++
+						early.ClOrdID, early.ClOrdLinkID, early.OrderQty = twime.NullUint64, 19, 0
+						g.Push(early)
+						return true
+					}
+					if name == "external-side" {
+						ack := bindingAck()
+						ack.Side = twime.SideSell
+						g.Push(ack)
+						return true
+					}
+					late := bindingFill()
+					late.OrderQty = 5
+					if name == "excess" {
+						late.LastQty, late.OrderQty = 2, 4
+					}
+					g.Push(late)
+					g.Push(reply)
+					return true
+				})
+				req.ClientOrderID, req.OrderID, req.NewQuantity = "43", middle.OrderID, 7
+				if name == "external-link" {
+					req.NewQuantity = 2
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				last, err := c.Trading().ModifyOrder(ctx, req)
+				synctest.Wait()
+				state, pos := c.TWIMEState(), c.Account().GetSymbolPosition(twSymbol)
+				switch name {
+				case "matching":
+					if err != nil || calls != 6 || pos.Quantity != 6 || last.CumQty != 6 || last.LeavesQty != 1 ||
+						!c.twimeOrders[last.OrderID].canSetTotal(last) {
+						t.Fatal("late execution not joined once", calls, pos, last, err, state)
+					}
+				case "excess":
+					if !errors.Is(state.Err, ErrTWIMEApply) || calls != 4 || pos.Quantity != 5 ||
+						c.openOrders[middle.OrderID].CumQty != 4 || c.openOrders[412].CumQty != 1 {
+						t.Fatal("late execution exceeded pending total", calls, pos, state)
+					}
+				case "external-side":
+					if !errors.Is(state.Err, ErrTWIMEApply) || calls != 2 || pos.Quantity != 1 ||
+						c.openOrders[410].Side != types.SideBuy || c.openOrders[middle.OrderID].Side != types.SideBuy {
+						t.Fatal("late acknowledgement contradicted early execution", calls, pos, state)
+					}
+				case "external-link":
+					if !errors.Is(state.Err, ErrTWIMEApply) || calls != 3 || pos.Quantity != 1 ||
+						c.openOrders[412].ClOrdLinkID != 0 || c.openOrders[412].CumQty != 1 {
+						t.Fatal("successor lost its zero link", calls, pos, state)
+					}
+				}
+			})
+		})
+	}
+}
+
 func TestTWIMEReplaceCancelBinding(t *testing.T) {
 	for _, test := range []string{"null", "zero", "wrong-id", "order", "session", "link", "quantity", "cod", "mass", "keep", "set", "not-reached", "unexpected-7018", "excess-7018"} {
 		t.Run(test, func(t *testing.T) {

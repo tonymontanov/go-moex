@@ -41,9 +41,9 @@ CONCURRENCY:
   - readLoop is the only reader of the socket and the only writer of the
     inbound sequence state; Handler runs on it and must not block.
   - keepaliveLoop owns the heartbeat timer and the server-silence check.
-  - Every socket write goes through writeLockedContext under writeMu; Send/TrySend
-    take the pacer before writeMu, so a paced caller never holds the
-    write lock while waiting.
+  - Every socket write goes through writeLockedContext under writeMu.
+  - Send/TrySend reserve before writeMu and confirm under writeMu.
+    A paced caller never holds the write lock while waiting for capacity.
   - done is closed exactly once (closeOnce); Err() is stable after that.
 */
 package twime
@@ -72,6 +72,9 @@ const (
 	// DefaultEstablishTimeout — wait for EstablishmentAck/Reject. Keep it
 	// below the gateway's own 10 s Establish deadline.
 	DefaultEstablishTimeout = 5 * time.Second
+	// DefaultRecoveryTimeout bounds each request through its retransmission
+	// header and each subsequent reply, independently of heartbeats.
+	DefaultRecoveryTimeout = 5 * time.Second
 	// MinReconnectInterval — the gateway rejects Establish and TCP
 	// connects that come sooner than one second after the previous one.
 	MinReconnectInterval = time.Second
@@ -98,7 +101,8 @@ var (
 	// progress (the spec forbids sending during recovery).
 	ErrRecovering = errors.New("twime: sequence recovery in progress")
 	// ErrRecovery — непрерывность ответов не подтверждена.
-	ErrRecovery = errors.New("twime: incomplete sequence recovery")
+	ErrRecovery        = errors.New("twime: incomplete sequence recovery")
+	errRecoveryTimeout = fmt.Errorf("%w: progress timeout", ErrRecovery)
 	// ErrBudgetMismatch means the bound budget cannot be used for this login or rate.
 	ErrBudgetMismatch = errors.New("twime: trading budget does not match login or rate")
 	// ErrCredentialsTooLong — Credentials exceeds String20.
@@ -186,6 +190,8 @@ type Config struct {
 	// DialTimeout / EstablishTimeout — see Default*.
 	DialTimeout      time.Duration
 	EstablishTimeout time.Duration
+	// RecoveryTimeout bounds inactivity during replay. Non-positive values use the default.
+	RecoveryTimeout time.Duration
 	// TradingRate — trading messages per second the login is allowed
 	// (30 per performance unit). Default DefaultTradingRate.
 	TradingRate int
@@ -225,6 +231,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.EstablishTimeout == 0 {
 		c.EstablishTimeout = DefaultEstablishTimeout
+	}
+	if c.RecoveryTimeout <= 0 {
+		c.RecoveryTimeout = DefaultRecoveryTimeout
 	}
 	if c.TradingRate <= 0 {
 		c.TradingRate = DefaultTradingRate
@@ -301,6 +310,8 @@ type Session struct {
 	pending      replayRange // still to deliver, independent of live progress
 	recRequest   RetransmitRequest
 	recRemaining uint32 // frames left in the current Retransmission block
+	recTimer     *time.Timer
+	recWriteCtx  context.Context // canceled only on recovery timeout
 	recovered    chan struct{}
 
 	terminateSent bool // under outcomeMu, distinguishes an early EOF from a clean shutdown
@@ -357,8 +368,12 @@ func Dial(ctx context.Context, cfg Config) (*Session, error) {
 	}
 	if err := conn.SetDeadline(time.Time{}); err != nil {
 		_ = conn.Close()
-		if s.recActive {
-			// The Ack still sets a lower bound for the next reconnect.
+		// The timeout callback may already have cleared recActive. The
+		// first request still pins the Ack for the next reconnect.
+		if s.recTimer != nil {
+			if !s.recTimer.Stop() {
+				err = errRecoveryTimeout
+			}
 			return nil, &RecoveryStartError{ServerNext: s.initialNext, cause: err}
 		}
 		return nil, err
@@ -418,8 +433,8 @@ func (s *Session) establish(ctx context.Context) error {
 			s.progress = Progress{Received: start - 1, Decoded: start - 1, Applied: start - 1}
 			s.initialNext = ack.NextSeqNo
 			s.serverKeepalive = time.Duration(ack.KeepaliveInterval) * time.Millisecond
-			if s.serverKeepalive <= 0 {
-				s.serverKeepalive = s.cfg.KeepaliveInterval
+			if s.serverKeepalive == 0 {
+				s.serverKeepalive = time.Duration(MinKeepaliveMillis) * time.Millisecond
 			}
 			s.nextSeq.Store(ack.NextSeqNo)
 			s.log.Info("twime: session established",
@@ -508,13 +523,32 @@ func (s *Session) requestNextChunkLocked() error {
 		FromSeqNo: s.pending.first,
 		Count:     uint32(count),
 	}
-	// The caller ends the session after releasing recMu. ErrClosing only
-	// describes an unsent command, never orders awaiting a recovered reply.
-	err := s.writeControl(context.Background(), s.recRequest)
-	if errors.Is(err, ErrClosing) {
-		return ErrRecovery
+	// Wake a request queued on writeMu before fail waits for recMu.
+	// Closing the connection only interrupts an active socket write.
+	if s.recTimer == nil {
+		ctx, cancel := context.WithCancel(context.Background())
+		s.recWriteCtx = ctx
+		s.recTimer = time.AfterFunc(s.cfg.RecoveryTimeout, func() {
+			cancel()
+			s.fail(errRecoveryTimeout)
+		})
+	} else {
+		s.recTimer.Reset(s.cfg.RecoveryTimeout)
 	}
-	return err
+	if err := s.writeControl(s.recWriteCtx, s.recRequest); err != nil {
+		// Dial can return directly on failure. Disarm the timer unless
+		// its callback already interrupted the write.
+		if !s.recTimer.Stop() {
+			return errRecoveryTimeout
+		}
+		// ErrClosing only describes an unsent command, never orders
+		// awaiting a recovered reply.
+		if errors.Is(err, ErrClosing) {
+			return ErrRecovery
+		}
+		return err
+	}
+	return nil
 }
 
 func (s *Session) finishRecoveryLocked() {
@@ -624,7 +658,16 @@ func (s *Session) writeLockedContext(ctx context.Context, deadline time.Time, r 
 	for _, m := range msgs {
 		s.wbuf = m.Append(s.wbuf)
 	}
+	// A queued Send can still wait here without replaying a journal entry
+	// or consuming a one-shot grant. Wait only after releasing writeMu.
 	j := s.cfg.Journal
+	if r != nil && !s.pacer.managed && (j != nil || s.cfg.SendGuard != nil) {
+		if err := s.pacer.confirm(r); err != nil {
+			s.met.pacerWaits.Inc()
+			return 0, false, err
+		}
+		r.canWait = false
+	}
 	if j != nil {
 		if err := s.admitJournal(msgs); err != nil {
 			return 0, false, err
@@ -633,9 +676,10 @@ func (s *Session) writeLockedContext(ctx context.Context, deadline time.Time, r 
 	// Pacing waits and attempt registration precede the local grant. There
 	// are no journal locks or calls to user encoders after the grant.
 	err := s.authorize(ctx, r)
-	// Either pacer can reuse a queued sender's slot before it gets writeMu.
+	// A penalty may also arrive during journal admission or the grant.
+	// Once either has run, refuse the batch without an automatic retry.
 	if err == nil && r != nil {
-		err = s.pacer.confirm(*r)
+		err = s.pacer.confirm(r)
 		if err != nil {
 			s.met.pacerWaits.Inc()
 		} else {
@@ -759,8 +803,9 @@ func (s *Session) sendReady(ctx context.Context) (<-chan struct{}, error) {
 // still N transactions for the budget). It blocks while sequence
 // recovery is pending and while the pacer or a FloodReject penalty
 // requires. A bound LoginBudget returns *BudgetError without a pacing
-// wait. Either budget can refuse a stale reservation at the final write
-// check with *BudgetError. A batch exceeding either quota fails with ErrBatchTooLarge.
+// wait. Either budget returns *BudgetError if a reused slot prevents
+// confirmation or the batch is refused after journal admission or a
+// one-shot grant. A batch exceeding either quota fails with ErrBatchTooLarge.
 // Terminate interrupts pending sends with ErrClosing, including cancels.
 // Если разрыв обнаружен за время ожидания лимита, вернётся ErrRecovering без отправки.
 func (s *Session) Send(ctx context.Context, msgs ...Marshaler) error {
@@ -811,11 +856,15 @@ func (s *Session) SendTracked(ctx context.Context, msgs ...Marshaler) (int, erro
 			return 0, err
 		}
 		if r.wait == 0 {
-			return s.writeApplication(ctx, r, msgs...)
-		}
-		s.met.pacerWaits.Inc()
-		if s.pacer.managed {
-			return 0, &BudgetError{Wait: r.wait}
+			n, err := s.writeApplication(ctx, &r, msgs...)
+			if r.wait == 0 || !r.canWait {
+				return n, err
+			}
+		} else {
+			s.met.pacerWaits.Inc()
+			if !r.canWait {
+				return 0, &BudgetError{Wait: r.wait}
+			}
 		}
 		t := time.NewTimer(r.wait)
 		select {
@@ -861,7 +910,7 @@ func (s *Session) TrySend(msgs ...Marshaler) error {
 		s.met.pacerWaits.Inc()
 		return &BudgetError{Wait: r.wait}
 	}
-	_, err = s.writeApplication(context.Background(), r, msgs...)
+	_, err = s.writeApplication(context.Background(), &r, msgs...)
 	return err
 }
 
@@ -877,7 +926,7 @@ func (s *Session) applicationErr() error {
 
 // Keep recMu -> writeMu order and share a single limit across both waits
 // and the socket. Only an attempted Write consumes the reservation.
-func (s *Session) writeApplication(ctx context.Context, r reservation, msgs ...Marshaler) (int, error) {
+func (s *Session) writeApplication(ctx context.Context, r *reservation, msgs ...Marshaler) (int, error) {
 	deadline := writeLimit(ctx)
 	if err := s.recMu.lockUntil(ctx, deadline, s.closing); err != nil {
 		s.pacer.refund(r.ticket)
@@ -893,12 +942,18 @@ func (s *Session) writeApplication(ctx context.Context, r reservation, msgs ...M
 		return 0, err
 	}
 	alreadyFailed := s.writeErr != nil
-	n, attempted, err := s.writeLockedContext(ctx, deadline, &r, msgs...)
+	n, attempted, err := s.writeLockedContext(ctx, deadline, r, msgs...)
 	transportFailure := !alreadyFailed && s.writeErr != nil
 	s.writeMu.Unlock()
 	if err != nil {
 		if !attempted {
 			s.pacer.refund(r.ticket)
+			// Either confirm can set a delay while Terminate starts.
+			// Shutdown takes precedence over both retry and BudgetError.
+			if r.wait > 0 && s.terminating.Load() {
+				r.canWait = false
+				return 0, ErrClosing
+			}
 		}
 		if transportFailure {
 			s.fail(err)
@@ -999,6 +1054,9 @@ func (s *Session) fail(err error) {
 		s.errMu.Unlock()
 		s.outcomeMu.Unlock()
 		if s.recActive {
+			if s.recTimer != nil {
+				s.recTimer.Stop()
+			}
 			s.recActive = false
 			close(s.recovered)
 		}
@@ -1097,6 +1155,10 @@ func (s *Session) dispatch(f Frame) bool {
 		s.met.onSessionReject(sr.Reason)
 		s.cfg.Handler(f)
 	case TemplateBusinessMessageReject:
+		if _, err := f.BusinessMessageReject(); err != nil {
+			s.fail(err)
+			return false
+		}
 		s.met.businessRej.Inc()
 		s.cfg.Handler(f)
 	case TemplateEstablishmentAck, TemplateEstablishmentReject:
@@ -1140,6 +1202,11 @@ func (s *Session) deliver(f Frame) error {
 		return ErrClosed
 	default:
 	}
+	// If Stop loses to the timeout callback, fail owns shutdown. Never
+	// acknowledge a late reply or unblock senders in that case.
+	if f.Retransmitted && !s.recTimer.Stop() {
+		return errRecoveryTimeout
+	}
 	if f.SeqNo == s.progress.Applied+1 {
 		s.progress.Applied = f.SeqNo
 	}
@@ -1159,6 +1226,7 @@ func (s *Session) deliver(f Frame) error {
 	if s.recRemaining == 0 {
 		return s.requestNextChunkLocked()
 	}
+	s.recTimer.Reset(s.cfg.RecoveryTimeout)
 	return nil
 }
 
@@ -1202,10 +1270,14 @@ func (s *Session) onRetransmission(r Retransmission) error {
 	s.recMu.Lock()
 	defer s.recMu.Unlock()
 	q := s.recRequest
-	if !s.recActive || s.recRemaining != 0 || r.NextSeqNo != q.FromSeqNo || r.RequestTimestamp != q.Timestamp || r.Count != q.Count {
+	if !s.recActive || s.recTimer == nil || s.recRemaining != 0 || r.NextSeqNo != q.FromSeqNo || r.RequestTimestamp != q.Timestamp || r.Count != q.Count {
 		s.met.seqMismatch.Inc()
 		return fmt.Errorf("%w: unexpected retransmission header", ErrRecovery)
 	}
+	if !s.recTimer.Stop() {
+		return errRecoveryTimeout
+	}
+	s.recTimer.Reset(s.cfg.RecoveryTimeout)
 	s.recRemaining = r.Count
 	return nil
 }
@@ -1249,18 +1321,30 @@ func (s *Session) keepaliveLoop() {
 	}
 	tick := time.NewTicker(period)
 	defer tick.Stop()
+
+	// Recheck the last receive time here so incoming frames need no timer updates.
 	silence := 2 * s.serverKeepalive
+	remaining := func() time.Duration {
+		return silence - time.Since(time.Unix(0, s.lastRecv.Load()))
+	}
+	timeout := time.NewTimer(remaining())
+	defer timeout.Stop()
 	for {
 		select {
 		case <-s.done:
 			return
-		case now := <-tick.C:
-			if now.Sub(time.Unix(0, s.lastRecv.Load())) > silence {
-				s.log.Warn("twime: gateway silent", moexlog.Int("silence_ms", int64(silence/time.Millisecond)))
-				s.fail(ErrServerSilent)
-				return
+		case <-timeout.C:
+			if left := remaining(); left > 0 {
+				timeout.Reset(left)
+				continue
 			}
-			if !s.terminating.Load() && now.Sub(time.Unix(0, s.lastSent.Load())) >= period {
+			s.log.Warn("twime: gateway silent", moexlog.Int("silence_ms", int64(silence/time.Millisecond)))
+			s.fail(ErrServerSilent)
+			return
+		case now := <-tick.C:
+			// Both timers may be ready. Leave expiry to the timeout case
+			// before entering a potentially blocking heartbeat write.
+			if !s.terminating.Load() && now.Sub(time.Unix(0, s.lastSent.Load())) >= period && remaining() > 0 {
 				if err := s.send(Sequence{NextSeqNo: NullUint64}); err != nil {
 					if err == ErrClosing {
 						continue

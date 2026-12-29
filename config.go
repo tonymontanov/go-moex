@@ -179,11 +179,17 @@ type TWIMEConfig struct {
 	// KeepaliveInterval — the client's heartbeat promise (1s..60s).
 	// Default 10s. The gateway ends the session after 1–2 intervals of
 	// silence; the SDK heartbeats at half the interval when idle.
+	// The SDK detects gateway silence after two server intervals,
+	// independently of this setting.
 	KeepaliveInterval time.Duration
 	// DialTimeout / EstablishTimeout — TCP connect and Establish→Ack
 	// waits. Defaults 5s / 5s (the gateway allows 10s for Establish).
 	DialTimeout      time.Duration
 	EstablishTimeout time.Duration
+	// RecoveryTimeout covers sending a RetransmitRequest and receiving its
+	// Retransmission header, then each reply through application. Heartbeats
+	// do not extend it. Non-positive values use the 5s default.
+	RecoveryTimeout time.Duration
 	// TradingRate — trading messages per second the login is allowed:
 	// 30 x performance units of the login. Default 30. The SDK paces
 	// sends under this budget; exceeding it costs FloodReject penalties
@@ -303,6 +309,7 @@ func DefaultConfig() Config {
 			KeepaliveInterval:  10 * time.Second,
 			DialTimeout:        5 * time.Second,
 			EstablishTimeout:   5 * time.Second,
+			RecoveryTimeout:    twime.DefaultRecoveryTimeout,
 			TradingRate:        twime.DefaultTradingRate,
 			MaxRecoverMessages: 1000,
 		},
@@ -377,6 +384,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.TWIME.EstablishTimeout == 0 {
 		c.TWIME.EstablishTimeout = def.TWIME.EstablishTimeout
+	}
+	if c.TWIME.RecoveryTimeout <= 0 {
+		c.TWIME.RecoveryTimeout = def.TWIME.RecoveryTimeout
 	}
 	if c.TWIME.TradingRate == 0 {
 		c.TWIME.TradingRate = def.TWIME.TradingRate

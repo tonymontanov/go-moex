@@ -63,6 +63,9 @@ func TestResolutionExternalCancel(t *testing.T) {
 					return true
 				})
 				g, conn := twimetest.NewPipe(t)
+				if mode == "expiry" {
+					g.SetKeepalive(directoryExpiryKeepaliveMS)
+				}
 				l := connectPipe(t, c, g, conn)
 				tr := c.Trading()
 				d := orderDirectoryFixture(t)
@@ -118,6 +121,9 @@ func TestResolutionExternalCancel(t *testing.T) {
 					}
 				} else if !errors.Is(err, ErrTWIMESendRevoked) || len(g.Inbound()) != 0 {
 					t.Fatal("external cancellation escaped revocation", err)
+				}
+				if err := l.sess.Err(); err != nil {
+					t.Fatal("session failed during external cancellation", err)
 				}
 				checkNoWaiters(t, l)
 			})

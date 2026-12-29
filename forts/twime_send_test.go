@@ -501,9 +501,13 @@ func TestPipeRevocationReleasesBudget(t *testing.T) {
 	})
 }
 
+// The stalled gateway must not trigger server silence before the 10s write limit.
+const blockedWriteKeepaliveMS = 10000
+
 func TestPipeCloseBlockedWrite(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		g, conn := twimetest.NewPipe(t)
+		g.SetKeepalive(blockedWriteKeepaliveMS)
 		c := pipeClient(t, nil, nil)
 		l := connectPipe(t, c, g, conn)
 		release := make(chan struct{})
@@ -603,6 +607,7 @@ func TestPipeWriteTimeoutCategory(t *testing.T) {
 		t.Run(limit.String(), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				g, conn := twimetest.NewPipe(t)
+				g.SetKeepalive(blockedWriteKeepaliveMS)
 				c := pipeClient(t, nil, nil)
 				l := connectPipe(t, c, g, conn)
 				release := make(chan struct{})

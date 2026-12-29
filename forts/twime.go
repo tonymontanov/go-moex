@@ -87,15 +87,17 @@ type orderCancelAck struct {
 // The public Quantity can be only a lower bound during replay. Keep its
 // provenance separate from the quantity still awaiting execution prices.
 type twimeOrderState struct {
-	alias          string
-	unpriced       int64
-	successor      int64
-	replacedLeaves int64             // Last observed remainder before the order was closed by replacement.
-	sideRoot       int64             // First order of a chain replaced without a known side.
-	replaceMode    twime.ReplaceMode // How the successor's remainder was chosen.
-	securityType   twime.SecurityType
-	quantityKnown  bool
-	cumKnown       bool // All preceding orders have a complete execution history.
+	alias            string
+	unpriced         int64
+	successor        int64             // Confirmed by the replacement response.
+	pendingSuccessor int64             // Bound by an early execution, still accounted separately.
+	replacedLeaves   int64             // Last observed remainder before the order was closed by replacement.
+	sideRoot         int64             // Start of a chain whose side can be established by an execution.
+	replaceMode      twime.ReplaceMode // How the successor's remainder was chosen.
+	securityType     twime.SecurityType
+	quantityKnown    bool
+	cumKnown         bool // All preceding orders have a complete execution history.
+	awaitingReplace  bool // Only this order's own fills are reflected until confirmation.
 }
 
 // A fixed remainder excludes predecessor fills. Keeping the remainder
@@ -130,9 +132,16 @@ func (s twimeOrderState) unboundPredecessor(o *types.OrderInfo) bool {
 	return s.successor != 0 && o.ClientOrderID == "" && o.Side == ""
 }
 
+func (s twimeOrderState) hasSuccessor() bool {
+	return s.successor != 0 || s.pendingSuccessor != 0
+}
+
 // A successor cannot inherit fills still awaiting execution prices.
 // Only a total replacement also needs the full execution chain.
 func (s twimeOrderState) canReplace(o *types.OrderInfo, mode twime.ReplaceMode) bool {
+	if s.awaitingReplace || s.hasSuccessor() {
+		return false
+	}
 	if mode == twime.ReplaceModeFixStyleReplace {
 		return s.canSetTotal(o)
 	}
@@ -233,6 +242,7 @@ func (c *Client) connectTWIMEWithDialer(ctx context.Context, dial func(context.C
 		KeepaliveInterval:  tc.KeepaliveInterval,
 		DialTimeout:        tc.DialTimeout,
 		EstablishTimeout:   tc.EstablishTimeout,
+		RecoveryTimeout:    tc.RecoveryTimeout,
 		TradingRate:        tc.TradingRate,
 		NextSeqNo:          c.twimeNextSeq,
 		PreviousServerNext: c.twimeLast.ServerNext,
@@ -594,6 +604,12 @@ func (l *twimeLeg) orderByRequest(orderID int64, origClOrdID, symbol string, mod
 	o := l.c.openOrders[orderID]
 	state := l.c.twimeOrders[orderID]
 	if mode != nil && !state.canReplace(o, *mode) {
+		if state.hasSuccessor() {
+			return nil, 0, moex.NewError(moex.TransportTWIME, moex.ErrorKindInvalidRequest, "", "forts: TWIME order already has a successor", nil)
+		}
+		if state.awaitingReplace {
+			return nil, 0, moex.NewError(moex.TransportTWIME, moex.ErrorKindInvalidRequest, "", "forts: awaiting TWIME replacement acknowledgement", nil)
+		}
 		if *mode == twime.ReplaceModeFixStyleReplace {
 			return nil, 0, moex.NewError(moex.TransportTWIME, moex.ErrorKindInvalidRequest, "", "forts: TWIME total replacement requires a tracked order with confirmed fills", nil)
 		}
@@ -1103,6 +1119,9 @@ func (c *Client) validateNewOrderLocked(r twime.NewOrderSingleResponse, p twimeP
 	// The first execution may already have bound both IDs.
 	o := c.openOrders[r.OrderID]
 	state := c.twimeOrders[r.OrderID]
+	if state.pendingSuccessor != 0 && !c.matchesPendingSuccessorLocked(state, r.SecurityID, r.TradingSessionID, side) {
+		return fmt.Errorf("%w: new response conflicts with successor", ErrTWIMEApply)
+	}
 	if o != nil && (o.SecurityID != r.SecurityID || o.TradingSessionID != r.TradingSessionID ||
 		(o.Side != side && !state.unboundPredecessor(o)) || (o.ClientOrderID != "" && o.ClientOrderID != key) ||
 		(o.ClOrdLinkID != 0 && o.ClOrdLinkID != r.ClOrdLinkID) ||
@@ -1193,7 +1212,7 @@ func (c *Client) validateCancelLocked(r twime.OrderCancelResponse, p twimePendin
 		(o != nil && p.securityID != o.SecurityID) || (p.kind != twimeReqCancel && p.kind != twimeReqReplace)) {
 		return fmt.Errorf("%w: cancel response does not match request", ErrTWIMEApply)
 	}
-	if p.kind == twimeReqReplace && (p.mode != twime.ReplaceModeFixStyleReplace || !r.AddressedCancel() ||
+	if p.kind == twimeReqReplace && (c.clOrdToOrder[clOrdKey(r.ClOrdID)] != 0 || p.mode != twime.ReplaceModeFixStyleReplace || !r.AddressedCancel() ||
 		!c.twimeOrders[r.OrderID].canSetTotal(o) || p.qty > o.CumQty || int64(r.OrderQty) != o.LeavesQty || r.ClOrdLinkID != o.ClOrdLinkID) {
 		return fmt.Errorf("%w: cancel does not confirm total replacement", ErrTWIMEApply)
 	}
@@ -1203,7 +1222,7 @@ func (c *Client) validateCancelLocked(r twime.OrderCancelResponse, p twimePendin
 func (c *Client) validateCancelTargetLocked(r twime.OrderCancelResponse) error {
 	o := c.openOrders[r.OrderID]
 	state := c.twimeOrders[r.OrderID]
-	if o != nil && (o.Status == types.OrdStatusCanceled || o.TradingSessionID != r.TradingSessionID ||
+	if state.hasSuccessor() || o != nil && (o.Status == types.OrdStatusCanceled || o.TradingSessionID != r.TradingSessionID ||
 		(state.quantityKnown && int64(r.OrderQty) > o.Quantity-o.CumQty) ||
 		(o.ClOrdLinkID != 0 && r.ClOrdLinkID != 0 && r.ClOrdLinkID != twime.NullInt32 && o.ClOrdLinkID != r.ClOrdLinkID)) {
 		return fmt.Errorf("%w: cancel response does not match target", ErrTWIMEApply)
@@ -1223,14 +1242,46 @@ func (c *Client) canceledQtyLocked(o *types.OrderInfo) int64 {
 }
 
 func (c *Client) validateReplaceLocked(r twime.OrderReplaceResponse, p *twimePending) error {
-	if p.kind != twimeReqReplace || p.orderID != r.PrevOrderID || !p.matchesSession(r.TradingSessionID) ||
-		!validReplacement(r) || c.openOrders[r.OrderID] != nil ||
-		c.clOrdToOrder[clOrdKey(r.ClOrdID)] != 0 || r.Price != p.price || r.ClOrdLinkID != p.linkID {
+	if p.kind != twimeReqReplace || p.orderID != r.PrevOrderID || !validReplacement(r) ||
+		r.Price != p.price || r.ClOrdLinkID != p.linkID {
 		return fmt.Errorf("%w: replacement does not match request", ErrTWIMEApply)
 	}
-	old := c.openOrders[r.PrevOrderID]
-	state := c.twimeOrders[r.PrevOrderID]
-	if old != nil && (old.LeavesQty <= 0 || old.SecurityID != p.securityID || old.TradingSessionID != r.TradingSessionID ||
+	early := c.openOrders[r.OrderID]
+	if err := c.validateSuccessorLocked(clOrdKey(r.ClOrdID), r.OrderID, r.TradingSessionID, early, p); err != nil {
+		return err
+	}
+	if p.qty > 0 && int64(r.OrderQty) > p.qty {
+		return fmt.Errorf("%w: excessive replacement quantity", ErrTWIMEApply)
+	}
+	if early != nil && early.Status == types.OrdStatusCanceled {
+		// 7018 can predate a fill but must cover the later cancellation.
+		if c.canceledQtyLocked(early) > int64(r.OrderQty) {
+			return fmt.Errorf("%w: replacement conflicts with successor cancellation", ErrTWIMEApply)
+		}
+	}
+	return nil
+}
+
+// Either an execution or the replacement response can bind the successor first.
+func (c *Client) validateSuccessorLocked(key string, order int64, session int32, early *types.OrderInfo, p *twimePending) error {
+	if order == p.orderID || !p.matchesSession(session) {
+		return fmt.Errorf("%w: invalid replacement successor", ErrTWIMEApply)
+	}
+	bound := c.clOrdToOrder[key]
+	if bound != 0 || early != nil {
+		if bound != order || early == nil || !c.twimeOrders[order].awaitingReplace || early.ClientOrderID != key ||
+			early.TradingSessionID != session || early.SecurityID != p.securityID || early.ClOrdLinkID != p.linkID ||
+			(p.side != "" && early.Side != p.side) {
+			return fmt.Errorf("%w: conflicting replacement successor", ErrTWIMEApply)
+		}
+		p.side = early.Side
+	}
+	old := c.openOrders[p.orderID]
+	state := c.twimeOrders[p.orderID]
+	if state.awaitingReplace || state.successor != 0 || (state.pendingSuccessor != 0 && state.pendingSuccessor != order) {
+		return fmt.Errorf("%w: competing replacement successor", ErrTWIMEApply)
+	}
+	if old != nil && (old.LeavesQty <= 0 || old.SecurityID != p.securityID || old.TradingSessionID != session ||
 		(old.Side != "" && p.side != "" && old.Side != p.side) || state.unpriced != 0) {
 		return fmt.Errorf("%w: invalid replacement target", ErrTWIMEApply)
 	}
@@ -1247,8 +1298,53 @@ func (c *Client) validateReplaceLocked(r twime.OrderReplaceResponse, p *twimePen
 		}
 		p.qty -= old.CumQty
 	}
-	if p.qty > 0 && int64(r.OrderQty) > p.qty {
-		return fmt.Errorf("%w: excessive replacement quantity", ErrTWIMEApply)
+	if early != nil && p.qty > 0 && c.successorVolumeLocked(early) > p.qty {
+		return fmt.Errorf("%w: executions exceed replacement quantity", ErrTWIMEApply)
+	}
+	return nil
+}
+
+func (c *Client) successorVolumeLocked(o *types.OrderInfo) int64 {
+	if o.Status == types.OrdStatusCanceled {
+		return o.CumQty + c.canceledQtyLocked(o)
+	}
+	return o.CumQty + o.LeavesQty
+}
+
+// An external predecessor may still be absent when its successor trades.
+func (c *Client) matchesPendingSuccessorLocked(state twimeOrderState, security, session int32, side types.Side) bool {
+	next := c.openOrders[state.pendingSuccessor]
+	return next != nil && next.SecurityID == security && next.TradingSessionID == session && next.Side == side
+}
+
+// A trade anywhere in the confirmed chain can reduce the pending successor's
+// limit. Check the projected cumulative and remaining quantities before Apply.
+func (l *twimeLeg) validatePredecessorFillLocked(orderID int64, state twimeOrderState, cum, left int64) error {
+	c := l.c
+	next := c.openOrders[state.pendingSuccessor]
+	if next == nil || !c.twimeOrders[state.pendingSuccessor].awaitingReplace {
+		return fmt.Errorf("%w: missing successor binding", ErrTWIMEApply)
+	}
+	id, err := parseTWIMEClOrdID(next.ClientOrderID)
+	if err != nil {
+		return fmt.Errorf("%w: missing successor binding", ErrTWIMEApply)
+	}
+	p, _ := l.responseTerms(id)
+	if p.kind != twimeReqReplace || p.orderID != orderID {
+		return fmt.Errorf("%w: missing replacement terms", ErrTWIMEApply)
+	}
+	switch p.mode {
+	case twime.ReplaceModeFixStyleReplace:
+		left = p.qty - cum
+	case twime.ReplaceModeDontChangeOrderQty:
+		if !state.quantityKnown {
+			return nil
+		}
+	default:
+		return nil
+	}
+	if c.successorVolumeLocked(next) > left {
+		return fmt.Errorf("%w: predecessor execution exceeds replacement quantity", ErrTWIMEApply)
 	}
 	return nil
 }
@@ -1280,23 +1376,48 @@ func (l *twimeLeg) validateFill(a *TWIMEApplication, reply *twimeReply) error {
 	if _, canceled := c.twimeCancels[value.client]; canceled {
 		return fmt.Errorf("%w: execution uses cancel ID", ErrTWIMEApply)
 	}
-	p, settled := l.responseTerms(value.client)
-	reply.pending = p
-	if p.kind != 0 && (p.kind != twimeReqNew || p.securityID != key.security || p.side != side ||
-		(p.sessionID != 0 && p.sessionID != key.session) || p.linkID != value.link || qty+left > p.qty) {
-		return fmt.Errorf("%w: execution does not match pending order", ErrTWIMEApply)
+	o := c.openOrders[key.order]
+	state := c.twimeOrders[key.order]
+	if state.pendingSuccessor != 0 && !c.matchesPendingSuccessorLocked(state, key.security, key.session, side) {
+		return fmt.Errorf("%w: execution conflicts with pending successor", ErrTWIMEApply)
+	}
+	// Recover the request for validation only. Keep the original execution
+	// unchanged for the application owner, replay and TWIMEExecution.
+	if o != nil && state.awaitingReplace && (value.client == 0 || value.client == twime.NullUint64) {
+		id, err := parseTWIMEClOrdID(o.ClientOrderID)
+		if err != nil {
+			return fmt.Errorf("%w: missing successor binding", ErrTWIMEApply)
+		}
+		reply.id = id
+	}
+	p, settled := l.responseTerms(reply.id)
+	if state.awaitingReplace && p.kind != twimeReqReplace {
+		return fmt.Errorf("%w: missing replacement terms", ErrTWIMEApply)
 	}
 	client := ""
-	if value.client != 0 && value.client != twime.NullUint64 {
-		client = clOrdKey(value.client)
+	if reply.id != 0 && reply.id != twime.NullUint64 {
+		client = clOrdKey(reply.id)
 		bound := c.clOrdToOrder[client]
 		if (bound != 0 && bound != key.order) || (settled && bound == 0) {
 			return fmt.Errorf("%w: execution conflicts with client ID", ErrTWIMEApply)
 		}
 	}
+	if p.kind == twimeReqReplace {
+		if p.side == "" {
+			p.side = side
+		}
+		if err := c.validateSuccessorLocked(client, key.order, key.session, o, &p); err != nil {
+			return err
+		}
+	}
+	if p.kind != 0 && ((p.kind != twimeReqNew && p.kind != twimeReqReplace) ||
+		p.securityID != key.security || p.side != side || !p.matchesSession(key.session) ||
+		p.linkID != value.link || ((p.kind == twimeReqNew || p.qty > 0) && qty+left > p.qty)) {
+		return fmt.Errorf("%w: execution does not match pending order", ErrTWIMEApply)
+	}
+	reply.pending = p
 	fill.symbol, fill.alias = p.symbol, p.alias
-	if o := c.openOrders[key.order]; o != nil {
-		state := c.twimeOrders[key.order]
+	if o != nil {
 		if state.sideRoot != 0 || (o.Side == "" && !state.unboundPredecessor(o)) {
 			// Learning the side from a different order does not establish
 			// this successor's link, including a zero ClOrdLinkID.
@@ -1311,15 +1432,20 @@ func (l *twimeLeg) validateFill(a *TWIMEApplication, reply *twimeReply) error {
 			(o.ClOrdLinkID != 0 && o.ClOrdLinkID != value.link) || (p.kind != 0 && p.symbol != o.Symbol) {
 			return fmt.Errorf("%w: execution does not match order", ErrTWIMEApply)
 		}
+		if o.Status == types.OrdStatusCanceled {
+			left = max(left, c.canceledQtyLocked(o))
+		}
 		if o.CumQty > math.MaxInt64-qty-left {
 			return fmt.Errorf("%w: order quantity overflow", ErrTWIMEApply)
 		}
 		reported := o.CumQty - state.unpriced
-		if state.quantityKnown && reported+qty > o.Quantity-max(left, c.canceledQtyLocked(o)) {
+		if (state.quantityKnown && reported+qty+left > o.Quantity) ||
+			(p.kind == twimeReqReplace && p.qty > 0 && reported+qty+left > p.qty) {
 			return fmt.Errorf("%w: execution exceeds order quantity", ErrTWIMEApply)
 		}
 		fill.symbol, fill.alias = o.Symbol, state.alias
 		total := max(o.Quantity, reported+qty+left)
+		cum := max(o.CumQty, reported+qty)
 		for state.successor != 0 {
 			next := c.openOrders[state.successor]
 			if next.Side != "" && next.Side != side {
@@ -1333,6 +1459,14 @@ func (l *twimeLeg) validateFill(a *TWIMEApplication, reply *twimeReply) error {
 				return fmt.Errorf("%w: execution exceeds successor quantity", ErrTWIMEApply)
 			}
 			total = max(next.Quantity+growth, priced+qty)
+			cum = max(next.CumQty+growth, priced+qty)
+			left = min(next.LeavesQty, total-cum)
+			o = next
+		}
+		if state.pendingSuccessor != 0 {
+			if err := l.validatePredecessorFillLocked(o.OrderID, state, cum, left); err != nil {
+				return err
+			}
 		}
 	}
 	c.simbaMu.Lock()
@@ -1624,15 +1758,25 @@ func (l *twimeLeg) onFill(fill *twimeFill, pending twimePending) error {
 		info = &types.OrderInfo{OrderID: orderID, Symbol: symbol, Side: sideFromTWIME(value.side)}
 	}
 	state := l.c.twimeOrders[orderID]
-	if pending.kind == twimeReqNew && !state.quantityKnown {
+	var predecessors []types.OrderInfo
+	if (pending.kind == twimeReqNew && !state.quantityKnown) || (pending.kind == twimeReqReplace && !ok) {
 		info.Account, info.Price, info.Quantity = pending.account, decimalFromSIMBAMantissa(pending.price), pending.qty
-		state.quantityKnown, state.cumKnown, state.alias = true, true, pending.alias
-		state.securityType = pending.securityType
+		state.awaitingReplace = pending.kind == twimeReqReplace
+		state.cumKnown = pending.kind == twimeReqNew
+		state.quantityKnown = state.cumKnown || pending.qty > 0
+		state.alias, state.securityType = pending.alias, pending.securityType
+		if state.awaitingReplace {
+			previous := l.c.twimeOrders[pending.orderID]
+			if old := l.c.openOrders[pending.orderID]; old != nil && old.Side == "" && previous.sideRoot != 0 {
+				predecessors = l.c.bindTWIMESideLocked(previous.sideRoot, 0, info.Side)
+			}
+			previous.pendingSuccessor = orderID
+			l.c.twimeOrders[pending.orderID] = previous
+		}
 	}
 	if value.template == twime.TemplateExecutionMultilegReport {
 		state.securityType = twime.SecurityTypeMultileg
 	}
-	var predecessors []types.OrderInfo
 	if info.Side == "" {
 		info.Side = sideFromTWIME(value.side)
 		if state.sideRoot != 0 {
@@ -1705,7 +1849,7 @@ func setTWIMEFillStatus(o *types.OrderInfo) {
 // already reflected in an acknowledgement.
 func (s *twimeOrderState) priceFill(o *types.OrderInfo, qty int64, px decimal.Decimal, growth int64) {
 	reported := o.CumQty - s.unpriced
-	o.AvgPx = o.AvgPx.Mul(decimal.NewFromInt(reported)).Add(px.Mul(decimal.NewFromInt(qty))).Div(decimal.NewFromInt(reported + qty))
+	o.AvgPx = averageFillPrice(o.AvgPx, reported, px, qty)
 	s.unpriced = max(0, s.unpriced-(qty-growth))
 	o.CumQty = reported + qty + s.unpriced
 }
@@ -1731,6 +1875,10 @@ func (c *Client) applySuccessorFillLocked(prev *types.OrderInfo, state twimeOrde
 		prev = next
 	}
 	return updates
+}
+
+func averageFillPrice(avg decimal.Decimal, reported int64, px decimal.Decimal, qty int64) decimal.Decimal {
+	return avg.Mul(decimal.NewFromInt(reported)).Add(px.Mul(decimal.NewFromInt(qty))).Div(decimal.NewFromInt(reported + qty))
 }
 
 func (l *twimeLeg) onCancel(r twime.OrderCancelResponse, reply *twimeReply) {
@@ -1870,12 +2018,15 @@ func (l *twimeLeg) onReplace(r twime.OrderReplaceResponse, p twimePending) {
 			SecurityID: p.securityID, Symbol: p.symbol, Side: p.side, Account: p.account}
 		previous.alias = p.alias
 	}
-	if newInfo.Side == "" {
+	// Keep checking the replacement link, including zero, even when an
+	// early execution established the side before this acknowledgement.
+	if newInfo.Side == "" || previous.pendingSuccessor != 0 {
 		state.sideRoot = previous.sideRoot
 		if state.sideRoot == 0 {
 			state.sideRoot = old.OrderID
 		}
 	}
+	previous.pendingSuccessor = 0
 	previous.successor, previous.replaceMode = r.OrderID, p.mode
 	previous.replacedLeaves = old.LeavesQty
 	l.c.twimeOrders[r.PrevOrderID] = previous
@@ -1884,14 +2035,34 @@ func (l *twimeLeg) onReplace(r twime.OrderReplaceResponse, p twimePending) {
 	old.RejectReasonText = "replaced by " + strconv.FormatInt(r.OrderID, 10)
 	l.c.storeTWIMEOrderLocked(old)
 	oldSnap := *old
-	if qty > newInfo.LeavesQty {
-		state.unpriced = qty - newInfo.LeavesQty
-		newInfo.CumQty += state.unpriced
+	// The position already includes early trades. Join their priced volume
+	// to the predecessor once, even if the ACK predates those trades.
+	var reported int64
+	newInfo.Quantity = newInfo.CumQty + max(qty, newInfo.LeavesQty)
+	if early := l.c.openOrders[r.OrderID]; early != nil {
+		reported = early.CumQty
+		if !state.quantityKnown {
+			newInfo.Quantity = max(newInfo.Quantity, newInfo.CumQty+early.Quantity)
+		}
+		newInfo.AvgPx = averageFillPrice(newInfo.AvgPx, newInfo.CumQty, early.AvgPx, reported)
+		newInfo.CumQty += reported
+		newInfo.LeavesQty = min(newInfo.LeavesQty, early.LeavesQty)
+		if l.c.twimeOrders[r.OrderID].securityType == twime.SecurityTypeMultileg {
+			state.securityType = twime.SecurityTypeMultileg
+		}
+		if early.Status == types.OrdStatusCanceled {
+			newInfo.Status = early.Status
+			newInfo.TWIMECancelID, newInfo.TWIMECancelQty = early.TWIMECancelID, early.TWIMECancelQty
+			newInfo.RejectReasonText, newInfo.TransactTimeMs = early.RejectReasonText, early.TransactTimeMs
+		}
 	}
-	newInfo.Quantity = newInfo.CumQty + newInfo.LeavesQty
-	if newInfo.LeavesQty == 0 {
+	state.unpriced = max(0, qty-int64(r.OrderQty)-reported)
+	newInfo.CumQty += state.unpriced
+	if newInfo.Status == types.OrdStatusCanceled {
+		newInfo.LeavesQty = 0
+	} else if newInfo.LeavesQty == 0 {
 		newInfo.Status = types.OrdStatusFilled
-	} else if state.unpriced > 0 || (p.mode == twime.ReplaceModeFixStyleReplace && newInfo.CumQty > 0) {
+	} else if reported > 0 || state.unpriced > 0 || (p.mode == twime.ReplaceModeFixStyleReplace && newInfo.CumQty > 0) {
 		newInfo.Status = types.OrdStatusPartiallyFilled
 	}
 	l.c.twimeOrders[r.OrderID] = state

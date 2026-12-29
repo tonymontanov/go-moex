@@ -473,12 +473,12 @@ func (s *BookSession) processIncrementalLocked(p *simba.Packet, m simba.Message)
 	if m.Kind == simba.KindHeartbeat || m.Kind == simba.KindEmptyBook {
 		var _, more, err = p.Next()
 		if more || err != nil || !h.IsLastFragment() {
-			s.corruptLocked(seq)
+			s.corruptIncrementalLocked(seq)
 			return
 		}
 		if m.Kind == simba.KindEmptyBook {
 			if _, valid := m.EmptyBook(); !valid {
-				s.corruptLocked(seq)
+				s.corruptIncrementalLocked(seq)
 				return
 			}
 			// A conflict can already be known farther ahead in the
@@ -496,7 +496,7 @@ func (s *BookSession) processIncrementalLocked(p *simba.Packet, m simba.Message)
 		return
 	}
 	if inc.ExchangeTradingSessionID == simba.NullUint32 || inc.ExchangeTradingSessionID == 0 {
-		s.corruptLocked(seq)
+		s.corruptIncrementalLocked(seq)
 		return
 	}
 	if !tx.open {
@@ -508,7 +508,7 @@ func (s *BookSession) processIncrementalLocked(p *simba.Packet, m simba.Message)
 	var end bool
 	for {
 		if m.Header.SchemaID != simba.SchemaID || m.Header.Version != p.Version() {
-			s.corruptLocked(seq)
+			s.corruptIncrementalLocked(seq)
 			return
 		}
 		var d bufferedDelta
@@ -526,13 +526,13 @@ func (s *BookSession) processIncrementalLocked(p *simba.Packet, m simba.Message)
 			_, ok = m.BestPrices()
 		}
 		if !ok {
-			s.corruptLocked(seq)
+			s.corruptIncrementalLocked(seq)
 			return
 		}
 		if m.Kind != simba.KindBestPrices {
 			end = d.flags&mdFlagEndOfTransaction != 0
 			if !d.valid(h) || len(tx.deltas) >= maxTransactionMessages {
-				s.corruptLocked(seq)
+				s.corruptIncrementalLocked(seq)
 				return
 			}
 			if s.books[d.sec] != nil {
@@ -542,7 +542,7 @@ func (s *BookSession) processIncrementalLocked(p *simba.Packet, m simba.Message)
 		var err error
 		m, ok, err = p.Next()
 		if err != nil {
-			s.corruptLocked(seq)
+			s.corruptIncrementalLocked(seq)
 			return
 		}
 		if !ok {
@@ -591,7 +591,8 @@ func (s *BookSession) commitTransactionLocked(seq uint32, deltas []bufferedDelta
 			continue
 		}
 		if b.state == BookLive {
-			if err := s.applyLocked(b, d); err == nil {
+			var err = s.applyLocked(b, d)
+			if err == nil {
 				if !d.filtered() {
 					if s.client != nil {
 						b.meta.sent, b.meta.tx = sent, txTime
@@ -599,7 +600,9 @@ func (s *BookSession) commitTransactionLocked(seq uint32, deltas []bufferedDelta
 					s.markChanged(b)
 				}
 				continue
-			} else if !errors.Is(err, orderbook.ErrSequenceGap) || b.changed {
+			}
+			s.rejectReplayLocked(seq)
+			if !errors.Is(err, orderbook.ErrSequenceGap) || b.changed {
 				s.invalidateBookLocked(b, seq)
 				b.meta.reason = "invalid_update"
 				b.minRpt = max(b.minRpt, d.rpt)
@@ -746,12 +749,17 @@ func (s *BookSession) invalidateBookLocked(b *instrumentBook, through uint32) {
 }
 
 func (s *BookSession) corruptTransactionLocked(through uint32) {
-	s.corruptLocked(through)
+	s.corruptIncrementalLocked(through)
 	if s.client != nil {
 		for _, b := range s.books {
 			b.meta.reason = "incomplete_transaction"
 		}
 	}
+}
+
+func (s *BookSession) corruptIncrementalLocked(seq uint32) {
+	s.rejectReplayLocked(seq)
+	s.corruptLocked(seq)
 }
 
 func (s *BookSession) corruptLocked(through uint32) {

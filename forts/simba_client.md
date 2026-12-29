@@ -58,8 +58,10 @@ reconstruct historical state.
   A FUT-INFO Incremental gap suspends phase publication until filled or
   reset. Loss of a FUT-INFO Replay cycle independently suspends publication
   until both lines close a fresh paired cycle with their next resets.
-  Group statuses can follow the last definition. Treat an unknown phase
-  as unavailable.
+  Each closing SequenceReset must follow all advertised definitions and
+  have the next expected packet number on its line. This catches missing
+  group statuses after the last definition. Treat an unknown phase as
+  unavailable.
 
 The bundled decoder identifies SecurityGroupStatus (template 22) but
 does not specify its fields or membership rules. Supply `DecodeGroup`
