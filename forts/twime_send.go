@@ -63,8 +63,13 @@ func (p *twimePending) canWrite(c *Client, authorize bool) bool {
 			return false
 		}
 	case twimeReqCancel:
+		o := c.openOrders[p.orderID]
 		if !p.externalCancel {
-			return true
+			return o != nil && o.LeavesQty > 0
+		}
+		// If recovery supplied the order, retry through the known-order path.
+		if o != nil {
+			return false
 		}
 	case twimeReqMassCancel:
 		if p.symbol == "" {
@@ -156,7 +161,7 @@ func (l *twimeLeg) authorize(ctx context.Context, template uint16, id uint64) bo
 }
 
 // Use the reader's lock order. Never hold either lock across the external
-// guard. Updates during recovery, pacing or the guard can invalidate a replacement.
+// guard. Recovery, pacing or the guard can outlast the target order.
 func (c *Client) checkTWIMEWrite(template uint16, id uint64, authorize bool) bool {
 	if template == twime.TemplateOrderReplaceRequest || template == twime.TemplateOrderMassCancelRequest || template == twime.TemplateOrderCancelRequest {
 		c.openOrdersMu.RLock()
@@ -169,9 +174,7 @@ func (c *Client) checkTWIMEWrite(template uint16, id uint64, authorize bool) boo
 		(template != twime.TemplateOrderMassCancelRequest || !p.matchesWorkingOrders(c)) {
 		return false
 	}
-	// Recovery may have supplied the order since external resolution.
-	// Retry through the known-order path instead of mixing the two targets.
-	if p.externalCancel && (template != twime.TemplateOrderCancelRequest || c.openOrders[p.orderID] != nil) {
+	if p.kind == twimeReqCancel && template != twime.TemplateOrderCancelRequest {
 		return false
 	}
 	if p.kind == twimeReqReplace &&
