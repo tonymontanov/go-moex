@@ -319,7 +319,7 @@ func TestPacerConfirmPreservesOrder(t *testing.T) {
 		t.Fatal(later, err)
 	}
 	clk.advance(100 * time.Millisecond)
-	if err := p.confirm(a); err != nil {
+	if err := p.confirm(&a); err != nil {
 		t.Fatal(err)
 	}
 	// The first ticket is now the last to expire, after both later slots.

@@ -41,9 +41,8 @@ CONCURRENCY:
   - readLoop is the only reader of the socket and the only writer of the
     inbound sequence state; Handler runs on it and must not block.
   - keepaliveLoop owns the heartbeat timer and the server-silence check.
-  - Every socket write goes through send() under writeMu; Send/TrySend
-    take the pacer before writeMu, so a paced caller never holds the
-    write lock while waiting.
+  - Send/TrySend reserve before writeMu and confirm under writeMu.
+    A paced caller never holds the write lock while waiting for capacity.
   - done is closed exactly once (closeOnce); Err() is stable after that.
 */
 package twime
@@ -606,7 +605,16 @@ func (s *Session) writeLockedContext(ctx context.Context, r *reservation, msgs .
 	for _, m := range msgs {
 		s.wbuf = m.Append(s.wbuf)
 	}
+	// A queued Send can still wait here without replaying a journal entry
+	// or consuming a one-shot grant. Wait only after releasing writeMu.
 	j := s.cfg.Journal
+	if r != nil && !s.pacer.managed && (j != nil || s.cfg.SendGuard != nil) {
+		if err := s.pacer.confirm(r); err != nil {
+			s.met.pacerWaits.Inc()
+			return 0, err
+		}
+		r.canWait = false
+	}
 	if j != nil {
 		if err := j.sent(s.wbuf, msgs); err != nil {
 			return 0, err
@@ -615,8 +623,10 @@ func (s *Session) writeLockedContext(ctx context.Context, r *reservation, msgs .
 	// Pacing waits and attempt registration precede the local grant. There
 	// are no journal locks or calls to user encoders after the grant.
 	err := s.authorize(ctx, r)
-	if err == nil && r != nil && s.pacer.managed {
-		err = s.pacer.confirm(*r)
+	// A penalty may also arrive during journal admission or the grant.
+	// Once either has run, refuse the batch without an automatic retry.
+	if err == nil && r != nil {
+		err = s.pacer.confirm(r)
 		if err != nil {
 			s.met.pacerWaits.Inc()
 		} else {
@@ -720,7 +730,8 @@ func (s *Session) sendReady() <-chan struct{} {
 // still N transactions for the budget). It blocks while sequence
 // recovery is pending and while the pacer or a FloodReject penalty
 // requires. A bound LoginBudget returns *BudgetError without a pacing
-// wait. A batch exceeding either quota fails with ErrBatchTooLarge.
+// wait. A budget refusal after journal admission or a one-shot grant
+// also returns *BudgetError. A batch exceeding either quota fails with ErrBatchTooLarge.
 // Terminate interrupts pending sends with ErrClosing, including cancels.
 // Если разрыв обнаружен за время ожидания лимита, вернётся ErrRecovering без отправки.
 func (s *Session) Send(ctx context.Context, msgs ...Marshaler) error {
@@ -767,11 +778,15 @@ func (s *Session) SendTracked(ctx context.Context, msgs ...Marshaler) (int, erro
 			return 0, err
 		}
 		if r.wait == 0 {
-			return s.writeApplication(ctx, r, msgs...)
-		}
-		s.met.pacerWaits.Inc()
-		if s.pacer.managed {
-			return 0, &BudgetError{Wait: r.wait}
+			n, err := s.writeApplication(ctx, &r, msgs...)
+			if r.wait == 0 || !r.canWait {
+				return n, err
+			}
+		} else {
+			s.met.pacerWaits.Inc()
+			if !r.canWait {
+				return 0, &BudgetError{Wait: r.wait}
+			}
 		}
 		t := time.NewTimer(r.wait)
 		select {
@@ -817,7 +832,7 @@ func (s *Session) TrySend(msgs ...Marshaler) error {
 		s.met.pacerWaits.Inc()
 		return &BudgetError{Wait: r.wait}
 	}
-	_, err = s.writeApplication(context.Background(), r, msgs...)
+	_, err = s.writeApplication(context.Background(), &r, msgs...)
 	return err
 }
 
@@ -833,7 +848,7 @@ func (s *Session) applicationErr() error {
 
 // За время ожидания лимита могла начаться новая выдача повтора.
 // Порядок блокировок совпадает с requestNextChunkLocked.
-func (s *Session) writeApplication(ctx context.Context, r reservation, msgs ...Marshaler) (int, error) {
+func (s *Session) writeApplication(ctx context.Context, r *reservation, msgs ...Marshaler) (int, error) {
 	s.recMu.Lock()
 	if err := s.applicationErr(); err != nil {
 		s.recMu.Unlock()
@@ -845,7 +860,7 @@ func (s *Session) writeApplication(ctx context.Context, r reservation, msgs ...M
 	// A previous Write may have failed while this caller waited for the
 	// lock. Only a new transport error belongs to this reservation.
 	alreadyFailed := s.writeErr != nil
-	n, err := s.writeLockedContext(ctx, &r, msgs...)
+	n, err := s.writeLockedContext(ctx, r, msgs...)
 	transportFailure := !alreadyFailed && s.writeErr != nil
 	s.writeMu.Unlock()
 	if err != nil {
@@ -854,6 +869,12 @@ func (s *Session) writeApplication(ctx context.Context, r reservation, msgs ...M
 		} else {
 			// No Write was attempted. Refund only the trading budget.
 			s.pacer.refund(r.ticket)
+			// Either confirm can set a delay while Terminate starts.
+			// Shutdown takes precedence over both retry and BudgetError.
+			if r.wait > 0 && s.terminating.Load() {
+				r.canWait = false
+				return 0, ErrClosing
+			}
 		}
 	}
 	return n, err

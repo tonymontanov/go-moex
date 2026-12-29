@@ -189,6 +189,14 @@ func TestTerminateAfterFailurePreservesSendError(t *testing.T) {
 }
 
 func TestTerminateDuringSendGuard(t *testing.T) {
+	for _, penalty := range []time.Duration{0, 300 * time.Millisecond} {
+		t.Run(penalty.String(), func(t *testing.T) {
+			testTerminateDuringSendGuard(t, penalty)
+		})
+	}
+}
+
+func testTerminateDuringSendGuard(t *testing.T, penalty time.Duration) {
 	synctest.Test(t, func(t *testing.T) {
 		c := new(recordConn)
 		j := NewGuardedJournal(io.Discard)
@@ -205,11 +213,15 @@ func TestTerminateDuringSendGuard(t *testing.T) {
 		closed := make(chan error, 1)
 		go func() {
 			<-entered
+			s.pacer.Penalize(penalty)
 			closed <- s.Terminate(t.Context())
 		}()
 		cancel := OrderCancelRequest{ClOrdID: 2}
 		n, err := s.SendTracked(t.Context(), NewOrderSingle{ClOrdID: 1}, cancel)
 		synctest.Wait()
+		if got := s.pacer.Penalty(); got != penalty {
+			t.Error("remaining penalty", got, "want", penalty)
+		}
 		if n != 0 || err != ErrClosing || s.pacer.InFlight() != 0 {
 			t.Error("prepared batch", n, err, s.pacer.InFlight())
 		}
@@ -242,6 +254,19 @@ func TestSendGuardAfterWriteLock(t *testing.T) {
 	s.writeMu.Lock()
 	done := make(chan error, 1)
 	go func() { done <- s.Send(t.Context(), NewOrderSingle{ClOrdID: 7}) }()
+	waitForQueuedSender(t, s)
+	if calls.Load() != 0 {
+		t.Error("granted before write lock")
+	}
+	epoch.Store(2)
+	s.writeMu.Unlock()
+	if err := <-done; err != ErrSendRevoked || calls.Load() != 1 || c.wire.Len() != 0 {
+		t.Fatal(err, calls.Load(), c.wire.Len())
+	}
+}
+
+func waitForQueuedSender(t *testing.T, s *Session) {
+	t.Helper()
 	// writeApplication holds recMu while waiting for writeMu. The pacer
 	// must already have been charged to exclude the first recovery check.
 	deadline := time.Now().Add(time.Second)
@@ -258,13 +283,106 @@ func TestSendGuardAfterWriteLock(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	if calls.Load() != 0 {
-		t.Error("granted before write lock")
+}
+
+func TestTrySendPacerAfterWriteLock(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		reuse         bool
+		penalty, want time.Duration
+	}{
+		{"penalty", false, 300 * time.Millisecond, 300 * time.Millisecond},
+		{"reused slot", true, 0, time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clk := newFakeClock()
+			c := new(recordConn)
+			s := sendSession(c, nil)
+			s.pacer = NewPacer(1, clk.now)
+			s.writeMu.Lock()
+			done := make(chan error, 1)
+			go func() { done <- s.TrySend(OrderCancelRequest{ClOrdID: 1}) }()
+			waitForQueuedSender(t, s)
+			if tc.reuse {
+				clk.advance(time.Second)
+				if wait, err := s.pacer.Reserve(1); err != nil || wait != 0 {
+					s.writeMu.Unlock()
+					t.Fatal(wait, err)
+				}
+			}
+			s.pacer.Penalize(tc.penalty)
+			s.writeMu.Unlock()
+			var be *BudgetError
+			if err := <-done; !errors.As(err, &be) || be.Wait != tc.want || c.wire.Len() != 0 {
+				t.Fatalf("want wait %v and no write, got %v and %d bytes", tc.want, err, c.wire.Len())
+			}
+			if used := s.pacer.InFlight(); (tc.reuse && used != 1) || (!tc.reuse && used != 0) {
+				t.Fatal("wrong ticket refunded", used)
+			}
+		})
 	}
-	epoch.Store(2)
-	s.writeMu.Unlock()
-	if err := <-done; err != ErrSendRevoked || calls.Load() != 1 || c.wire.Len() != 0 {
-		t.Fatal(err, calls.Load(), c.wire.Len())
+}
+
+func TestSendPacerAfterWriteLock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := new(recordConn)
+		j := NewGuardedJournal(io.Discard)
+		s := sendSession(c, j)
+		reserved := make(chan struct{})
+		signal := sync.OnceFunc(func() { close(reserved) })
+		s.pacer = NewPacer(1, func() time.Time {
+			signal()
+			return time.Now()
+		})
+		grants := 0
+		s.cfg.SendGuard = func(context.Context, uint16, uint64) bool {
+			grants++
+			return grants == 1
+		}
+		msg := NewOrderSingle{ClOrdID: 1}
+		s.writeMu.Lock()
+		done := make(chan error, 1)
+		go func() { done <- s.Send(t.Context(), msg) }()
+		<-reserved
+		// Penalize takes the pacer lock after reserve, before writeMu is released.
+		const penalty = 300 * time.Millisecond
+		start := time.Now()
+		s.pacer.Penalize(penalty)
+		s.writeMu.Unlock()
+		synctest.Wait()
+		if c.wire.Len() != 0 || grants != 0 || s.pacer.InFlight() != 0 {
+			t.Error("premature send", c.wire.Len(), grants, s.pacer.InFlight())
+		}
+		if !s.writeMu.TryLock() {
+			t.Fatal("held write lock during penalty")
+		}
+		s.writeMu.Unlock()
+		if err := <-done; err != nil || time.Since(start) != penalty || grants != 1 || !bytes.Equal(c.wire.Bytes(), msg.Append(nil)) {
+			t.Fatal(err, time.Since(start), grants, c.wire.Len())
+		}
+		if stats, err := j.Status(); err != nil || stats.Enqueued != 1 || stats.Transmitted != 1 {
+			t.Fatal(stats, err)
+		}
+	})
+}
+
+func TestSendPacerDuringGuard(t *testing.T) {
+	c := new(recordConn)
+	s := sendSession(c, nil)
+	s.pacer = NewPacer(1, newFakeClock().now)
+	const penalty = 300 * time.Millisecond
+	grants := 0
+	s.cfg.SendGuard = func(context.Context, uint16, uint64) bool {
+		grants++
+		s.pacer.Penalize(penalty)
+		return true
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	n, err := s.SendTracked(ctx, OrderCancelRequest{ClOrdID: 1})
+	var be *BudgetError
+	if !errors.As(err, &be) || be.Wait != penalty || n != 0 || c.wire.Len() != 0 || grants != 1 || s.pacer.InFlight() != 0 {
+		t.Fatal(err, n, c.wire.Len(), grants, s.pacer.InFlight())
 	}
 }
 

@@ -107,6 +107,7 @@ type reservation struct {
 	ticket   uint64
 	wait     time.Duration
 	refunded <-chan struct{}
+	canWait  bool // only Send, before journal admission or a one-shot grant
 }
 
 // Pacer — sliding-window limiter. Safe for concurrent use.
@@ -210,7 +211,7 @@ func (p *Pacer) waitLocked(b tradingBatch, now time.Time) time.Duration {
 
 // Each batch has its own ticket, even when two senders read the same
 // clock value. Only a blocked Send needs a refund notification.
-func (p *Pacer) reserve(b tradingBatch, notify bool) (reservation, error) {
+func (p *Pacer) reserve(b tradingBatch, canWait bool) (reservation, error) {
 	if err := p.validate(b); err != nil {
 		return reservation{}, err
 	}
@@ -221,16 +222,20 @@ func (p *Pacer) reserve(b tradingBatch, notify bool) (reservation, error) {
 	defer p.mu.Unlock()
 	now := p.now()
 	if wait := p.waitLocked(b, now); wait > 0 {
-		p.waits++
-		if notify && p.refunded == nil {
-			p.refunded = make(chan struct{})
-		}
-		return reservation{wait: wait, refunded: p.refunded}, nil
+		return p.blockedLocked(wait, canWait), nil
 	}
 	p.nextTicket++
-	r := reservation{batch: b, ticket: p.nextTicket}
+	r := reservation{batch: b, ticket: p.nextTicket, canWait: canWait}
 	p.addLocked(r, now)
 	return r, nil
+}
+
+func (p *Pacer) blockedLocked(wait time.Duration, canWait bool) reservation {
+	p.waits++
+	if canWait && p.refunded == nil {
+		p.refunded = make(chan struct{})
+	}
+	return reservation{wait: wait, refunded: p.refunded, canWait: canWait}
 }
 
 func (p *Pacer) addLocked(r reservation, now time.Time) {
@@ -243,7 +248,9 @@ func (p *Pacer) addLocked(r reservation, now time.Time) {
 
 // confirm anchors the window to the write decision. A queued ticket may
 // have expired or a FloodReject may have arrived since reservation.
-func (p *Pacer) confirm(r reservation) error {
+// On refusal replace the spent ticket with the delay and, for a Send
+// that can still retry, subscribe to refunds before releasing mu.
+func (p *Pacer) confirm(r *reservation) error {
 	if r.ticket == 0 {
 		return nil
 	}
@@ -260,12 +267,16 @@ func (p *Pacer) confirm(r reservation) error {
 	}
 	// Exclude our own charge before checking both penalty and capacity.
 	// An expired ticket's slots may already belong to another sender.
+	before := p.n
 	p.removeLocked(r.ticket)
 	if wait := p.waitLocked(r.batch, now); wait > 0 {
-		p.waits++
+		if before != p.n {
+			p.notifyRefundLocked()
+		}
+		*r = p.blockedLocked(wait, r.canWait)
 		return &BudgetError{Wait: wait}
 	}
-	p.addLocked(r, now)
+	p.addLocked(*r, now)
 	return nil
 }
 
@@ -279,7 +290,13 @@ func (p *Pacer) refund(ticket uint64) {
 	defer p.mu.Unlock()
 	before := p.n
 	p.removeLocked(ticket)
-	if before != p.n && p.refunded != nil {
+	if before != p.n {
+		p.notifyRefundLocked()
+	}
+}
+
+func (p *Pacer) notifyRefundLocked() {
+	if p.refunded != nil {
 		close(p.refunded)
 		p.refunded = nil
 	}
