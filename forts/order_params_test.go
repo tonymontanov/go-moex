@@ -17,6 +17,9 @@ import (
 	"github.com/tonymontanov/go-moex/internal/twime"
 )
 
+// Keep the pipe session alive while the directory ages for three seconds.
+const directoryExpiryKeepaliveMS = 5000
+
 func orderDirectoryFixture(t testing.TB) *FuturesDirectory {
 	t.Helper()
 	var d FuturesDirectory
@@ -108,6 +111,7 @@ func TestTWIMEMassCancelDirectory(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := pipeClient(t, nil, nil)
 		g, conn := twimetest.NewPipe(t)
+		g.SetKeepalive(directoryExpiryKeepaliveMS)
 		l := connectPipe(t, c, g, conn)
 		tr := c.Trading()
 		d := orderDirectoryFixture(t)
@@ -272,12 +276,16 @@ func TestTWIMEMassCancelExpiredAtWrite(t *testing.T) {
 			return true
 		})
 		g, conn := twimetest.NewPipe(t)
+		g.SetKeepalive(directoryExpiryKeepaliveMS)
 		l := connectPipe(t, c, g, conn)
 		tr := c.Trading()
 		tr.SetFuturesDirectory(orderDirectoryFixture(t), futureSession, 2*time.Second)
 		err := tr.CancelAllOrders(t.Context(), "ANU6", "", "")
 		if !errors.Is(err, ErrTWIMESendRevoked) || len(g.Inbound()) != 0 || len(c.TWIMEUncertainIDs()) != 0 {
 			t.Fatal("expired mass cancel escaped authorization", err)
+		}
+		if err := l.sess.Err(); err != nil {
+			t.Fatal("session failed during directory expiry", err)
 		}
 		checkNoWaiters(t, l)
 	})
@@ -287,6 +295,7 @@ func TestTWIMEConfirmedStep(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := pipeClient(t, nil, nil)
 		g, conn := twimetest.NewPipe(t)
+		g.SetKeepalive(directoryExpiryKeepaliveMS)
 		l := connectPipe(t, c, g, conn)
 		tr := c.Trading()
 		tr.SetFuturesDirectory(orderDirectoryFixture(t), futureSession, 2*time.Second)
