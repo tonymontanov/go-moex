@@ -8,6 +8,7 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/tonymontanov/go-moex/forts/twimetest"
@@ -244,6 +245,63 @@ func TestSessionServerSilent(t *testing.T) {
 	if !errors.Is(s.Err(), twime.ErrServerSilent) {
 		t.Fatalf("Err = %v", s.Err())
 	}
+}
+
+func TestSessionServerSilentLongClientInterval(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		serverMS uint32
+		want     time.Duration
+	}{
+		{"minimum", 1000, 2 * time.Second},
+		{"longer server interval", 1500, 3 * time.Second},
+		{"zero uses minimum", 0, 2 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				g, dial := pipeGateway(t)
+				g.SetKeepalive(tc.serverMS)
+				g.SetSilent(true)
+				s, _ := dialTest(t, g, twime.Config{Dialer: dial, KeepaliveInterval: time.Minute})
+				g.Expect(twime.TemplateEstablish, time.Second)
+
+				// A server heartbeat moves the deadline without changing the client cadence.
+				time.Sleep(750 * time.Millisecond)
+				g.Push(twime.Sequence{NextSeqNo: 1})
+				start := time.Now()
+				select {
+				case <-s.Done():
+					if elapsed := time.Since(start); elapsed != tc.want || !errors.Is(s.Err(), twime.ErrServerSilent) {
+						t.Fatalf("session ended after %v with %v, want ErrServerSilent after %v", elapsed, s.Err(), tc.want)
+					}
+				case <-time.After(time.Minute):
+					t.Fatal("silent gateway not detected")
+				}
+				if len(g.Inbound()) != 0 {
+					t.Fatal("unexpected client heartbeat")
+				}
+			})
+		})
+	}
+}
+
+func TestSessionServerSilentAtHeartbeat(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g, dial := pipeGateway(t)
+		g.SetKeepalive(1000)
+		g.SetSilent(true)
+		// The first client heartbeat and the server deadline both fall at 2s.
+		s, _ := dialTest(t, g, twime.Config{Dialer: dial, KeepaliveInterval: 4 * time.Second})
+		g.Expect(twime.TemplateEstablish, time.Second)
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if !errors.Is(s.Err(), twime.ErrServerSilent) {
+			t.Fatalf("Err = %v, want ErrServerSilent", s.Err())
+		}
+		if len(g.Inbound()) != 0 {
+			t.Fatal("sent a heartbeat at the server silence deadline")
+		}
+	})
 }
 
 func TestSessionRecoveryOnReconnect(t *testing.T) {

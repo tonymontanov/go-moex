@@ -398,8 +398,8 @@ func (s *Session) establish(ctx context.Context) error {
 			s.progress = Progress{Received: start - 1, Decoded: start - 1, Applied: start - 1}
 			s.initialNext = ack.NextSeqNo
 			s.serverKeepalive = time.Duration(ack.KeepaliveInterval) * time.Millisecond
-			if s.serverKeepalive <= 0 {
-				s.serverKeepalive = s.cfg.KeepaliveInterval
+			if s.serverKeepalive == 0 {
+				s.serverKeepalive = time.Duration(MinKeepaliveMillis) * time.Millisecond
 			}
 			s.nextSeq.Store(ack.NextSeqNo)
 			s.log.Info("twime: session established",
@@ -1188,18 +1188,30 @@ func (s *Session) keepaliveLoop() {
 	}
 	tick := time.NewTicker(period)
 	defer tick.Stop()
+
+	// Recheck the last receive time here so incoming frames need no timer updates.
 	silence := 2 * s.serverKeepalive
+	remaining := func() time.Duration {
+		return silence - time.Since(time.Unix(0, s.lastRecv.Load()))
+	}
+	timeout := time.NewTimer(remaining())
+	defer timeout.Stop()
 	for {
 		select {
 		case <-s.done:
 			return
-		case now := <-tick.C:
-			if now.Sub(time.Unix(0, s.lastRecv.Load())) > silence {
-				s.log.Warn("twime: gateway silent", moexlog.Int("silence_ms", int64(silence/time.Millisecond)))
-				s.fail(ErrServerSilent)
-				return
+		case <-timeout.C:
+			if left := remaining(); left > 0 {
+				timeout.Reset(left)
+				continue
 			}
-			if now.Sub(time.Unix(0, s.lastSent.Load())) >= period {
+			s.log.Warn("twime: gateway silent", moexlog.Int("silence_ms", int64(silence/time.Millisecond)))
+			s.fail(ErrServerSilent)
+			return
+		case now := <-tick.C:
+			// Both timers may be ready. Leave expiry to the timeout case
+			// before entering a potentially blocking heartbeat write.
+			if now.Sub(time.Unix(0, s.lastSent.Load())) >= period && remaining() > 0 {
 				if err := s.send(Sequence{NextSeqNo: NullUint64}); err != nil {
 					return
 				}

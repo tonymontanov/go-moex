@@ -179,6 +179,8 @@ type TWIMEConfig struct {
 	// KeepaliveInterval — the client's heartbeat promise (1s..60s).
 	// Default 10s. The gateway ends the session after 1–2 intervals of
 	// silence; the SDK heartbeats at half the interval when idle.
+	// The SDK detects gateway silence after two server intervals,
+	// independently of this setting.
 	KeepaliveInterval time.Duration
 	// DialTimeout / EstablishTimeout — TCP connect and Establish→Ack
 	// waits. Defaults 5s / 5s (the gateway allows 10s for Establish).
