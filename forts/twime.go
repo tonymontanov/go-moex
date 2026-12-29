@@ -193,6 +193,7 @@ func (c *Client) connectTWIMEWithDialer(ctx context.Context, dial func(context.C
 		KeepaliveInterval:  tc.KeepaliveInterval,
 		DialTimeout:        tc.DialTimeout,
 		EstablishTimeout:   tc.EstablishTimeout,
+		RecoveryTimeout:    tc.RecoveryTimeout,
 		TradingRate:        tc.TradingRate,
 		NextSeqNo:          c.twimeNextSeq,
 		PreviousServerNext: c.twimeLast.ServerNext,
