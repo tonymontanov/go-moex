@@ -721,6 +721,87 @@ func TestTWIMEHistoryMissingReject(t *testing.T) {
 	}
 }
 
+func TestTWIMEPriceLiveAndRecovery(t *testing.T) {
+	newOrder := bindingAck()
+	newOrder.TradingSessionID, newOrder.Price = 12, -50000
+	replace := twime.OrderReplaceResponse{ClOrdID: 42, TradingSessionID: 12, PrevOrderID: 410,
+		OrderID: 411, Price: -50000, OrderQty: 1}
+	fill := managedExecution(11)
+	fill.LastPx = -50000
+	zero, reserved := fill, fill
+	zero.LastPx, reserved.LastPx = 0, twime.NullInt64
+	for _, tc := range []struct {
+		name string
+		row  twime.Marshaler
+	}{
+		{"negative-fill", fill},
+		{"zero-fill", zero},
+		{"reserved-fill", reserved},
+		{"negative-new", newOrder},
+		{"negative-replace", replace},
+	} {
+		t.Run(tc.name+"/live", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				calls := 0
+				c, g, leg := managedPipe(t, func(a TWIMEApplication) (uint64, error) {
+					calls++
+					return a.SeqNo, nil
+				})
+				if r, ok := tc.row.(twime.OrderReplaceResponse); ok {
+					// Match a pre-existing intent so correlation alone cannot reject the reply.
+					p := twimePending{kind: twimeReqReplace, authorized: true, mode: twime.ReplaceModeChangeOrderQty,
+						orderID: r.PrevOrderID, sessionID: r.TradingSessionID, price: r.Price, qty: int64(r.OrderQty)}
+					if _, err := reserveTWIMERequest(leg, leg.orderCorrelator, clOrdKey(r.ClOrdID), p); err != nil {
+						t.Fatal(err)
+					}
+				}
+				g.Push(tc.row)
+				synctest.Wait()
+				state := c.TWIMEState()
+				if calls != 0 || state.Decoded != 1 || state.Applied != 0 || !errors.Is(state.Err, ErrTWIMEApply) ||
+					len(c.twimeFills)+len(c.positions.positions)+len(c.openOrders) != 0 {
+					t.Error("invalid live price", calls, state)
+				}
+			})
+		})
+		t.Run(tc.name+"/recovery", func(t *testing.T) {
+			cp := checkpointFixture()
+			verified := false
+			h, err := readCheckpointPipe(t, &cp, func(context.Context, TWIMECheckpoint, uint64, []TWIMEOrderEvent) error {
+				verified = true
+				return nil
+			}, cp.Fills[0], tc.row)
+			if !errors.Is(err, errInvalidHistory) || verified || h.proof != nil {
+				t.Error("invalid checkpoint suffix", verified, err)
+			}
+
+			h, err = readCheckpointPipe(t, nil, nil, tc.row)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if events, ok := h.OrderEvents(); ok || len(events) != 0 {
+				t.Error("published invalid recovery price", events)
+			}
+			c := checkpointClient(t)
+			if err := c.RestoreTWIMEExecutions(h, twSymbol, 12); !errors.Is(err, errInvalidHistory) ||
+				c.twimeRestored || len(c.twimeFills)+len(c.positions.positions)+len(c.twimeReplacements) != 0 {
+				t.Error("restored invalid price", err)
+			}
+		})
+	}
+	t.Run("negative-checkpoint-fill", func(t *testing.T) {
+		cp := checkpointFixture()
+		cp.Fills[0].LastPx = -50000
+		h, err := readCheckpointPipe(t, &cp, func(context.Context, TWIMECheckpoint, uint64, []TWIMEOrderEvent) error {
+			t.Error("invalid checkpoint passed to verifier")
+			return nil
+		}, cp.Fills[0])
+		if !errors.Is(err, errInvalidHistory) || h.proof != nil {
+			t.Fatal("invalid checkpoint price", err)
+		}
+	})
+}
+
 func TestTWIMEHistoryFullRecovery(t *testing.T) {
 	fill := managedExecution(10)
 	h, err := readCheckpointPipe(t, nil, nil, twime.SystemEvent{TradingSessionID: 12}, fill, twime.EmptyBook{TradingSessionID: 12})

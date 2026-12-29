@@ -1050,6 +1050,9 @@ func (p twimePending) matchesSession(session int32) bool {
 }
 
 func (c *Client) validateNewOrderLocked(r twime.NewOrderSingleResponse, p twimePending, settled bool) error {
+	if !validTWIMEReportedPrice(r.Price) {
+		return fmt.Errorf("%w: invalid new order price", ErrTWIMEApply)
+	}
 	key := clOrdKey(r.ClOrdID)
 	bound := c.clOrdToOrder[key]
 	side := sideFromTWIME(r.Side)
@@ -1223,6 +1226,9 @@ func (l *twimeLeg) validateFill(a *TWIMEApplication, reply *twimeReply) error {
 		}
 		a.Duplicate = true
 		return nil
+	}
+	if !validTWIMEPrice(value.price) || !validTWIMEReportedPrice(value.legPrice) {
+		return fmt.Errorf("%w: invalid execution price", ErrTWIMEApply)
 	}
 	qty, left := int64(value.qty), int64(value.left)
 	if _, canceled := c.twimeCancels[value.client]; canceled {
