@@ -3,6 +3,7 @@ package twime_test
 import (
 	"bufio"
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -460,6 +461,40 @@ func TestSessionRejectsReachHandler(t *testing.T) {
 	}
 	if s.NextSeqNo() != 2 {
 		t.Fatalf("NextSeqNo %d", s.NextSeqNo())
+	}
+}
+
+func TestSessionShortBusinessMessageRejectEndsSession(t *testing.T) {
+	g, cfg := recoveryPipe(t, 1)
+	s, frames := dialTest(t, g, cfg)
+	g.Expect(twime.TemplateEstablish, time.Second)
+
+	reject := twime.BusinessMessageReject{ClOrdID: 8, OrdRejReason: 4103}
+	g.Write(reject.Append(nil))
+	f := frames.next(t, time.Second)
+	if got, err := f.BusinessMessageReject(); err != nil || got != reject || f.SeqNo != 0 {
+		t.Fatalf("business reject %+v seq %d %v", got, f.SeqNo, err)
+	}
+
+	// Send a complete but undersized block followed by a valid application frame.
+	const size = twime.BlockLengthBusinessMessageReject - 1
+	raw := reject.Append(nil)
+	binary.LittleEndian.PutUint16(raw, size)
+	g.Write(twime.EmptyBook{TradingSessionID: 1}.Append(raw[:len(raw)-1]))
+	select {
+	case <-s.Done():
+	case got := <-frames.ch:
+		t.Fatalf("handler received template %d after short reject", got.Template())
+	case <-time.After(time.Second):
+		t.Fatal("session survived a short business reject")
+	}
+	var short *twime.ErrShortBlock
+	if !errors.As(s.Err(), &short) || short.Template != twime.TemplateBusinessMessageReject ||
+		short.Got != size || short.Want != twime.BlockLengthBusinessMessageReject {
+		t.Fatalf("unexpected session error: %v", s.Err())
+	}
+	if len(frames.ch) != 0 || s.NextSeqNo() != 1 {
+		t.Fatalf("pending frames=%d next=%d", len(frames.ch), s.NextSeqNo())
 	}
 }
 

@@ -1036,6 +1036,10 @@ func (s *Session) dispatch(f Frame) bool {
 		s.met.onSessionReject(sr.Reason)
 		s.cfg.Handler(f)
 	case TemplateBusinessMessageReject:
+		if _, err := f.BusinessMessageReject(); err != nil {
+			s.fail(err)
+			return false
+		}
 		s.met.businessRej.Inc()
 		s.cfg.Handler(f)
 	case TemplateEstablishmentAck, TemplateEstablishmentReject:
