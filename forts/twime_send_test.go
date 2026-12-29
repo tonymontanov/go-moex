@@ -85,6 +85,82 @@ func (c faultConn) Write(b []byte) (int, error) {
 	}
 }
 
+func TestTWIMECancelAfterEmptyBook(t *testing.T) {
+	for _, when := range []string{"before cancel", "during guard", "other session"} {
+		t.Run(when, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				g, conn := twimetest.NewPipe(t)
+				var clearBook twime.EmptyBook
+				var grants int
+				c := pipeClient(t, nil, func(_ context.Context, template uint16, _ uint64) bool {
+					if template == twime.TemplateOrderCancelRequest {
+						grants++
+						if when == "during guard" {
+							g.Push(clearBook)
+							synctest.Wait()
+						}
+					}
+					return true
+				})
+				leg := connectPipe(t, c, g, conn)
+				tr := c.Trading()
+				o, err := tr.CreateOrder(t.Context(), pipeOrder("41"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				g.Expect(twime.TemplateNewOrderSingle, time.Second)
+				clearBook.TradingSessionID = o.TradingSessionID
+				if when == "other session" {
+					clearBook.TradingSessionID++
+				}
+				if when != "during guard" {
+					g.Push(clearBook)
+					synctest.Wait()
+				}
+				_, err = tr.CancelOrder(t.Context(), types.CancelOrderRequest{ClientOrderID: "42", OrderID: o.OrderID})
+				if when == "other session" {
+					if err != nil {
+						t.Fatal(err)
+					}
+					g.Expect(twime.TemplateOrderCancelRequest, time.Second)
+					return
+				}
+				select {
+				case f := <-g.Inbound():
+					t.Fatalf("sent template %d after EmptyBook", f.Template())
+				default:
+				}
+				if !moex.IsInvalidRequest(err) || len(tr.GetOpenOrders("")) != 0 || len(c.TWIMEUncertainIDs()) != 0 {
+					t.Fatal("expected local refusal for cleared order", err)
+				}
+				if when == "before cancel" && grants != 0 {
+					t.Fatal("requested permit for cleared order")
+				}
+				if when == "during guard" && (grants != 1 || !errors.Is(err, ErrTWIMESendRevoked)) {
+					t.Fatal("unexpected cancel authorization", grants, err)
+				}
+				checkNoWaiters(t, leg)
+			})
+		})
+	}
+}
+
+func BenchmarkTWIMEAuthorizeCancel(b *testing.B) {
+	c := pipeClient(b, nil, nil)
+	l := twimeLeg{c: c, guard: func(context.Context, uint16, uint64) bool { return true }}
+	c.initTWIMERequestsLocked()
+	c.openOrders[410] = &types.OrderInfo{OrderID: 410, LeavesQty: 1}
+	req := twimePending{kind: twimeReqCancel, orderID: 410}
+	ctx := b.Context()
+	b.ReportAllocs()
+	for b.Loop() {
+		c.twimeIntents[42] = req
+		if !l.authorize(ctx, twime.TemplateOrderCancelRequest, 42) {
+			b.Fatal("valid cancellation refused")
+		}
+	}
+}
+
 func checkNoWaiters(t *testing.T, l *twimeLeg) {
 	t.Helper()
 	l.c.twimeRequestsMu.Lock()

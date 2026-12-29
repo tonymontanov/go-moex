@@ -619,6 +619,9 @@ func (l *twimeLeg) cancelOrder(ctx context.Context, req types.CancelOrderRequest
 	}
 	p := twimePending{kind: twimeReqCancel, orderID: orderID, symbol: req.Symbol, side: req.Side}
 	if known != nil {
+		if known.LeavesQty <= 0 {
+			return nil, moex.NewError(moex.TransportTWIME, moex.ErrorKindInvalidRequest, "", "forts: TWIME cancel target has no remaining quantity", nil)
+		}
 		if (req.Side != "" && known.Side != "" && req.Side != known.Side) ||
 			!validTWIMEID(known.SecurityID) {
 			return nil, moex.NewError(moex.TransportTWIME, moex.ErrorKindInvalidRequest, "", "forts: conflicting TWIME cancel target", nil)

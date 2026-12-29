@@ -81,6 +81,11 @@ func TestLoginBudgetFloodRejectReconnect(t *testing.T) {
 		}
 		next.Expect(twime.TemplateOrderCancelRequest, time.Second)
 		cancel.ClientOrderID = "4"
+		if _, err := c.Trading().CancelOrder(ctx, cancel); !moex.IsInvalidRequest(err) {
+			t.Fatal("closed order must be rejected before the budget check", err)
+		}
+		// Reuse the unsent request ID on a different external order.
+		cancel.OrderID = 43
 		_, err = c.Trading().CancelOrder(ctx, cancel)
 		refused(err, time.Second-penalty)
 		if state := c.TWIMEState(); state.PendingBudget != 2 || state.Penalty != 0 || len(next.Inbound()) != 0 {
