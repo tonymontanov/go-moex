@@ -42,86 +42,89 @@ const maxDirectoryPacketGap = time.Second
 // Only FUT-INFO Replay may start a cycle or refresh a definition. A gap
 // invalidates that line until its next SequenceReset.
 func (d *FuturesDirectory) HandlePacket(packet SIMBAPacket) error {
+	_, err := d.handlePacket(packet)
+	return err
+}
+
+// handlePacket also reports Replay loss to the phase tracker. A valid
+// reset can expose a gap and still start a usable new directory cycle.
+func (d *FuturesDirectory) handlePacket(packet SIMBAPacket) (gap bool, err error) {
 	if packet.Channel != SIMBAInstruments {
-		return nil
+		return false, nil
 	}
 	if packet.Line != 'A' && packet.Line != 'B' {
-		return errors.New("forts: invalid FUT-INFO line")
+		return true, errors.New("forts: invalid FUT-INFO line")
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	line := &d.lines[packet.Line-'A']
-	invalidate := func() {
+	invalidate := func(err error) (bool, error) {
 		line.records = nil
 		d.complete = false
+		return true, err
 	}
 	p, err := simba.ParsePacket(packet.Data, 0)
 	if err != nil {
-		invalidate()
-		return err
+		return invalidate(err)
 	}
 	h := p.Header()
 	m, ok, err := p.Next()
 	if err != nil {
-		invalidate()
-		return err
+		return invalidate(err)
 	}
 	// FUT-INFO Replay uses one unfragmented message per datagram.
 	if !ok || h.IsIncremental() || !h.IsLastFragment() || h.SendingTime == 0 || h.SendingTime > math.MaxInt64 || packet.Received.IsZero() {
-		invalidate()
-		return errors.New("forts: invalid FUT-INFO replay packet")
+		return invalidate(errors.New("forts: invalid FUT-INFO replay packet"))
 	}
 	if _, more, err := p.Next(); err != nil || more {
-		invalidate()
-		return errors.New("forts: malformed FUT-INFO datagram")
+		return invalidate(errors.New("forts: malformed FUT-INFO datagram"))
 	}
 	if m.Kind == simba.KindSequenceReset {
-		invalidate()
 		next, ok := m.SequenceReset()
 		if !ok || next == 0 || next == simba.NullUint32 || h.SendingTime <= line.generation {
-			return errors.New("forts: invalid FUT-INFO reset")
+			return invalidate(errors.New("forts: invalid FUT-INFO reset"))
 		}
+		// The reset closes the old sequence before NewSeqNo starts the next
+		// one. Status packets can be lost even after all definitions arrived.
+		gap = line.records != nil && (line.total == 0 || uint32(len(line.records)) != line.total || h.MsgSeqNum != line.next)
+		d.complete = false
 		*line = futureCycle{
 			generation: h.SendingTime, lastSent: h.SendingTime, lastReceived: packet.Received, version: p.Version(),
 			first: next, next: next, records: make(map[int32]*futureRecord),
 		}
-		return nil
+		return gap, nil
 	}
 	if line.records == nil {
-		return nil // Capture started mid-cycle, or the cycle was lost.
+		return true, nil // Capture started mid-cycle, or the cycle was lost.
 	}
 	if h.MsgSeqNum != line.next || h.SendingTime < line.generation || p.Version() != line.version {
-		invalidate()
-		return nil
+		return invalidate(nil)
 	}
 	line.next++
 	if line.total == 0 || uint32(len(line.records)) < line.total {
 		receivedGap := packet.Received.Sub(line.lastReceived)
 		if h.SendingTime < line.lastSent || h.SendingTime-line.lastSent > uint64(maxDirectoryPacketGap) ||
 			receivedGap < 0 || receivedGap > maxDirectoryPacketGap {
-			invalidate()
-			return nil
+			return invalidate(nil)
 		}
 		line.lastSent, line.lastReceived = h.SendingTime, packet.Received
 	}
 	if m.Kind != simba.KindSecurityDefinition {
-		return nil
+		return false, nil
 	}
 	v, ok := m.OwnedSecurityDefinition()
 	if !ok {
-		invalidate()
-		return errors.New("forts: malformed SecurityDefinition")
+		return invalidate(errors.New("forts: malformed SecurityDefinition"))
 	}
 	total, session, id := v.TotNumReports(), v.ExchangeTradingSessionID(), v.SecurityID()
 	if _, exists := line.records[id]; exists || id <= 0 || session <= 0 || total == simba.NullUint32 ||
 		uint32(len(line.records)) >= total || line.total != 0 && (line.total != total || line.session != session) {
-		invalidate()
-		return nil
+		return invalidate(nil)
 	}
 	line.total, line.session = total, session
 	line.records[id] = &futureRecord{received: packet.Received, header: h, view: v}
 	d.complete = d.paired()
-	return nil
+	return false, nil
 }
 
 type packetReceiver interface {

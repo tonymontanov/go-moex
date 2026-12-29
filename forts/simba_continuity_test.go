@@ -73,10 +73,78 @@ func TestSIMBAReviewInfoReplayGap(t *testing.T) {
 	}
 	checkGap()
 	for _, line := range []byte{'A', 'B'} {
-		feed(futureFrames(t, line, futureGeneration+2e9)[0])
+		reset := futureFrames(t, line, futureGeneration+2e9)[0]
+		// Close the synthetic four definitions and one group status.
+		binary.LittleEndian.PutUint32(reset.Data, 6)
+		feed(reset)
+		if line == 'A' {
+			checkGap()
+		}
 	}
 	if v := c.Snapshot(42, futureNow); v.Phase != SIMBAPhaseGroupHalted {
 		t.Fatal(v)
+	}
+}
+
+func TestSIMBAInfoReplayLostTail(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		definitions int
+		resetSeq    uint32
+	}{
+		{"missing_definition", 3, 4}, // Consecutive numbers alone are insufficient.
+		{"missing_status", 4, 6},     // Packet 5 after the final definition was lost.
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := seededClient(t, SIMBAClientConfig{Offline: true})
+			deliverClient(t, c, SIMBAInstrumentsIncremental, phasePacket(11, futureSession, false))
+			feed := func(frames ...SIMBAPacket) {
+				t.Helper()
+				for _, p := range frames {
+					if err := c.HandlePacket(p); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			check := func(phase SIMBAPhase, reason string) {
+				t.Helper()
+				v := c.Snapshot(42, futureNow)
+				got := c.Phase(futureSession, 42, futureNow)
+				if !v.Valid || v.Phase != phase || v.PhaseReason != reason || got != v.SIMBAPhaseView {
+					t.Fatalf("snapshot=%+v phase=%+v", v, got)
+				}
+			}
+			cycle := func(generation uint64, resetB uint32) ([]SIMBAPacket, []SIMBAPacket) {
+				a := futureFrames(t, 'A', generation)
+				b := futureFrames(t, 'B', generation)
+				binary.LittleEndian.PutUint32(a[0].Data, 5)
+				binary.LittleEndian.PutUint32(b[0].Data, resetB)
+				return a, b
+			}
+			feed(futureFrames(t, 'A', futureGeneration)...)
+			feed(futureFrames(t, 'B', futureGeneration)[:1+tc.definitions]...)
+			a, b := cycle(futureGeneration+1e9, tc.resetSeq)
+			feed(a[0])
+			check(SIMBAPhaseTrading, "")
+			feed(b[0])
+			check(SIMBAPhaseUnknown, "phase_gap")
+			deliverClient(t, c, SIMBAInstrumentsIncremental, phasePacket(12, futureSession, false))
+			feed(a[1:]...)
+			feed(b[1:]...)
+			check(SIMBAPhaseUnknown, "phase_gap")
+
+			// A second lost tail must invalidate the recovery cycle itself.
+			a, b = cycle(futureGeneration+2e9, 6)
+			feed(a[0], b[0])
+			check(SIMBAPhaseUnknown, "phase_gap")
+			feed(a[1:]...)
+			feed(b[1:]...)
+			a, b = cycle(futureGeneration+3e9, 5)
+			feed(a[0])
+			check(SIMBAPhaseUnknown, "phase_gap")
+			feed(b[0])
+			check(SIMBAPhaseTrading, "")
+		})
 	}
 }
 
