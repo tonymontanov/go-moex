@@ -64,6 +64,7 @@ type Client struct {
 	twimeLast       TWIMEState // retained progress and error after retirement
 	twimeRequestsMu sync.Mutex
 	twimeRequests   map[uint64]struct{}     // IDs reserved or already used on this client
+	twimeHistoryIDs map[uint64]struct{}     // Send reservations only. Late replies can still bind the order.
 	twimeUncertain  []uint64                // Append once per indeterminate send, under twimeRequestsMu.
 	twimeIntents    map[uint64]twimePending // request terms, protected by twimeRequestsMu
 	twimeNextSeq    uint64                  // carried across TWIME sessions for recovery.

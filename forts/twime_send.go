@@ -231,7 +231,8 @@ func reserveTWIMERequest[T any](l *twimeLeg, corr *correlator[T], requested stri
 		_, canceled := c.twimeCancels[id]
 		c.twimeRequestsMu.Lock()
 		c.openOrdersMu.RUnlock()
-		if _, exists := c.twimeRequests[id]; exists || bound || replaced || canceled {
+		_, restored := c.twimeHistoryIDs[id]
+		if _, exists := c.twimeRequests[id]; exists || restored || bound || replaced || canceled {
 			c.twimeRequestsMu.Unlock()
 			if requested != "" {
 				return twimeRequest[T]{}, reservedTWIMERequest()
