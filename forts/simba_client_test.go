@@ -62,6 +62,29 @@ func independentPair(first, last uint32) [2][][]byte {
 	return pair
 }
 
+func TestSIMBAClientNegativeSpread(t *testing.T) {
+	c := seededClient(t, SIMBAClientConfig{Offline: true})
+	at := time.Unix(0, 200)
+	// Cross the resting ask at 110, then move the same bid back to 110.
+	raw := clientUpdate(12)
+	binary.LittleEndian.PutUint64(raw[44:], 111)
+	deliverClient(t, c, SIMBAOrderLog, raw)
+	v := c.Snapshot(42, at)
+	if v.Valid || v.Reason != "crossed_book" || v.HasBid || v.HasAsk || v.Bid != 0 || v.Ask != 0 || v.BidSize != 0 || v.AskSize != 0 {
+		t.Fatalf("crossed book: %+v", v)
+	}
+
+	raw = clientUpdate(13)
+	binary.LittleEndian.PutUint64(raw[36:], 12)
+	binary.LittleEndian.PutUint64(raw[44:], 110)
+	raw[84] = byte(simba.MDUpdateActionChange)
+	deliverClient(t, c, SIMBAOrderLog, raw)
+	v = c.Snapshot(42, at)
+	if !v.Valid || v.Reason != "" || !v.HasBid || !v.HasAsk || v.Bid != 110 || v.Ask != 110 || v.Generation != 1 || v.RptSeq != 3 {
+		t.Fatalf("zero spread after update: %+v", v)
+	}
+}
+
 func TestSIMBAClientReplay(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

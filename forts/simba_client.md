@@ -28,7 +28,9 @@ The view is current state evaluated at the supplied time. It does not
 reconstruct historical state.
 
 - `Valid` covers the book. When false, levels are withheld and `Reason`
-  explains the failure. A valid book may be empty or one-sided. Check
+  explains the failure. A best bid above the best ask yields `crossed_book`
+  until the spread is nonnegative or a side disappears. Equal prices are
+  allowed. A valid book may be empty or one-sided. Check
   `HasBid` and `HasAsk` separately. Prices are Decimal5 mantissas.
 - `Generation` counts usable snapshot or EmptyBook bases for this
   instrument within this client. Successful Replay preserves it. A new
