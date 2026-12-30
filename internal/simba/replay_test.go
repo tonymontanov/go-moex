@@ -1,13 +1,91 @@
 package simba
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
+	"io"
 	"net"
 	"testing"
 	"time"
 )
+
+func TestReplaySessionReplies(t *testing.T) {
+	const version = SchemaVersion10
+	var logon = sessionPacket(1, version, TemplateLogon, 0, nil)
+	var text [256]byte
+	var logout = sessionPacket(2, version, TemplateLogout, 256, text[:])
+	var missingText = sessionPacket(2, version, TemplateLogout, 0, nil)
+	copy(text[:], "range served")
+	var withText = sessionPacket(2, version, TemplateLogout, 256, text[:])
+	var wrongSchema = func(pkt []byte) []byte {
+		var bad = bytes.Clone(pkt)
+		binary.LittleEndian.PutUint16(bad[20:22], SchemaID+1)
+		return bad
+	}
+	var heartbeat = sbeMessage(TemplateHeartbeat, 0, nil)
+	binary.LittleEndian.PutUint16(heartbeat[6:8], version)
+	var packet = incrementalPacket(1, FlagLastFragment, heartbeat)
+	for _, tc := range []struct {
+		name        string
+		first, last []byte
+		wantErr     error
+		wantText    string
+	}{
+		{"foreign Logon", wrongSchema(logon), logout, ErrReplayLogon, ""},
+		{"unknown Logon version", sessionPacket(1, 11, TemplateLogon, 0, nil), logout, ErrReplayLogon, ""},
+		{"truncated Logon", sessionPacket(1, version, TemplateLogon, 1, nil), logout, ErrReplayLogon, ""},
+		{"nonempty Logon", sessionPacket(1, version, TemplateLogon, 1, []byte{1}), logout, ErrReplayLogon, ""},
+		{"foreign Logout", logon, wrongSchema(withText), ErrReplayLogout, ""},
+		{"unknown Logout version", logon, sessionPacket(2, 11, TemplateLogout, 256, text[:]), ErrReplayLogout, ""},
+		{"truncated Logout", logon, sessionPacket(2, version, TemplateLogout, 256, text[:255]), ErrReplayLogout, ""},
+		{"trailing Logout data", logon, sessionPacket(2, version, TemplateLogout, 0, text[:]), ErrReplayLogout, ""},
+		{"short Logout block", logon, sessionPacket(2, version, TemplateLogout, 1, text[:1]), ErrReplayLogout, ""},
+		{"foreign rejection", wrongSchema(withText), logout, ErrReplayLogon, ""},
+		{"rejected Logon", withText, logout, ErrReplayLogout, "range served"},
+		{"missing Logout Text at Logon", missingText, logout, ErrReplayLogon, ""},
+		{"missing Logout Text", logon, missingText, ErrReplayLogout, ""},
+		{"empty Logout Text", logon, logout, nil, ""},
+		{"text Logout", logon, withText, nil, "range served"},
+		{"unknown template before Logout", logon, sessionPacket(2, version, 9999, 0, nil), nil, ""},
+		{"heartbeat before Logout", logon, sessionPacket(2, version, TemplateHeartbeat, 0, nil), nil, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// A later valid Logout must not mask a malformed reply.
+			var replies = bytes.Join([][]byte{tc.first, packet, tc.last, logout}, nil)
+			var sent bytes.Buffer
+			var conn = struct {
+				io.Reader
+				io.Writer
+			}{bytes.NewReader(replies), &sent}
+			var delivered int
+			res, err := replaySession(conn, version, 1, 1, func([]byte) { delivered++ })
+			if !errors.Is(err, tc.wantErr) || res.LogoutText != tc.wantText {
+				t.Fatalf("got %+v, %v; want text %q, error %v", res, err, tc.wantText, tc.wantErr)
+			}
+			var wantPackets int
+			var wantBytes = len(logon)
+			if bytes.Equal(tc.first, logon) {
+				wantPackets = 1
+				wantBytes += packetHeaderSize + sbeHeaderSize + 8
+				if tc.wantErr == nil {
+					wantBytes += len(logout)
+				}
+			}
+			if delivered != wantPackets || res.Packets != wantPackets || sent.Len() != wantBytes {
+				t.Fatalf("delivered %d, result %+v, wrote %d bytes; want %d packets and %d bytes", delivered, res, sent.Len(), wantPackets, wantBytes)
+			}
+			if tc.wantErr == nil {
+				var ack = sent.Bytes()[wantBytes-len(logout):]
+				if binary.LittleEndian.Uint16(ack[4:6]) != uint16(len(ack)) ||
+					!bytes.Equal(ack[packetHeaderSize:], logout[packetHeaderSize:]) {
+					t.Fatal("expected client Logout with an empty 256-byte Text field")
+				}
+			}
+		})
+	}
+}
 
 // fakeReplayServer speaks the §4.2.6 session: expects Logon, answers
 // Logon, expects MarketDataRequest, streams `packets`, sends Logout and
@@ -36,7 +114,7 @@ func fakeReplayServer(t *testing.T, packets [][]byte, logoutText string, rejectL
 		var hdr PacketHeader
 		var body []byte
 		hdr, body, aerr = readPacket(conn, buf)
-		if aerr != nil || sessionKind(body, hdr) != KindLogon || binary.LittleEndian.Uint16(body[6:8]) != version {
+		if k, valid := sessionKind(body, hdr); aerr != nil || !valid || k != KindLogon || binary.LittleEndian.Uint16(body[6:8]) != version {
 			done <- errors.New("expected Logon")
 			return
 		}
@@ -49,7 +127,7 @@ func fakeReplayServer(t *testing.T, packets [][]byte, logoutText string, rejectL
 		}
 		_, _ = conn.Write(sessionPacket(1, version, TemplateLogon, 0, nil))
 		hdr, body, aerr = readPacket(conn, buf)
-		if aerr != nil || sessionKind(body, hdr) != KindMarketDataRequest || binary.LittleEndian.Uint16(body[6:8]) != version {
+		if k, valid := sessionKind(body, hdr); aerr != nil || !valid || k != KindMarketDataRequest || binary.LittleEndian.Uint16(body[6:8]) != version {
 			done <- errors.New("expected MarketDataRequest")
 			return
 		}
@@ -65,7 +143,7 @@ func fakeReplayServer(t *testing.T, packets [][]byte, logoutText string, rejectL
 		copy(text, logoutText)
 		_, _ = conn.Write(sessionPacket(2, version, TemplateLogout, 256, text))
 		hdr, body, aerr = readPacket(conn, buf)
-		if aerr != nil || sessionKind(body, hdr) != KindLogout || binary.LittleEndian.Uint16(body[6:8]) != version {
+		if k, valid := sessionKind(body, hdr); aerr != nil || !valid || k != KindLogout || binary.LittleEndian.Uint16(body[6:8]) != version {
 			done <- errors.New("expected client Logout")
 			return
 		}
