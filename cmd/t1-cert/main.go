@@ -319,14 +319,23 @@ func runCert(args []string, stdout io.Writer, dialT1 func(context.Context, strin
 		cfg.Journal = twime.NewJournal(file)
 		report, err = exerciseOn(ctx, args[0], cfg, time.Minute, t0)
 	}
-	flush, closeErr := file.Sync(), file.Close()
-	if err != nil {
+	if err := finishJournal(err, file.Sync(), file.Close()); err != nil {
 		return err
 	}
-	if flush != nil || closeErr != nil {
-		return errors.New("journal not saved")
-	}
 	return json.NewEncoder(stdout).Encode(report)
+}
+
+// Keep file paths out of stderr while preserving the underlying I/O errors.
+type journalSaveError struct{ cause error }
+
+func (e journalSaveError) Error() string { return "journal not saved" }
+func (e journalSaveError) Unwrap() error { return e.cause }
+
+func finishJournal(runErr, syncErr, closeErr error) error {
+	if saveErr := errors.Join(syncErr, closeErr); saveErr != nil {
+		return errors.Join(runErr, journalSaveError{cause: saveErr})
+	}
+	return runErr
 }
 
 func main() {
