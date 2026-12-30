@@ -1082,8 +1082,8 @@ func (s *BookSession) completeSnapshotLocked(b *instrumentBook) {
 		s.stats.SnapshotsDeferred++
 		return
 	}
-	// A repeated order ID cannot be two resting orders. LoadSnapshot
-	// normalises duplicates, so verify cardinality before publishing.
+	// LoadSnapshot normalises duplicate IDs and clears the book on level
+	// volume overflow. Either case reduces the order count.
 	b.engine.LoadSnapshot(a.entries, uint64(a.R))
 	if b.engine.OrderCount() != len(a.entries) {
 		b.engine.Clear()

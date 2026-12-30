@@ -17,8 +17,14 @@ transmitted ID stays reserved for this client's lifetime, even on rejection
 or after a late reply. Memory for the ID set grows with distinct requests.
 TWIMEUncertainIDs returns a sorted copy of the separate list of requests
 that returned without a definitive outcome. A timeout does not authorize
-a retry. Preserve the used IDs and reconcile outstanding exposure
-externally across process restarts.
+a retry. Preserve used IDs and reconcile outstanding exposure externally
+across process restarts. Include the saved IDs in `TWIMECheckpoint.UsedClOrdIDs`,
+especially for requests without a numbered reply and orders absent from
+the checkpoint's fills. `RestoreTWIMEExecutions` reserves these IDs together
+with IDs from checkpoint reports and the recovered session's replies.
+With full history or an older checkpoint, only IDs present in those reports
+and replies can be recovered. A reservation alone establishes no outcome
+and creates no open order.
 
 An execution can answer CreateOrder before the new-order acknowledgement.
 The reader checks the response against the request and previously bound

@@ -461,6 +461,100 @@ func testLateFill(t *testing.T, mode string) {
 	})
 }
 
+func TestTWIMERestoredClOrdIDs(t *testing.T) {
+	for _, mode := range []string{"checkpoint", "full"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cp := checkpointFixture()
+				cp.Fills[0].ClOrdID = 41
+				fill := managedExecution(11)
+				fill.ClOrdID, fill.OrderID = 42, 420
+				ack := bindingAck()
+				ack.ClOrdID, ack.TradingSessionID = 43, cp.Session
+				var start *TWIMECheckpoint
+				if mode == "checkpoint" {
+					start = &cp
+				}
+				h, err := readCheckpointPipe(t, start, func(context.Context, TWIMECheckpoint, uint64, []TWIMEOrderEvent) error {
+					return nil
+				}, cp.Fills[0], fill, ack)
+				if err != nil {
+					t.Fatal(err)
+				}
+				c := checkpointClient(t)
+				if err := c.SetTWIMEApply(confirmReply); err != nil {
+					t.Fatal(err)
+				}
+				if err := c.RestoreTWIMEExecutions(h, twSymbol, cp.Session); err != nil {
+					t.Fatal(err)
+				}
+				g, conn := twimetest.NewPipe(t)
+				g.SetNextSeq(h.Next)
+				connectPipe(t, c, g, conn)
+				for _, id := range []string{"041", "42", "43"} {
+					if _, err := c.Trading().CreateOrder(t.Context(), pipeOrder(id)); !errors.Is(err, ErrTWIMERequestReserved) {
+						t.Errorf("restored ID %s: got %v, want ErrTWIMERequestReserved", id, err)
+					}
+				}
+				if len(g.Inbound()) != 0 {
+					t.Fatal("sent a request with a restored ID")
+				}
+				c.twimeClOrdID.Store(40)
+				o, err := c.Trading().CreateOrder(t.Context(), pipeOrder(""))
+				if err != nil || o.ClientOrderID != "44" {
+					t.Fatal("automatic ID did not skip restored IDs", o, err)
+				}
+				g.Expect(twime.TemplateNewOrderSingle, time.Second)
+
+				// Reservation must not turn a later fill into a settled-ID conflict.
+				fill.TrdMatchID++
+				fill.OrderQty--
+				last := g.Push(fill)
+				synctest.Wait()
+				if state := c.TWIMEState(); state.Applied != last || state.Err != nil || c.TWIMEFillConflict() ||
+					c.Account().GetSymbolPosition(twSymbol).Quantity != 7 {
+					t.Fatal("late execution after restore", state)
+				}
+			})
+		})
+	}
+}
+
+func TestTWIMECheckpointUsedClOrdIDs(t *testing.T) {
+	cp := checkpointFixture()
+	cp.UsedClOrdIDs = []uint64{41, 43}
+	h, err := readCheckpointPipe(t, &cp, func(_ context.Context, start TWIMECheckpoint, _ uint64, events []TWIMEOrderEvent) error {
+		if !slices.Equal(start.UsedClOrdIDs, cp.UsedClOrdIDs) || len(events) != 0 {
+			return errors.New("wrong checkpoint or nonempty suffix")
+		}
+		start.UsedClOrdIDs[0] = 42
+		return nil
+	}, cp.Fills[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp.UsedClOrdIDs[1] = 42
+	c := checkpointClient(t)
+	if err := c.SetTWIMEApply(confirmReply); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.RestoreTWIMEExecutions(h, twSymbol, cp.Session); err != nil {
+		t.Fatal(err)
+	}
+	c.twimeClOrdID.Store(40)
+	g, conn := twimetest.NewPipe(t)
+	g.SetNextSeq(h.Next)
+	connectPipe(t, c, g, conn)
+	for _, want := range []uint64{42, 44} {
+		if _, err := c.Trading().CreateOrder(t.Context(), pipeOrder("")); err != nil {
+			t.Fatal(err)
+		}
+		if id := twimetest.ClOrdID(g.Expect(twime.TemplateNewOrderSingle, time.Second)); id != want {
+			t.Fatalf("generated ID %d, want %d", id, want)
+		}
+	}
+}
+
 func TestTWIMECheckpointRestore(t *testing.T) {
 	cp := checkpointFixture()
 	sell := managedExecution(11)
@@ -583,9 +677,13 @@ func TestTWIMECheckpointRestore(t *testing.T) {
 func TestTWIMECheckpointBoundaries(t *testing.T) {
 	accept := func(context.Context, TWIMECheckpoint, uint64, []TWIMEOrderEvent) error { return nil }
 	cp := checkpointFixture()
-	for _, name := range []string{"account", "session", "security", "symbol", "price", "zero", "future", "reset-in-gap", "no-verifier", "tail", "unguarded"} {
+	for _, name := range []string{"account", "session", "security", "symbol", "price", "zero", "future", "reset-in-gap", "no-verifier", "tail", "unguarded", "zero-id", "null-id"} {
 		cfg, bad, verify := checkpointConfig(), cp, accept
 		switch name {
+		case "zero-id":
+			bad.UsedClOrdIDs = []uint64{0}
+		case "null-id":
+			bad.UsedClOrdIDs = []uint64{twime.NullUint64}
 		case "account":
 			bad.Account = "TEST002"
 		case "session":
@@ -813,6 +911,27 @@ func TestTWIMEHistoryFullRecovery(t *testing.T) {
 	c := checkpointClient(t)
 	if err := c.RestoreTWIMEExecutions(h, twSymbol, 12); err != nil || c.Account().GetSymbolPosition(twSymbol).Quantity != 1 || c.TWIMEState().Next != 0 {
 		t.Fatal("full recovery altered the working cursor", err, c.TWIMEState())
+	}
+}
+
+func TestTWIMEHistoryRejectsIncompleteReplies(t *testing.T) {
+	fill := managedExecution(10)
+	fill.ClOrdID = 41
+	iceberg := twime.NewOrderIcebergResponse{ClOrdID: 42, OrderID: 420, DisplayOrderID: 421,
+		TradingSessionID: fill.TradingSessionID, SecurityID: fill.SecurityID, Side: fill.Side,
+		Price: fill.LastPx, OrderQty: 5, DisplayQty: 1}
+	h, err := readCheckpointPipe(t, nil, nil, fill, iceberg)
+	if err != nil || len(h.Hashes) != 2 {
+		t.Fatal("expected both numbered replies", err, len(h.Hashes))
+	}
+	if _, ok := h.OrderEvents(); ok {
+		t.Fatal("incomplete order history reported as complete")
+	}
+	c := checkpointClient(t)
+	err = c.RestoreTWIMEExecutions(h, twSymbol, fill.TradingSessionID)
+	if !errors.Is(err, errInvalidHistory) || c.twimeRestored || len(c.twimeHistoryIDs) != 0 ||
+		len(c.twimeFills) != 0 || c.Account().GetSymbolPosition(twSymbol).Quantity != 0 {
+		t.Fatal("restored partial history with an iceberg reply", err, c.twimeHistoryIDs)
 	}
 }
 

@@ -2,6 +2,7 @@ package forts
 
 import (
 	"encoding/binary"
+	"math"
 	"slices"
 	"testing"
 	"testing/synctest"
@@ -25,6 +26,32 @@ func requireBook(t *testing.T, s *BookSession, id int32, want BookState, orders 
 	if state != want || s.books[id].engine.OrderCount() != orders {
 		t.Fatalf("instrument %d: %v, %d orders, want %v, %d orders, %s", id, state, s.books[id].engine.OrderCount(), want, orders, s.stats)
 	}
+}
+
+func TestBookSessionVolumeOverflow(t *testing.T) {
+	var s, changes, states = newTestSession(t)
+	var e = s.Subscribe(42)
+	var first = simba.OrderBookSnapshotEntry{MDEntryID: 1, MDEntryPx: 100, MDEntrySize: math.MaxInt64, MDEntryType: simba.MDEntryTypeBid}
+	var second = simba.OrderBookSnapshotEntry{MDEntryID: 2, MDEntryPx: 100, MDEntrySize: 1, MDEntryType: simba.MDEntryTypeBid}
+	s.HandleSnapshotPacket(snapPacket(1, fullSnapshot, 42, 100, 7, first, second))
+	requireBook(t, s, 42, BookCollecting, 0)
+	if len(*changes) != 0 || len(*states) != 0 || s.Stats().SnapshotsDiscarded != 1 {
+		t.Fatal(*changes, *states, s.Stats())
+	}
+
+	first.MDEntrySize--
+	s.HandleSnapshotPacket(snapPacket(2, fullSnapshot, 42, 100, 7, first, second))
+	requireBook(t, s, 42, BookLive, 2)
+	if _, size, ok := e.BestBid(); !ok || size != math.MaxInt64 {
+		t.Fatalf("boundary bid size = %d, ok = %v", size, ok)
+	}
+
+	s.HandleIncrementalPacket(bidPacket(101, 8, 3))
+	requireBook(t, s, 42, BookCollecting, 0)
+	s.HandleSnapshotPacket(snapPacket(3, fullSnapshot, 42, 100, 7, first))
+	requireBook(t, s, 42, BookCollecting, 0)
+	s.HandleSnapshotPacket(snapPacket(4, fullSnapshot, 42, 101, 8, second))
+	requireBook(t, s, 42, BookLive, 1)
 }
 
 func TestBookSessionInvalidTransaction(t *testing.T) {

@@ -64,12 +64,16 @@ type TWIMECheckpoint struct {
 	// for this session, including orders still awaiting their summary.
 	MassCancelOrders    []TWIMECheckpointMassCancelOrder
 	MassCancelSummaries []TWIMECheckpointMassCancelSummary
+	// UsedClOrdIDs retains the owner's used request IDs for this session,
+	// including requests with no numbered reply. It does not settle them.
+	UsedClOrdIDs []uint64
 }
 
 func (cp TWIMECheckpoint) clone() TWIMECheckpoint {
 	cp.Fills = slices.Clone(cp.Fills)
 	cp.MassCancelOrders = slices.Clone(cp.MassCancelOrders)
 	cp.MassCancelSummaries = slices.Clone(cp.MassCancelSummaries)
+	cp.UsedClOrdIDs = slices.Clone(cp.UsedClOrdIDs)
 	return cp
 }
 
@@ -198,6 +202,11 @@ func (cp TWIMECheckpoint) valid(account string, serverNext uint64) bool {
 	}
 	for _, c := range []byte(account) {
 		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z') {
+			return false
+		}
+	}
+	for _, id := range cp.UsedClOrdIDs {
+		if id == 0 || id == twime.NullUint64 {
 			return false
 		}
 	}
@@ -396,7 +405,8 @@ func (c *Client) RestoreTWIMEExecutions(h TWIMEHistory, symbol string, session i
 			return invalid
 		}
 	}
-	summaries, ok := p.reconcileOrderReplies(session, massOrders, closed, cancels)
+	restoredIDs := make(map[uint64]struct{})
+	summaries, ok := p.reconcileOrderReplies(session, massOrders, closed, cancels, restoredIDs)
 	if !ok {
 		return invalid
 	}
@@ -421,6 +431,7 @@ func (c *Client) RestoreTWIMEExecutions(h TWIMEHistory, symbol string, session i
 		return invalid
 	}
 	c.initTWIMERequestsLocked()
+	c.twimeHistoryIDs = restoredIDs
 	for id := range summaries {
 		c.twimeRequests[id] = struct{}{}
 	}
@@ -462,8 +473,19 @@ func (c *Client) RestoreTWIMEExecutions(h TWIMEHistory, symbol string, session i
 // Keep both namespaces separate from addressed cancels. A suffix can
 // begin inside a group, so only its verifier can check the full count.
 func (p *historyProof) reconcileOrderReplies(session int32, orders map[int64]orderCancelAck,
-	closed map[int64]uint64, cancels map[uint64]cancelAck) (map[uint64]twime.OrderMassCancelResponse, bool) {
+	closed map[int64]uint64, cancels map[uint64]cancelAck, restoredIDs map[uint64]struct{}) (map[uint64]twime.OrderMassCancelResponse, bool) {
 	replies, complete := p.raw.Replies()
+	if !complete {
+		// An omitted reply can carry a ClOrdID even without a mass cancel.
+		return nil, false
+	}
+	// Keep send reservations separate from settled requests. Restore does
+	// not bind open orders, so a later execution may be the first binding.
+	reserve := func(id uint64) {
+		if id != 0 && id != twime.NullUint64 {
+			restoredIDs[id] = struct{}{}
+		}
+	}
 	summaries := make(map[uint64]twime.OrderMassCancelResponse)
 	counts := make(map[uint64]int64)
 	addOrder := func(r twime.OrderCancelResponse, request uint64) bool {
@@ -498,6 +520,12 @@ func (p *historyProof) reconcileOrderReplies(session int32, orders map[int64]ord
 	// The checkpoint holds unique replies. Only the replay may contain
 	// copies of those replies, including a 7017 repeated after its 7007.
 	if cp := p.checkpoint; cp != nil {
+		for _, id := range cp.UsedClOrdIDs {
+			reserve(id)
+		}
+		for _, fill := range cp.Fills {
+			reserve(fill.ClOrdID)
+		}
 		for _, r := range cp.MassCancelOrders {
 			if r.RequestID == twime.NullUint64 || r.RequestID == 0 && !r.Unsolicited() ||
 				!addOrder(r.OrderCancelResponse, r.RequestID) {
@@ -516,8 +544,15 @@ func (p *historyProof) reconcileOrderReplies(session int32, orders map[int64]ord
 	for _, row := range replies {
 		switch r := row.Message.(type) {
 		case twime.NewOrderSingleResponse:
-			if r.TradingSessionID == session && !validTWIMEReportedPrice(r.Price) {
-				return nil, false
+			if r.TradingSessionID == session {
+				if !validTWIMEReportedPrice(r.Price) {
+					return nil, false
+				}
+				reserve(r.ClOrdID)
+			}
+		case twime.ExecutionSingleReport:
+			if r.TradingSessionID == session {
+				reserve(r.ClOrdID)
 			}
 		case twime.OrderMassCancelResponse:
 			if !addSummary(r) {
@@ -531,9 +566,6 @@ func (p *historyProof) reconcileOrderReplies(session int32, orders map[int64]ord
 	}
 	if len(orders) == 0 && len(summaries) == 0 {
 		return summaries, true
-	}
-	if !complete {
-		return nil, false
 	}
 	// The same ID can appear on multiple orders only as a group ID.
 	// An ID bound to an order cannot also identify a summary.
