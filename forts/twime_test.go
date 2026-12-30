@@ -344,6 +344,32 @@ func TestTWIMEValidation(t *testing.T) {
 	_ = info
 }
 
+func TestTWIMEGTDExpiryRange(t *testing.T) {
+	c := pipeClient(t, nil, nil)
+	g, conn := twimetest.NewPipe(t)
+	connectPipe(t, c, g, conn)
+	req := pipeOrder("41")
+	req.TimeInForce = types.TimeInForceGTD
+	for _, day := range []string{"99991231", "22620412", "19691231"} {
+		req.ExpireDateYYYYMMDD = day
+		_, err := c.Trading().CreateOrder(t.Context(), req)
+		if !moex.IsInvalidRequest(err) || len(g.Inbound()) != 0 {
+			t.Fatalf("GTD %s: err = %v, frames = %d, want local rejection", day, err, len(g.Inbound()))
+		}
+	}
+
+	// The last Moscow day whose end fits in UnixNano must still work with the same ID.
+	req.ExpireDateYYYYMMDD = "22620411"
+	if _, err := c.Trading().CreateOrder(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	f := g.Expect(twime.TemplateNewOrderSingle, time.Second)
+	want := time.Date(2262, time.April, 11, 20, 59, 59, 0, time.UTC)
+	if got := twime.TimeOf(binary.LittleEndian.Uint64(f.Body[8:16])); !got.Equal(want) {
+		t.Fatalf("GTD expiry = %v, want %v", got, want)
+	}
+}
+
 func TestTWIMEEmptyBookDropsOpenOrders(t *testing.T) {
 	g := twimetest.New(t)
 	c := newTWIMEClient(t, g, nil)
