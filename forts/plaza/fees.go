@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"math"
 	"time"
 )
 
@@ -56,14 +57,29 @@ func (r *rateReplica) apply(e Event) error {
 	}
 	s := r.states[FeeRate]
 	cleared := e.Kind == "clear" && !s.tx
+	if cleared && e.Value == math.MaxInt64 {
+		clear(seen)
+	}
 	// A clear can remove a rate without advancing the table revision.
 	if cleared || e.Kind == "commit" && len(s.pending) != 0 {
 		r.cached = nil
 	}
 	if e.Stream == FeeRate && e.Kind == "commit" {
+		// Track the cursor in application order, including before ONLINE.
+		// A higher revision for another instrument would mask a later change.
+		var rev, floor int64
+		if t := s.tables["futures_rate"]; t != nil {
+			rev, floor = t.rev, t.floor
+		}
 		for _, change := range s.pending {
 			if change.Kind == "clear" {
 				cleared = true
+				if change.Value == math.MaxInt64 {
+					clear(seen)
+					rev, floor = 0, 0
+				} else {
+					floor = max(floor, change.Value)
+				}
 				continue
 			}
 			row := *change.Row
@@ -71,9 +87,10 @@ func (r *rateReplica) apply(e Event) error {
 			if ok && prior != row {
 				return errors.New("conflicting futures_rate revision")
 			}
-			if !ok && s.unverifiable(change.Table, row.Rev) {
+			if !ok && row.Rev >= floor && row.Rev <= rev {
 				return errors.New("unverifiable futures_rate revision")
 			}
+			rev = max(rev, row.Rev)
 			seen[row.Rev] = row
 		}
 	}
