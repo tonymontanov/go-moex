@@ -192,3 +192,39 @@ func TestIncompletePreservesJournalError(t *testing.T) {
 		t.Fatal(r, err, journalErr)
 	}
 }
+
+func TestFinishJournal(t *testing.T) {
+	syncErr := &os.PathError{Op: "sync", Path: "test.log", Err: errors.New("sync failed")}
+	closeErr := &os.PathError{Op: "close", Path: "test.log", Err: errors.New("close failed")}
+	for _, tc := range []struct {
+		name                      string
+		runErr, syncErr, closeErr error
+	}{
+		{"success", nil, nil, nil},
+		{"exercise", twime.ErrRecovery, nil, nil},
+		{"sync", nil, syncErr, nil},
+		{"close", nil, nil, closeErr},
+		{"sync and close", nil, syncErr, closeErr},
+		{"exercise and sync", twime.ErrRecovery, syncErr, nil},
+		{"exercise and close", twime.ErrRecovery, nil, closeErr},
+		{"all failures", twime.ErrRecovery, syncErr, closeErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := finishJournal(tc.runErr, tc.syncErr, tc.closeErr)
+			if tc.syncErr == nil && tc.closeErr == nil {
+				if err != tc.runErr {
+					t.Fatalf("got %v, want %v", err, tc.runErr)
+				}
+				return
+			}
+			for _, cause := range []error{tc.runErr, tc.syncErr, tc.closeErr} {
+				if cause != nil && !errors.Is(err, cause) {
+					t.Errorf("lost %v in %v", cause, err)
+				}
+			}
+			if err == nil || !strings.Contains(err.Error(), "journal not saved") || strings.Contains(err.Error(), "test.log") {
+				t.Errorf("unexpected diagnostic: %v", err)
+			}
+		})
+	}
+}
