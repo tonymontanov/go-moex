@@ -27,7 +27,10 @@ DESIGN NOTES:
 */
 package orderbook
 
-import "sort"
+import (
+	"math"
+	"sort"
+)
 
 type orderState struct {
 	side          Side
@@ -58,15 +61,15 @@ func NewEngine() *Engine {
 // LoadSnapshot replaces the entire book with entries and resets the
 // sequence tracker to seq (the snapshot's own sequence marker — for SIMBA
 // SPECTRA, OrderBookSnapshot.RptSeq). Subsequent ApplyDelta calls are
-// expected to carry seq+1, seq+2, ...
+// expected to carry seq+1, seq+2, ... If a level's aggregate size
+// overflows int64, the entire snapshot and sequence tracker are cleared.
 func (e *Engine) LoadSnapshot(entries []SnapshotEntry, seq uint64) {
 	e.Clear()
 	for _, entry := range entries {
-		if old, ok := e.orders[entry.OrderID]; ok {
-			e.addToLevel(old.side, old.priceMantissa, -old.size)
+		if err := e.ApplyDelta(entry.OrderID, entry.Side, entry.PriceMantissa, entry.Size, ActionUpsert, 0); err != nil {
+			e.Clear()
+			return
 		}
-		e.orders[entry.OrderID] = orderState{side: entry.Side, priceMantissa: entry.PriceMantissa, size: entry.Size}
-		e.addToLevel(entry.Side, entry.PriceMantissa, entry.Size)
 	}
 	e.lastSeq = seq
 	e.haveLastSeq = seq != 0
@@ -138,6 +141,7 @@ const ActionChange UpdateAction = ActionDelete + 1
 // ErrSequenceGap, both leaving the book untouched — on a gap the caller
 // must resync (LoadSnapshot) before applying further deltas.
 // ErrUnknownOrder consumes seq (the update was valid on the feed).
+// ErrVolumeOverflow leaves both the book and sequence tracker unchanged.
 func (e *Engine) ApplyDelta(orderID int64, side Side, priceMantissa int64, size int64, action UpdateAction, seq uint64) error {
 	if err := e.checkSeq(seq); err != nil {
 		return err
@@ -145,14 +149,20 @@ func (e *Engine) ApplyDelta(orderID int64, side Side, priceMantissa int64, size 
 
 	switch action {
 	case ActionUpsert, ActionChange:
-		if old, ok := e.orders[orderID]; ok {
+		var old, ok = e.orders[orderID]
+		if ok {
 			e.addToLevel(old.side, old.priceMantissa, -old.size)
 		} else if action == ActionChange {
 			e.commitSeq(seq)
 			return ErrUnknownOrder
 		}
+		if !e.addToLevel(side, priceMantissa, size) {
+			if ok {
+				e.addToLevel(old.side, old.priceMantissa, old.size)
+			}
+			return ErrVolumeOverflow
+		}
 		e.orders[orderID] = orderState{side: side, priceMantissa: priceMantissa, size: size}
-		e.addToLevel(side, priceMantissa, size)
 	case ActionDelete:
 		old, ok := e.orders[orderID]
 		if !ok {
@@ -179,7 +189,8 @@ func levelIndex(levels []Level, side Side, price int64) (int, bool) {
 	return i, i < len(levels) && levels[i].PriceMantissa == price
 }
 
-func (e *Engine) addToLevel(side Side, priceMantissa int64, delta int64) {
+// addToLevel returns false without modifying the level on overflow.
+func (e *Engine) addToLevel(side Side, priceMantissa int64, delta int64) bool {
 	var levels *[]Level = &e.asks
 	if side == SideBid {
 		levels = &e.bids
@@ -188,23 +199,27 @@ func (e *Engine) addToLevel(side Side, priceMantissa int64, delta int64) {
 	var found bool
 	i, found = levelIndex(*levels, side, priceMantissa)
 	if found {
+		if delta > math.MaxInt64-(*levels)[i].Size {
+			return false
+		}
 		var newSize int64 = (*levels)[i].Size + delta
 		if newSize > 0 {
 			(*levels)[i].Size = newSize
-			return
+			return true
 		}
 		// Level emptied: close the gap.
 		copy((*levels)[i:], (*levels)[i+1:])
 		*levels = (*levels)[:len(*levels)-1]
-		return
+		return true
 	}
 	if delta <= 0 {
-		return // removing from a level we do not have: nothing to do.
+		return true // removing from a level we do not have: nothing to do.
 	}
 	// New level: open a slot at i.
 	*levels = append(*levels, Level{})
 	copy((*levels)[i+1:], (*levels)[i:])
 	(*levels)[i] = Level{PriceMantissa: priceMantissa, Size: delta}
+	return true
 }
 
 // BestBid returns the best (highest) bid price mantissa and its aggregate

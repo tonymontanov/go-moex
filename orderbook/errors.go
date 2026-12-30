@@ -28,3 +28,6 @@ var ErrDuplicate = errors.New("orderbook: duplicate sequence number, already app
 // (docs/pcap-findings-2026-09-02.md: 0 in 2.1M updates), so it signals
 // desync — count it and consider a resync; never clear the book on it.
 var ErrUnknownOrder = errors.New("orderbook: unknown order id")
+
+// ErrVolumeOverflow indicates that a price level's aggregate size would exceed int64.
+var ErrVolumeOverflow = errors.New("orderbook: price level volume overflow")
