@@ -386,7 +386,7 @@ func (s Snapshot) ExplicitPosition(instrument int32) (PositionQuantities, error)
 		if r.Instrument != instrument || r.Removed {
 			continue
 		}
-		if out.Revision != 0 || !r.openingKnown || r.Rev <= 0 {
+		if out.Revision != 0 || !r.openingKnown || r.Rev <= 0 || r.Session != 0 && r.Session != s.LatestEventSession {
 			return PositionQuantities{}, fmt.Errorf("ambiguous or incomplete opening position")
 		}
 		out = PositionQuantities{Session: s.LatestEventSession, Instrument: instrument, Life: cursor.Life, Revision: r.Rev, Current: r.Quantity, TradeOpening: r.tradeOpening, CalendarOpening: r.calendarOpening}
