@@ -264,7 +264,7 @@ func (c *Client) connectTWIMEWithDialer(ctx context.Context, dial func(context.C
 		}
 		var ee *twime.EstablishError
 		kind := moex.ErrorKindNetwork
-		if errors.Is(err, twime.ErrBudgetMismatch) {
+		if errors.Is(err, twime.ErrBudgetMismatch) || errors.Is(err, twime.ErrTradingRateOutOfRange) {
 			kind = moex.ErrorKindInvalidRequest
 		} else if errors.As(err, &ee) {
 			kind = moex.ErrorKindAuth
