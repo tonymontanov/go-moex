@@ -479,6 +479,54 @@ func TestManagedRevisionReplay(t *testing.T) {
 	}
 }
 
+func TestManagedOutOfOrderRate(t *testing.T) {
+	other := clearTxn(FeeRate, "futures_rate", Row{
+		ID: 2, Rev: 9, Session: 304, Instrument: 333, rateExchange: "0.01", rateClearing: "0.25",
+	})
+	for _, mode := range []string{"update", "delete", "before_online", "after_reset"} {
+		t.Run(mode, func(t *testing.T) {
+			change := clearTxn(FeeRate, "futures_rate", Row{
+				ID: 1, Rev: 8, Session: 304, Instrument: 222, rateExchange: "0.02", rateClearing: "0.25",
+				Removed: mode == "delete",
+			})
+			initial := managedEvents()
+			// Both rows follow revision 7, but applying 9 first would silently discard 8.
+			batches := [][]Event{initial, {other[0], other[1], change[1], change[2]}}
+			wantCalls := 1
+			if mode == "before_online" || mode == "after_reset" {
+				// Separate commits during initial snapshot assembly.
+				i := slices.IndexFunc(initial, func(e Event) bool { return e.Kind == "online" })
+				prefix := initial[:i]
+				if mode == "after_reset" {
+					// A copy from before a full reset cannot prove a replay.
+					reset := Event{Stream: FeeRate, Kind: "clear", Table: "futures_rate", Value: math.MaxInt64}
+					start := slices.IndexFunc(prefix, func(e Event) bool { return e.Stream == FeeRate && e.Kind == "begin" })
+					prefix = slices.Concat(prefix[:start], change, []Event{reset}, prefix[start:])
+				}
+				batches = [][]Event{slices.Concat(prefix, other, change, initial[i:])}
+				wantCalls = 0
+			}
+			var calls int
+			h := ManagedHandlers{Update: func(v *ManagedView) error {
+				calls++
+				s, why := v.Snapshot(222)
+				if calls > wantCalls {
+					t.Fatalf("published after regressed revision: complete=%v rate=%d cursor=%d reason=%q",
+						s.Complete(), s.Rate.Revision, s.Cursors[FeeRate].Revisions["futures_rate"], why)
+				}
+				if !s.Complete() || s.Rate.Revision != 7 {
+					t.Fatal("invalid initial rate", s.Rate, why)
+				}
+				return nil
+			}}
+			err := readManaged(t.Context(), "TEST001", h, managedBatches(batches...))
+			if err == nil || calls != wantCalls {
+				t.Fatal("expected rejection at fee commit", calls, err)
+			}
+		})
+	}
+}
+
 func TestManagedMissingRate(t *testing.T) {
 	events := managedEvents()
 	// The contract exists but its rate belongs to another session.
