@@ -10,10 +10,9 @@ import (
 	"github.com/tonymontanov/go-moex/internal/sbe"
 )
 
-// CertificationLine готовит строку журнала для сертификации. Вызывающий
-// передаёт фактический кадр и исходную команду либо декодированный ответ.
-// Маскируется только Credentials; Account и SecurityGroup остаются как есть.
-// Не допускаем подмены значений из сети полями другой команды.
+// CertificationLine verifies the message against the actual frame and
+// formats one journal record. Credentials are redacted. Account and
+// SecurityGroup use \xNN escapes for non-printable bytes and delimiters.
 func CertificationLine(f Frame, message Marshaler) (string, error) {
 	switch message.(type) {
 	case Establish, EstablishmentAck, EstablishmentReject, Terminate, Sequence,
@@ -45,11 +44,27 @@ func CertificationLine(f Frame, message Marshaler) (string, error) {
 			if name == "Credentials" {
 				fmt.Fprintf(&line, ", %s='<redacted>'", name)
 			} else {
-				fmt.Fprintf(&line, ", %s='%s'", name, strings.TrimRight(field.String(), "\x00 "))
+				fmt.Fprintf(&line, ", %s='", name)
+				writeCertificationValue(&line, strings.TrimRight(field.String(), "\x00 "))
+				line.WriteByte('\'')
 			}
 		default:
 			return "", errors.New("twime: unsupported certification field")
 		}
 	}
 	return line.String() + ")", nil
+}
+
+func writeCertificationValue(line *strings.Builder, value string) {
+	const hex = "0123456789abcdef"
+	for i := 0; i < len(value); i++ {
+		b := value[i]
+		if b < ' ' || b > '~' || strings.IndexByte("'\\,=()", b) >= 0 {
+			line.WriteString(`\x`)
+			line.WriteByte(hex[b>>4])
+			line.WriteByte(hex[b&15])
+		} else {
+			line.WriteByte(b)
+		}
+	}
 }
