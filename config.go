@@ -194,7 +194,8 @@ type TWIMEConfig struct {
 	// 30 x performance units of the login. Default 30. The SDK paces
 	// sends under this budget; exceeding it costs FloodReject penalties
 	// and, at 2x, a Terminate(TooFastClient). See NewTradingBudget for
-	// a shared limit with reserved cancellation capacity.
+	// a shared limit with reserved cancellation capacity. The SDK rejects
+	// rates above 1,000,000 to bound the preallocated window.
 	TradingRate int
 	// MaxRecoverMessages — largest gap of missed server messages the SDK
 	// recovers through the transactional gateway on reconnect (10 per
