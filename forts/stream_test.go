@@ -316,6 +316,61 @@ func TestLevelsToDecimal(t *testing.T) {
 	}
 }
 
+func bookStreamFixture() (*bookStream, *orderbook.Engine) {
+	// Drain the callback synchronously to isolate it from the dispatcher.
+	var stream = &bookStream{updates: make(chan OrderBookUpdate, 1), depth: 10, live: true}
+	var engine = orderbook.NewEngine()
+	var entries []orderbook.SnapshotEntry
+	for i := int64(0); i <= int64(stream.depth); i++ {
+		entries = append(entries,
+			orderbook.SnapshotEntry{OrderID: 2*i + 1, Side: orderbook.SideBid, PriceMantissa: (95 - i) * 100000, Size: 10},
+			orderbook.SnapshotEntry{OrderID: 2*i + 2, Side: orderbook.SideAsk, PriceMantissa: (96 + i) * 100000, Size: 20},
+		)
+	}
+	engine.LoadSnapshot(entries, 1)
+	return stream, engine
+}
+
+func TestBookStreamSteadyStateAllocs(t *testing.T) {
+	var stream, engine = bookStreamFixture()
+	// Budget only for the published decimal levels, independent of how
+	// many allocations the decimal library needs for each value.
+	var bids = engine.Levels(orderbook.SideBid, stream.depth)
+	var asks = engine.Levels(orderbook.SideAsk, stream.depth)
+	var budget = testing.AllocsPerRun(1000, func() {
+		stream.updates <- OrderBookUpdate{Bids: levelsToDecimal(bids), Asks: levelsToDecimal(asks)}
+		<-stream.updates
+	})
+	var got = testing.AllocsPerRun(1000, func() {
+		stream.onBook(42, engine)
+		<-stream.updates
+	})
+	if got > budget {
+		t.Fatalf("onBook allocates %.0f times per update, decimal snapshot needs %.0f", got, budget)
+	}
+
+	stream.onBook(42, engine)
+	var first = <-stream.updates
+	if err := engine.ApplyDelta(1, orderbook.SideBid, 0, 0, orderbook.ActionDelete, 2); err != nil {
+		t.Fatal(err)
+	}
+	stream.onBook(42, engine)
+	var next = <-stream.updates
+	if len(first.Bids) != stream.depth || len(first.Asks) != stream.depth || len(next.Bids) != stream.depth ||
+		!first.Bids[0].Price.Equal(decStr(t, "95")) || !first.Asks[0].Price.Equal(decStr(t, "96")) ||
+		!next.Bids[0].Price.Equal(decStr(t, "94")) {
+		t.Fatalf("unexpected snapshots: first=%+v next=%+v", first, next)
+	}
+}
+
+func BenchmarkBookStreamOnBook(b *testing.B) {
+	var stream, engine = bookStreamFixture()
+	for b.Loop() {
+		stream.onBook(42, engine)
+		<-stream.updates
+	}
+}
+
 func TestBookStreamSlowSubscriber(t *testing.T) {
 	var stream = newBookStream("test", 1)
 	defer close(stream.updates)

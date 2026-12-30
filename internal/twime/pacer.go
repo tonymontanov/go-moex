@@ -34,6 +34,10 @@ import (
 // performance unit).
 const DefaultTradingRate = 30
 
+// maxTradingRate bounds the preallocated window to one million stamps
+// per pacer. This is an SDK memory limit, independent of the login quota.
+const maxTradingRate = 1_000_000
+
 // ErrBatchTooLarge means the batch cannot fit even in an empty window.
 var ErrBatchTooLarge = errors.New("twime: batch exceeds the per-second trading budget")
 
@@ -58,6 +62,9 @@ func NewLoginBudget(login string, limit, cancelReserve int) (*LoginBudget, error
 		return nil, errors.New("twime: cancel reserve outside trading budget")
 	}
 	p := NewPacer(limit, nil)
+	if p == nil {
+		return nil, ErrTradingRateOutOfRange
+	}
 	p.managed = true
 	p.regularLimit -= cancelReserve
 	return &LoginBudget{login: login, pacer: p}, nil
@@ -129,8 +136,11 @@ type Pacer struct {
 }
 
 // NewPacer — limit trading messages per second. now may be nil
-// (time.Now).
+// (time.Now). Returns nil if limit exceeds maxTradingRate.
 func NewPacer(limit int, now func() time.Time) *Pacer {
+	if limit > maxTradingRate {
+		return nil
+	}
 	if limit <= 0 {
 		limit = DefaultTradingRate
 	}

@@ -105,6 +105,8 @@ var (
 	errRecoveryTimeout = fmt.Errorf("%w: progress timeout", ErrRecovery)
 	// ErrBudgetMismatch means the bound budget cannot be used for this login or rate.
 	ErrBudgetMismatch = errors.New("twime: trading budget does not match login or rate")
+	// ErrTradingRateOutOfRange means the requested pacer window exceeds the SDK limit.
+	ErrTradingRateOutOfRange = fmt.Errorf("twime: trading rate exceeds %d messages per second", maxTradingRate)
 	// ErrCredentialsTooLong — Credentials exceeds String20.
 	ErrCredentialsTooLong = errors.New("twime: credentials longer than 20 bytes")
 	// ErrKeepaliveOutOfRange — KeepaliveInterval outside 1..60 s.
@@ -266,6 +268,9 @@ func (c Config) validate() error {
 	ms := c.KeepaliveInterval / time.Millisecond
 	if ms < time.Duration(MinKeepaliveMillis) || ms > time.Duration(MaxKeepaliveMillis) {
 		return ErrKeepaliveOutOfRange
+	}
+	if c.TradingRate > maxTradingRate {
+		return ErrTradingRateOutOfRange
 	}
 	return nil
 }

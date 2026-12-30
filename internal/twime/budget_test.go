@@ -3,6 +3,7 @@ package twime_test
 import (
 	"context"
 	"errors"
+	"math"
 	"net"
 	"testing"
 	"testing/synctest"
@@ -90,6 +91,29 @@ func TestLoginBudgetFloodRejectReconnect(t *testing.T) {
 		refused(err, time.Second-penalty)
 		if state := c.TWIMEState(); state.PendingBudget != 2 || state.Penalty != 0 || len(next.Inbound()) != 0 {
 			t.Fatal("unexpected charge or write", state)
+		}
+	})
+}
+
+func TestTradingRateMaxInt(t *testing.T) {
+	cfg := moex.DefaultConfig()
+	cfg.TWIME.Addr, cfg.TWIME.Credentials, cfg.TWIME.TradingRate = "pipe", "TEST", math.MaxInt
+	t.Run("budget", func(t *testing.T) {
+		if budget, err := cfg.TWIME.NewTradingBudget(0); !errors.Is(err, twime.ErrTradingRateOutOfRange) || budget != nil {
+			t.Fatalf("expected invalid trading rate, got budget %v, error %v", budget, err)
+		}
+	})
+	t.Run("connect", func(t *testing.T) {
+		root, err := moex.NewClient(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer root.Close()
+		conn, peer := net.Pipe()
+		_ = peer.Close()
+		err = root.Forts().(*forts.Client).ConnectTWIMEConn(t.Context(), conn)
+		if !moex.IsInvalidRequest(err) || moex.IsNetwork(err) || !errors.Is(err, twime.ErrTradingRateOutOfRange) {
+			t.Fatalf("expected invalid trading rate, got %v", err)
 		}
 	})
 }

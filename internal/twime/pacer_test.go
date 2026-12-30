@@ -178,6 +178,24 @@ func testBudget(t *testing.T, rate, reserve int) (*LoginBudget, *fakeClock) {
 	return b, clk
 }
 
+func TestPacerTradingRateBounds(t *testing.T) {
+	cfg := Config{TradingRate: maxTradingRate}.withDefaults()
+	if err := cfg.validate(); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := testBudget(t, maxTradingRate, 0)
+	if b.pacer.Limit() != maxTradingRate {
+		t.Fatal(b.pacer.Limit())
+	}
+	cfg.TradingRate++
+	if err := cfg.validate(); err != ErrTradingRateOutOfRange {
+		t.Fatalf("session accepted excessive rate or returned wrong error: %v", err)
+	}
+	if _, err := NewLoginBudget("TEST", cfg.TradingRate, 0); err != ErrTradingRateOutOfRange {
+		t.Fatalf("budget accepted excessive rate or returned wrong error: %v", err)
+	}
+}
+
 func TestPacerCancelBoundaries(t *testing.T) {
 	for _, reserve := range []int{-1, 4} {
 		if _, err := NewLoginBudget("TEST", 3, reserve); err == nil {
