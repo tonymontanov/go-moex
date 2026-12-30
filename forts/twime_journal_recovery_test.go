@@ -160,6 +160,35 @@ func TestPipeJournalRecovery(t *testing.T) {
 	}
 }
 
+func TestJournalAccountFraming(t *testing.T) {
+	for _, tc := range []struct {
+		message twime.Marshaler
+		suffix  string
+	}{
+		{
+			twime.NewOrderSingle{Account: "A\nB\r'\\C"},
+			`, Account='A\x0aB\x0d\x27\x5cC')`,
+		},
+		{
+			twime.OrderMassCancelRequest{Account: "TEST%%%", SecurityGroup: "X\x00Y\n "},
+			`, Account='TEST%%%', SecurityGroup='X\x00Y\x0a')`,
+		},
+	} {
+		f, err := twime.NewReader(bytes.NewReader(tc.message.Append(nil))).ReadFrame()
+		if err != nil {
+			t.Fatal(err)
+		}
+		line, err := twime.CertificationLine(f, tc.message)
+		if err != nil {
+			t.Fatal(err)
+		}
+		end, err := ReadTWIMEJournalPrefix(strings.NewReader(line+"\n"), nil)
+		if err != nil || end != int64(len(line)+1) || !strings.HasSuffix(line, tc.suffix) {
+			t.Errorf("%T: offset=%d err=%v line=%q", tc.message, end, err, line)
+		}
+	}
+}
+
 func TestPipeJournalPrefixBoundary(t *testing.T) {
 	m := twime.Sequence{NextSeqNo: 1}
 	f, err := twime.NewReader(bytes.NewReader(m.Append(nil))).ReadFrame()
