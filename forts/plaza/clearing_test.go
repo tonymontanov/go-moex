@@ -63,6 +63,16 @@ func TestClearingEvidence(t *testing.T) {
 	add("revision reset", func(c *scenario) {
 		c.ending = []Event{{Stream: Clearing, Kind: "clear", Table: "money_clearing", Value: math.MaxInt64}}
 	})
+	for _, kind := range []string{"rollback", "commit"} {
+		add("revision reset "+kind, func(c *scenario) {
+			c.ending = []Event{
+				{Stream: Clearing, Kind: "begin"},
+				{Stream: Clearing, Kind: "clear", Table: "money_clearing", Value: math.MaxInt64},
+				{Stream: Clearing, Kind: kind},
+			}
+			c.expected = kind == "rollback"
+		})
+	}
 	add("pending transaction", func(c *scenario) { c.ending = []Event{{Stream: Participant, Kind: "begin"}} })
 	add("another clearing", func(c *scenario) {
 		c.ending = clearTxn(Participant, "sys_events", mark(5, 504, 305, "19:22", "clearing_started"))

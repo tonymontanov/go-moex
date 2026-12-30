@@ -193,6 +193,27 @@ func TestExplicitPosition(t *testing.T) {
 	}
 }
 
+func TestExplicitPositionSession(t *testing.T) {
+	s, why := recorded(t).Snapshot()
+	if why != "" {
+		t.Fatal(why)
+	}
+	s.LatestEventSession = 11764
+	row := &s.Positions[0]
+	row.openingKnown = true
+	for _, session := range []int32{0, s.LatestEventSession} {
+		row.Session = session
+		pos, err := s.ExplicitPosition(row.Instrument)
+		if err != nil || pos.Session != s.LatestEventSession {
+			t.Fatalf("row session %d: got %+v, %v", session, pos, err)
+		}
+	}
+	row.Session = s.LatestEventSession - 1
+	if pos, err := s.ExplicitPosition(row.Instrument); err == nil || pos != (PositionQuantities{}) {
+		t.Fatalf("row session %d conflicts with snapshot session %d: got %+v, %v", row.Session, s.LatestEventSession, pos, err)
+	}
+}
+
 func TestVisiblePositions(t *testing.T) {
 	s, why := recorded(t).Snapshot()
 	if why != "" {

@@ -368,6 +368,42 @@ func TestSIMBAClientReplayReset(t *testing.T) {
 	}
 }
 
+func TestSIMBARepairRejectsSplitBeforeRequest(t *testing.T) {
+	foreign := clientUpdate(52)
+	foreign[24]++
+	early := clientUpdate(52)
+	binary.LittleEndian.PutUint64(early[8:], 100)
+	binary.LittleEndian.PutUint64(early[16:], 99)
+	late := clientUpdate(52)
+	binary.LittleEndian.PutUint64(late[8:], 940)
+	for _, tc := range []struct {
+		name string
+		seq  uint32
+		raw  []byte
+		want error
+	}{
+		{"truncated", 52, clientUpdate(52)[:4], ErrSIMBARange},
+		{"wrong_sequence", 52, clientUpdate(53), ErrSIMBARange},
+		{"foreign_session", 52, foreign, ErrSIMBAConflict},
+		{"before_left", 52, early, ErrSIMBAConflict},
+		{"after_right", 52, late, ErrSIMBAConflict},
+		{"adjacent", 12, clientUpdate(12)[:4], ErrSIMBAConflict},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls int
+			var replay SIMBAReplay = func(context.Context, uint32, uint32) ([2][][]byte, error) {
+				calls++
+				return [2][][]byte{}, ErrReplayBusy
+			}
+			udp := map[uint32][]byte{tc.seq: tc.raw}
+			pair, err := replay.Repair(t.Context(), 7562, clientUpdate(11), clientUpdate(93), udp)
+			if !errors.Is(err, tc.want) || calls != 0 || pair[0] != nil || pair[1] != nil {
+				t.Fatalf("err = %v, want %v, calls = %d, pair = %v", err, tc.want, calls, pair)
+			}
+		})
+	}
+}
+
 func TestSIMBARepairBatch(t *testing.T) {
 	var calls [][2]uint32
 	var replay SIMBAReplay = func(ctx context.Context, first, last uint32) ([2][][]byte, error) {

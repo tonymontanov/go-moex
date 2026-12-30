@@ -266,6 +266,38 @@ func TestManagedClearAndRollback(t *testing.T) {
 	}
 }
 
+func TestManagedClearingResetRollback(t *testing.T) {
+	for _, tc := range []struct {
+		stream Stream
+		table  string
+	}{
+		{Participant, "part"},
+		{Clearing, "money_clearing"},
+	} {
+		t.Run(tc.table, func(t *testing.T) {
+			o, err := NewClearingObservation("TEST001", clearingDay, 304, 305)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var complete []bool
+			h := ManagedHandlers{Clearing: o.Apply, Update: func(v *ManagedView) error {
+				s, _ := v.Snapshot(222)
+				complete = append(complete, s.Complete())
+				return nil
+			}}
+			reset := []Event{
+				{Stream: tc.stream, Kind: "begin"},
+				{Stream: tc.stream, Kind: "clear", Table: tc.table, Value: math.MaxInt64},
+			}
+			rollback := []Event{{Stream: tc.stream, Kind: "rollback"}}
+			err = readManaged(t.Context(), "TEST001", h, managedBatches(managedEvents(), reset, rollback))
+			if err != nil || !slices.Equal(complete, []bool{true, false, true}) {
+				t.Fatalf("complete=%v err=%v", complete, err)
+			}
+		})
+	}
+}
+
 func TestManagedDiscontinuity(t *testing.T) {
 	for _, name := range managedStreams {
 		for _, kind := range []string{"life", "close"} {

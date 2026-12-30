@@ -37,6 +37,8 @@ const (
 	ReplayMaxPackets = 1000
 	// ReplayActivityTimeout — the server's client-activity timeout.
 	ReplayActivityTimeout = time.Second
+	// Logout.Text is a required String256 in both directions (§3.1.2).
+	logoutTextSize = 256
 )
 
 // Replay errors.
@@ -110,6 +112,12 @@ func (c *ReplayClient) Replay(ctx context.Context, begSeq, endSeq uint32, handle
 	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
 	defer stop()
 
+	return replaySession(conn, version, begSeq, endSeq, handler)
+}
+
+func replaySession(conn io.ReadWriter, version uint16, begSeq, endSeq uint32, handler func([]byte)) (ReplayResult, error) {
+	var res ReplayResult
+	var err error
 	var seq uint32 = 1
 	var write = func(pkt []byte) error {
 		var werr error
@@ -129,8 +137,8 @@ func (c *ReplayClient) Replay(ctx context.Context, begSeq, endSeq uint32, handle
 	if err != nil {
 		return res, wrapReplayErr("Logon reply", err)
 	}
-	if k := sessionKind(body, hdr); k != KindLogon {
-		if k == KindLogout {
+	if k, valid := sessionKind(body, hdr); !valid || k != KindLogon {
+		if valid && k == KindLogout {
 			res.LogoutText = logoutText(body, hdr)
 			return res, fmt.Errorf("%w: %s", ErrReplayLogout, res.LogoutText)
 		}
@@ -162,18 +170,18 @@ func (c *ReplayClient) Replay(ctx context.Context, begSeq, endSeq uint32, handle
 			res.LastSeq = hdr.MsgSeqNum
 			continue
 		}
-		switch sessionKind(body, hdr) {
-		case KindLogout:
+		kind, valid := sessionKind(body, hdr)
+		if !valid {
+			return res, fmt.Errorf("%w: invalid session message", ErrReplayLogout)
+		}
+		if kind == KindLogout {
 			res.LogoutText = logoutText(body, hdr)
-			_ = write(sessionPacket(seq, version, TemplateLogout, 0, nil))
+			var text [logoutTextSize]byte
+			_ = write(sessionPacket(seq, version, TemplateLogout, logoutTextSize, text[:]))
 			if res.Packets == 0 && res.LogoutText != "" {
 				return res, fmt.Errorf("%w: %s", ErrReplayLogout, res.LogoutText)
 			}
 			return res, nil
-		case KindHeartbeat:
-			continue
-		default:
-			// Unknown session message: ignore.
 		}
 	}
 }
@@ -222,12 +230,24 @@ func readPacket(r io.Reader, buf []byte) (PacketHeader, []byte, error) {
 	return hdr, rest, nil
 }
 
-// sessionKind decodes the SBE header of a Snapshot-format session packet.
-func sessionKind(body []byte, hdr PacketHeader) Kind {
-	if hdr.IsIncremental() || len(body) < sbeHeaderSize {
-		return KindUnknown
+// A Snapshot-format session packet contains exactly one fixed-block message.
+// A well-formed unknown template can be skipped while waiting for Logout.
+func sessionKind(body []byte, hdr PacketHeader) (kind Kind, valid bool) {
+	if hdr.IsIncremental() {
+		return KindUnknown, false
 	}
-	return kindOf(binary.LittleEndian.Uint16(body[6:8]), binary.LittleEndian.Uint16(body[2:4]))
+	h, block, err := parseSBEHeader(body)
+	if err != nil || h.SchemaID != SchemaID || !SupportedVersion(h.Version) || int(h.BlockLength) != len(block) {
+		return KindUnknown, false
+	}
+	kind = kindOf(h.Version, h.TemplateID)
+	switch kind {
+	case KindLogon:
+		return kind, h.BlockLength == 0
+	case KindLogout:
+		return kind, h.BlockLength == logoutTextSize
+	}
+	return kind, true
 }
 
 func logoutText(body []byte, hdr PacketHeader) string {

@@ -2,7 +2,6 @@ package plaza
 
 import (
 	"fmt"
-	"math"
 	"strings"
 	"time"
 )
@@ -98,7 +97,7 @@ func (o *ClearingObservation) apply(e Event) error {
 	if s == nil {
 		return fmt.Errorf("unexpected clearing stream")
 	}
-	if e.Kind == "close" || e.Kind == "life" && s.life != 0 || e.Kind == "clear" && e.Value == math.MaxInt64 && s.online {
+	if e.Kind == "close" || e.Kind == "life" && s.life != 0 || s.resetsOnlineTable(e) {
 		return fmt.Errorf("%s: discontinuity during clearing observation", e.Stream)
 	}
 	if e.Kind == "row" && e.Row != nil && o.replica.states[Clearing].online && o.replica.states[Participant].online {

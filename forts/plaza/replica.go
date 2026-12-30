@@ -120,6 +120,25 @@ type streamState struct {
 	tables  map[string]*table
 }
 
+// A transactional reset takes effect only at commit. Check before Apply
+// consumes the pending changes.
+func (s *streamState) resetsOnlineTable(e Event) bool {
+	if !s.online {
+		return false
+	}
+	switch e.Kind {
+	case "clear":
+		return !s.tx && e.Value == math.MaxInt64
+	case "commit":
+		for _, change := range s.pending {
+			if change.Kind == "clear" && change.Value == math.MaxInt64 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 type Replica struct {
 	positionsByLife map[int64]map[int64]Row
 	fundsByLife     map[int64]fundsRevision
@@ -386,7 +405,7 @@ func (s Snapshot) ExplicitPosition(instrument int32) (PositionQuantities, error)
 		if r.Instrument != instrument || r.Removed {
 			continue
 		}
-		if out.Revision != 0 || !r.openingKnown || r.Rev <= 0 {
+		if out.Revision != 0 || !r.openingKnown || r.Rev <= 0 || r.Session != 0 && r.Session != s.LatestEventSession {
 			return PositionQuantities{}, fmt.Errorf("ambiguous or incomplete opening position")
 		}
 		out = PositionQuantities{Session: s.LatestEventSession, Instrument: instrument, Life: cursor.Life, Revision: r.Rev, Current: r.Quantity, TradeOpening: r.tradeOpening, CalendarOpening: r.calendarOpening}
