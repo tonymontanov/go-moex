@@ -22,7 +22,11 @@ func replayWire(seq uint32, sent uint64, session uint32, tid uint16) []byte {
 		off = 28
 		flags |= simba.FlagIncrementalPacket
 	}
-	p := make([]byte, off+8)
+	var blockLength uint16
+	if tid == simba.TemplateLogout {
+		blockLength = 256
+	}
+	p := make([]byte, off+8+int(blockLength))
 	binary.LittleEndian.PutUint32(p, seq)
 	binary.LittleEndian.PutUint16(p[4:], uint16(len(p)))
 	binary.LittleEndian.PutUint16(p[6:], flags)
@@ -30,6 +34,7 @@ func replayWire(seq uint32, sent uint64, session uint32, tid uint16) []byte {
 	if session != 0 {
 		binary.LittleEndian.PutUint32(p[24:], session)
 	}
+	binary.LittleEndian.PutUint16(p[off:], blockLength)
 	binary.LittleEndian.PutUint16(p[off+2:], tid)
 	binary.LittleEndian.PutUint16(p[off+4:], simba.SchemaID)
 	binary.LittleEndian.PutUint16(p[off+6:], simba.SchemaVersion10)
@@ -96,14 +101,16 @@ func serveReplayRange(t *testing.T, first, last uint32, packets ...[]byte) (stri
 					return err
 				}
 			}
-			if _, err = conn.Write(replayWire(2, 1, 0, 1001)); err != nil {
+			logout := replayWire(2, 1, 0, simba.TemplateLogout)
+			if _, err = conn.Write(logout); err != nil {
 				return err
 			}
-			if _, err = io.ReadFull(conn, logon); err != nil {
+			ack := make([]byte, len(logout))
+			if _, err = io.ReadFull(conn, ack); err != nil {
 				return err
 			}
-			if binary.LittleEndian.Uint16(logon[18:]) != 1001 {
-				return errors.New("expected Logout")
+			if binary.LittleEndian.Uint16(ack[4:]) != uint16(len(ack)) || !bytes.Equal(ack[16:], logout[16:]) {
+				return errors.New("expected Logout with an empty 256-byte Text field")
 			}
 			return nil
 		}()
