@@ -2,6 +2,7 @@ package orderbook
 
 import (
 	"errors"
+	"math"
 	"testing"
 )
 
@@ -45,6 +46,33 @@ func TestEngineUpsertReplacesResting(t *testing.T) {
 	_, size, ok := e.BestBid()
 	if !ok || size != 4 {
 		t.Fatalf("aggregate size after partial fill = %d, want 4", size)
+	}
+}
+
+func TestEngineVolumeOverflow(t *testing.T) {
+	var e = NewEngine()
+	mustApply(t, e, 1, SideAsk, 100, math.MaxInt64-1, ActionUpsert, 1)
+	mustApply(t, e, 2, SideAsk, 101, 3, ActionUpsert, 2)
+	if err := e.ApplyDelta(2, SideAsk, 100, 2, ActionChange, 3); !errors.Is(err, ErrVolumeOverflow) {
+		t.Fatalf("move: err = %v, want ErrVolumeOverflow", err)
+	}
+	if levels := e.Levels(SideAsk, 0); len(levels) != 2 || levels[0].Size != math.MaxInt64-1 || levels[1].Size != 3 {
+		t.Fatalf("rejected move changed levels: %v", levels)
+	}
+	if seq, ok := e.LastSeq(); !ok || seq != 2 || e.OrderCount() != 2 {
+		t.Fatalf("rejected move changed book: seq = %d, orders = %d", seq, e.OrderCount())
+	}
+	mustApply(t, e, 2, SideAsk, 100, 1, ActionChange, 3)
+	if _, size, ok := e.BestAsk(); !ok || size != math.MaxInt64 || e.LevelCount(SideAsk) != 1 {
+		t.Fatalf("boundary move: levels = %v", e.Levels(SideAsk, 0))
+	}
+
+	e.LoadSnapshot([]SnapshotEntry{
+		{OrderID: 1, Side: SideAsk, PriceMantissa: 100, Size: math.MaxInt64},
+		{OrderID: 2, Side: SideAsk, PriceMantissa: 100, Size: 1},
+	}, 10)
+	if seq, ok := e.LastSeq(); ok || seq != 0 || e.OrderCount() != 0 || e.LevelCount(SideAsk) != 0 {
+		t.Fatalf("overflowing snapshot left seq = %d, orders = %d, levels = %v", seq, e.OrderCount(), e.Levels(SideAsk, 0))
 	}
 }
 
