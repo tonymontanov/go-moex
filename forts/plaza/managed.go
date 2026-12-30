@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 )
 
 // ManagedHandlers run synchronously on the reader's thread. Any handler error
@@ -138,17 +137,8 @@ func (v *ManagedView) apply(e Event, h ManagedHandlers) error {
 		}
 		return fmt.Errorf("%s: managed stream interrupted", e.Stream)
 	}
-	if s.online {
-		if e.Kind == "clear" && e.Value == math.MaxInt64 && !s.tx {
-			return fmt.Errorf("%s: managed table reset", e.Stream)
-		}
-		if e.Kind == "commit" {
-			for _, change := range s.pending {
-				if change.Kind == "clear" && change.Value == math.MaxInt64 {
-					return fmt.Errorf("%s: managed table reset", e.Stream)
-				}
-			}
-		}
+	if s.resetsOnlineTable(e) {
+		return fmt.Errorf("%s: managed table reset", e.Stream)
 	}
 	switch e.Stream {
 	case Directory:
