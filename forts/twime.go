@@ -462,7 +462,12 @@ func twimeExpireDate(yyyymmdd string) (uint64, error) {
 	if err != nil {
 		return 0, moex.NewError(moex.TransportTWIME, moex.ErrorKindInvalidRequest, "", fmt.Sprintf("forts: ExpireDateYYYYMMDD %q: %v", yyyymmdd, err), nil)
 	}
-	return twime.TimestampOf(t.Add(24*time.Hour - time.Second)), nil
+	expiry := t.Add(24*time.Hour - time.Second)
+	// TWIME uses unsigned nanoseconds, but TimestampOf calls UnixNano (int64).
+	if sec := expiry.Unix(); sec < 0 || sec > math.MaxInt64/int64(time.Second) {
+		return 0, moex.NewError(moex.TransportTWIME, moex.ErrorKindInvalidRequest, "", fmt.Sprintf("forts: ExpireDateYYYYMMDD %q is outside the TWIME timestamp range", yyyymmdd), nil)
+	}
+	return twime.TimestampOf(expiry), nil
 }
 
 func (l *twimeLeg) sendErr(err error) error {
