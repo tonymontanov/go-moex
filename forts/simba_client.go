@@ -30,8 +30,9 @@ type SIMBAClientConfig struct {
 }
 
 // SIMBAView is a detached top of book at one observation time. Prices
-// are Decimal5 mantissas. Valid describes book continuity and freshness
-// only. Phase is independent and never authorizes an order.
+// are Decimal5 mantissas. Valid requires continuity, freshness and a
+// nonnegative spread when both sides exist. Phase is independent and
+// never authorizes an order.
 type SIMBAView struct {
 	SecurityID int32
 	Session    uint32
@@ -198,9 +199,15 @@ func (c *SIMBAClient) Snapshot(id int32, at time.Time) SIMBAView {
 	case c.cfg.MaxAge > 0 && v.Age > c.cfg.MaxAge:
 		v.Reason = "stale"
 	default:
+		bid, bidSize, hasBid := b.engine.BestBid()
+		ask, askSize, hasAsk := b.engine.BestAsk()
+		if hasBid && hasAsk && bid > ask {
+			v.Reason = "crossed_book"
+			return v
+		}
 		v.Valid = true
-		v.Bid, v.BidSize, v.HasBid = b.engine.BestBid()
-		v.Ask, v.AskSize, v.HasAsk = b.engine.BestAsk()
+		v.Bid, v.BidSize, v.HasBid = bid, bidSize, hasBid
+		v.Ask, v.AskSize, v.HasAsk = ask, askSize, hasAsk
 	}
 	return v
 }
