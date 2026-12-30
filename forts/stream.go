@@ -216,6 +216,7 @@ type bookStream struct {
 	symbol  string
 	depth   int
 	live    bool
+	scratch []orderbook.Level
 }
 
 func newBookStream(symbol string, depth int) *bookStream {
@@ -264,10 +265,16 @@ func (w *bookStream) onBook(_ int32, e *orderbook.Engine) {
 	if w.live {
 		w.updates <- OrderBookUpdate{
 			Symbol: w.symbol, State: BookLive,
-			Bids: levelsToDecimal(e.Levels(orderbook.SideBid, w.depth)),
-			Asks: levelsToDecimal(e.Levels(orderbook.SideAsk, w.depth)),
+			Bids: w.decimalLevels(e, orderbook.SideBid),
+			Asks: w.decimalLevels(e, orderbook.SideAsk),
 		}
 	}
+}
+
+func (w *bookStream) decimalLevels(e *orderbook.Engine, side orderbook.Side) []rootTypes.OrderBookLevel {
+	// BookSession serializes callbacks. Only the converted slice escapes to the reader.
+	w.scratch = e.TopN(side, w.depth, w.scratch)
+	return levelsToDecimal(w.scratch)
 }
 
 func sideFromMDEntryType(t simba.MDEntryType) orderbook.Side {
