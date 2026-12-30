@@ -243,13 +243,21 @@ func (r SIMBAReplay) Repair(ctx context.Context, session uint32, before, after [
 				return empty, ErrSIMBARange
 			}
 			boundary = udp[right]
+			// Validate the split against the remaining window before reserving a pair.
+			sid, t, err := simba.OrderLogIdentity(boundary, right)
+			if err != nil {
+				if right == left+1 {
+					// A malformed adjacent UDP copy remains a conflict.
+					return empty, ErrSIMBAConflict
+				}
+				return empty, errors.Join(ErrSIMBARange, err)
+			}
+			if sid != session || t < binary.LittleEndian.Uint64(before[8:]) || t > binary.LittleEndian.Uint64(after[8:]) {
+				return empty, ErrSIMBAConflict
+			}
 		}
 		if right == left+1 {
 			// Adjacent observed packets need no Replay.
-			sid, t, err := simba.OrderLogIdentity(boundary, right)
-			if err != nil || sid != session || t < binary.LittleEndian.Uint64(before[8:]) {
-				return empty, ErrSIMBAConflict
-			}
 			if right != last {
 				for i := range out {
 					out[i] = append(out[i], bytes.Clone(boundary))

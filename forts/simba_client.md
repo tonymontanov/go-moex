@@ -90,9 +90,12 @@ the UDP copies, including those received during the request. The client
 keeps those copies until verification even when the feed advances beyond
 the normal duplicate window. An unusable anchor returns `ErrSIMBARange`
 before a request. Disagreeing copies return `ErrSIMBAConflict`. Each range
-can recover up to 64 missing packets. More ranges are allowed when
-separated by observed UDP packets. A failed repair with outstanding loss
-leaves the book unavailable until a covering snapshot or a new clear.
+can recover up to 64 missing packets. `Repair` splits longer windows only
+at observed UDP packets. Before requesting each range, it checks that the
+split packet has the expected sequence number and session and that its
+sending time falls within the remaining window. A failed repair with
+outstanding loss leaves the book unavailable until a covering snapshot
+or a new clear.
 
 - `pair` returns the transport pair or the existing busy response.
   It cannot establish the caller's UDP context on its own.
